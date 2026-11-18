@@ -9,6 +9,9 @@ export { HARD_DENY_PACKAGE_SUBSTRINGS, isHardDeniedPackage } from './deny-zones.
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCREEN_PY_PATH = path.join(__dirname, 'screen.py');
+const TURBO_IME = 'vn.trungthanh.turboandroid/.TurboImeService';
+const PREV_IME_FILE = '/data/local/tmp/turbo_prev_ime';
+const NON_ASCII_ERROR = 'Chưa hỗ trợ gõ ký tự không phải ASCII (tiếng Việt có dấu) qua input text.';
 
 export const HARD_DENY_COMMAND_SUBSTRINGS = [
   '/data/adb',
@@ -103,11 +106,12 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'type_text',
-    description: 'Type ASCII text into the focused input field. Non-ASCII (Vietnamese) is not supported yet.',
+    description: 'Type text into the focused input field. Unicode and special characters require Turbo Android IME.',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string' }
+        text: { type: 'string' },
+        submit: { type: 'boolean', default: false, description: 'Submit after typing (default false).' }
       },
       required: ['text'],
       additionalProperties: false
@@ -386,7 +390,7 @@ export function escapeInputText(text) {
   if (/[^\x20-\x7E]/.test(text)) {
     return {
       ok: false,
-      error: 'Chưa hỗ trợ gõ ký tự không phải ASCII (tiếng Việt có dấu) qua input text.'
+      error: NON_ASCII_ERROR
     };
   }
   // Android `input text` treats %s as space. Escape single quotes for /system/bin/sh.
@@ -668,25 +672,65 @@ export function createAndroidTools(customRunner) {
     if (hasFocusedPassword) {
       throw policyDenied('Từ chối nhập văn bản: ô đang được chọn là ô mật khẩu. Vui lòng tự nhập mật khẩu.');
     }
-    const text = args.text;
-    const escaped = escapeInputText(text);
-    if (!escaped.ok) {
+    if (typeof args.text !== 'string' || args.text.length === 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi: ${escaped.error}` }],
+        content: [{ type: 'text', text: 'Lỗi: Văn bản cần nhập không được rỗng.' }],
         isError: true
       };
     }
-    const res = await runner.hostShell(`input text ${escaped.quoted}`);
-    if (res.code !== 0) {
-      return {
-        content: [{ type: 'text', text: `Lỗi nhập văn bản: ${res.stderr || res.stdout}` }],
-        isError: true
-      };
+    const text = args.text.normalize('NFC');
+    const submit = args.submit === true;
+    if (/^[a-zA-Z0-9 .,/_-]+$/.test(text)) {
+      await runInputCommand(`input text ${escapeInputText(text).quoted}`);
+      if (submit) await runInputCommand('input keyevent KEYCODE_ENTER');
+    } else {
+      const installed = await runInputCommand('ime list -a -s');
+      if (!installed.stdout.split(/\r?\n/).some((line) => line.trim() === TURBO_IME)) {
+        return { content: [{ type: 'text', text: `Lỗi: ${NON_ASCII_ERROR}` }], isError: true };
+      }
+      const previous = (await runInputCommand('settings get secure default_input_method')).stdout.trim();
+      if (!previous || previous === 'null') {
+        throw new Error('Không đọc được bàn phím hiện tại để khôi phục.');
+      }
+      try {
+        await runInputCommand(`printf '%s\\n' ${shellQuoteSingle(previous)} > ${PREV_IME_FILE}`);
+        await runInputCommand(`ime enable ${TURBO_IME}`);
+        await runInputCommand(`ime set ${TURBO_IME}`);
+        // Cap both real elapsed time and injected sleeps (mock runners need no clock).
+        const deadline = Date.now() + 600;
+        for (let elapsed = 0; elapsed < 600 && Date.now() < deadline; elapsed += 60) {
+          const state = await runner.hostShell('dumpsys input_method', {
+            timeoutMs: Math.max(1, deadline - Date.now())
+          });
+          const bound = /\bmCurId=vn\.trungthanh\.turboandroid\/(?:\.TurboImeService|vn\.trungthanh\.turboandroid\.TurboImeService)(?=\s|$)/.test(state.stdout);
+          const connected = /\bmStartedInputConnection=(?!null\b)\S+/.test(state.stdout);
+          if (state.code === 0 && bound && connected && /\bmInputStarted=true\b/.test(state.stdout)) break;
+          const remaining = deadline - Date.now();
+          if (remaining <= 0) break;
+          await runner.sleep(Math.min(60, remaining));
+        }
+        const b64 = Buffer.from(text, 'utf8').toString('base64');
+        await runInputCommand(`am broadcast -p vn.trungthanh.turboandroid -a vn.trungthanh.turboandroid.IME_COMMIT --es b64 ${shellQuoteSingle(b64)}${submit ? ' --ez submit true' : ''}`);
+      } finally {
+        try {
+          await runInputCommand(`ime set ${shellQuoteSingle(previous)}`);
+        } finally {
+          await runInputCommand(`rm -f ${PREV_IME_FILE}`);
+        }
+      }
     }
     return {
       content: [{ type: 'text', text: `Đã nhập văn bản: ${text}` }],
       isError: false
     };
+  }
+
+  async function runInputCommand(command) {
+    const result = await runner.hostShell(command);
+    if (result.code !== 0 || /(?:Error:|Exception)/.test(result.stderr + result.stdout)) {
+      throw new Error(`Lỗi nhập văn bản: ${result.stderr || result.stdout || result.code}`);
+    }
+    return result;
   }
 
   const SETTINGS_PAGES = {

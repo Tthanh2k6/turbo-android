@@ -6,6 +6,16 @@ PID_REL="/var/lib/turbo-android/daemon.pid"
 LOG_REL="/var/log/turbo-android-d.log"
 PID_FILE="$CHROOT$PID_REL"
 
+# Recover the user's keyboard after an interrupted type_text operation.
+PREV_IME_FILE="/data/local/tmp/turbo_prev_ime"
+if [ -f "$PREV_IME_FILE" ]; then
+  PREV_IME=$(cat "$PREV_IME_FILE")
+  if [ -n "$PREV_IME" ] && [ "$PREV_IME" != "null" ]; then
+    ime set "$PREV_IME" || true
+  fi
+  rm -f "$PREV_IME_FILE"
+fi
+
 if [ ! -d "$CHROOT/opt/turbo-android" ]; then
   echo "[start.sh] Error: $CHROOT/opt/turbo-android not found. Run install.sh first." >&2
   exit 1
