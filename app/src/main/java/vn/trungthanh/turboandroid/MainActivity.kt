@@ -1,6 +1,9 @@
 package vn.trungthanh.turboandroid
 
+import android.content.Intent
+import android.net.Uri
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
@@ -59,6 +62,7 @@ class MainActivity : ComponentActivity() {
     private var screenFull by mutableStateOf<ImageBitmap?>(null)
     private var screenLoading by mutableStateOf(false)
     private var screenUpdatedLabel by mutableStateOf("")
+    private var canDrawOverlays by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge(
@@ -70,6 +74,15 @@ class MainActivity : ComponentActivity() {
         daemonUrl = DaemonConfig.loadUrl(this)
         daemonToken = DaemonConfig.loadToken(this)
         selectedAgent = DaemonConfig.loadSelectedAgent(this)
+        canDrawOverlays = Settings.canDrawOverlays(this)
+
+        AgentRunService.onStopTriggeredListener = {
+            sessionState = "idle"
+            sessionStatusDetail = ""
+            sessions = sessions.map {
+                if (it.state == "running" || it.state == "stopping") it.copy(state = "idle") else it
+            }
+        }
 
         setContent {
             MaterialTheme(
@@ -110,6 +123,8 @@ class MainActivity : ComponentActivity() {
                             tokenFilePath = File(filesDir, "token").absolutePath,
                             healthStatus = healthStatus,
                             checkingHealth = checkingHealth,
+                            canDrawOverlays = canDrawOverlays,
+                            onOpenOverlayPermission = { openOverlayPermissionSettings() },
                             onSaveAndCheckHealth = { newUrl, newToken ->
                                 val cleanUrl = newUrl.trim().trimEnd('/').ifEmpty { DaemonConfig.DEFAULT_URL }
                                 val cleanToken = newToken.trim()
@@ -180,6 +195,8 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
+        canDrawOverlays = Settings.canDrawOverlays(this)
+        AgentRunService.refreshOverlayIfRunning()
         // Kiểm tra lại filesDir/token phòng trường hợp PM vừa đẩy token mới qua USB
         val latestToken = DaemonConfig.loadToken(this)
         val tokenChanged = latestToken != daemonToken && latestToken.isNotEmpty()
@@ -190,6 +207,7 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
+        AgentRunService.onStopTriggeredListener = null
         sseStream?.stop()
         sseStream = null
         ioScope.cancel()
@@ -239,6 +257,15 @@ class MainActivity : ComponentActivity() {
             res.onSuccess { list ->
                 val sorted = list.asReversed()
                 sessions = sorted
+                val running = sorted.firstOrNull { it.state == "running" }
+                if (running != null) {
+                    AgentRunService.startForSession(
+                        context = this@MainActivity,
+                        sessionId = running.id,
+                        afterSeq = seenSeqs.maxOrNull() ?: 0,
+                        assumeRunning = false,
+                    )
+                }
                 val currentId = activeSessionId
                 when {
                     currentId != null && sorted.any { it.id == currentId } -> {
@@ -369,7 +396,17 @@ class MainActivity : ComponentActivity() {
         )
         timeline = timeline + optimistic
         sessionState = "running"
+        sessions = sessions.map {
+            if (it.id == sessionId) it.copy(state = "running") else it
+        }
         updateSessionTitleIfNeeded(sessionId, text)
+
+        AgentRunService.startForSession(
+            context = this,
+            sessionId = sessionId,
+            afterSeq = seenSeqs.maxOrNull() ?: 0,
+            assumeRunning = true,
+        )
 
         ioScope.launch {
             val res = withContext(Dispatchers.IO) {
@@ -377,6 +414,10 @@ class MainActivity : ComponentActivity() {
             }
             res.onFailure { err ->
                 sessionState = "error"
+                sessions = sessions.map {
+                    if (it.id == sessionId) it.copy(state = "error") else it
+                }
+                AgentRunService.notifySessionStopped(sessionId)
                 appendLocalError("Gửi tin nhắn thất bại: ${err.message ?: "lỗi kết nối"}")
             }
         }
@@ -397,9 +438,17 @@ class MainActivity : ComponentActivity() {
             res.onSuccess {
                 sessionState = "idle"
                 sessionStatusDetail = ""
+                sessions = sessions.map {
+                    if (it.id == sessionId) it.copy(state = "idle") else it
+                }
+                AgentRunService.notifySessionStopped(sessionId)
             }.onFailure { err ->
                 sessionState = "idle"
                 sessionStatusDetail = ""
+                sessions = sessions.map {
+                    if (it.id == sessionId) it.copy(state = "idle") else it
+                }
+                AgentRunService.notifySessionStopped(sessionId)
                 appendLocalError("Không dừng được phiên: ${err.message}")
             }
         }
@@ -633,6 +682,14 @@ class MainActivity : ComponentActivity() {
                 sessions = sessions.map {
                     if (it.id == sessionId) it.copy(state = state) else it
                 }
+                if (state == "running") {
+                    AgentRunService.startForSession(
+                        context = this,
+                        sessionId = sessionId,
+                        afterSeq = seq,
+                        assumeRunning = false,
+                    )
+                }
                 if (state == "idle" || state == "error") {
                     timeline = timeline.map {
                         when {
@@ -701,6 +758,19 @@ class MainActivity : ComponentActivity() {
             ts = ts,
             message = message,
         )
+    }
+
+    private fun openOverlayPermissionSettings() {
+        val pkgUri = Uri.parse("package:$packageName")
+        val intent = Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, pkgUri)
+        try {
+            startActivity(intent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION))
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun nowTimeLabel(): String =

@@ -388,6 +388,8 @@ export function createClaudeAdapter(ctx) {
       }
 
       for (const ev of mapped.events) {
+        // A turn the owner stopped ends with is_error=true from Claude Code; that is not an error to show.
+        if (ev.type === 'error' && session.state === 'stopping') continue;
         if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
           nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
         } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {

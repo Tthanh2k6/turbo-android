@@ -36,17 +36,23 @@ export function spawnAsThanh(bin, args, session, token, spawnImpl = spawn) {
  const opts = { cwd: fsSync.existsSync(session.cwd) ? session.cwd : process.cwd(),
  env: {TMPDIR:'/tmp',TERM:'xterm-256color',HOME:THANH_HOME,USER:'thanh',LOGNAME:'thanh',PATH:THANH_PATH,LANG:'C.UTF-8',TURBO_ANDROID_TOKEN:token,TURBO_SESSION_ID:session.id}, stdio:['pipe','pipe','pipe'] };
  if (typeof process.getuid === 'function' && process.getuid() === 0) {
-  if (fsSync.existsSync('/usr/sbin/runuser')) return spawnImpl('/usr/sbin/runuser',['-u','thanh','--',bin,...args],opts);
+  // detached: own process group, so STOP can signal runuser AND the CLI under it (runuser does not forward SIGINT).
+  if (fsSync.existsSync('/usr/sbin/runuser')) return spawnImpl('/usr/sbin/runuser',['-u','thanh','--',bin,...args],{...opts,detached:true});
   opts.uid=THANH_UID; opts.gid=THANH_GID;
  }
  return spawnImpl(bin,args,opts);
 }
+// Signal the whole process group when the child leads one (spawned detached); fall back to the child itself.
+function signalTree(proc, sig) {
+ if (process.platform !== 'win32' && proc.pid) { try { process.kill(-proc.pid, sig); return; } catch {} }
+ try { proc.kill(sig); } catch {}
+}
 export function stopProcess(session) {
  const proc=session.proc; if (!proc || proc.exitCode !== null) return;
- try { proc.kill('SIGINT'); } catch {}
+ signalTree(proc, 'SIGINT');
  clearTimeout(session.stopTimer);
  if (proc.exitCode === null) {
- session.stopTimer=setTimeout(()=>{ if(proc.exitCode===null) {try {proc.kill('SIGKILL');} catch {}} },3000);
+ session.stopTimer=setTimeout(()=>{ if(proc.exitCode===null) signalTree(proc, 'SIGKILL'); },3000);
  session.stopTimer.unref?.();
  }
 }

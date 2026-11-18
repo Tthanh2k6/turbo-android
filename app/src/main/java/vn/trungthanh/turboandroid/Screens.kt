@@ -1937,6 +1937,8 @@ fun SettingsScreen(
     tokenFilePath: String,
     healthStatus: HealthStatus?,
     checkingHealth: Boolean,
+    canDrawOverlays: Boolean = true,
+    onOpenOverlayPermission: () -> Unit = {},
     onSaveAndCheckHealth: (url: String, token: String) -> Unit,
     onReloadFileToken: () -> String,
     onBack: () -> Unit,
@@ -1996,6 +1998,49 @@ fun SettingsScreen(
                 .padding(horizontal = 24.dp, vertical = 20.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
+            if (!canDrawOverlays) {
+                Row(
+                    modifier = Modifier
+                        .widthIn(max = 680.dp)
+                        .fillMaxWidth()
+                        .surfaceCard(
+                            radius = CardRadius,
+                            bg = StatusAmber.copy(alpha = 0.12f),
+                            borderColor = StatusAmber.copy(alpha = 0.45f),
+                        )
+                        .padding(horizontal = 16.dp, vertical = 13.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    StatusDot(StatusAmber, size = 8.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "Bật 'Hiển thị trên ứng dụng khác' để có nút DỪNG khi agent điều khiển app khác",
+                        color = TextPrimary,
+                        fontSize = 13.sp,
+                        lineHeight = 18.sp,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.width(12.dp))
+                    Box(
+                        modifier = Modifier
+                            .height(36.dp)
+                            .clip(RoundedCornerShape(9.dp))
+                            .background(ClaudeAmber)
+                            .clickable(onClick = onOpenOverlayPermission)
+                            .padding(horizontal = 13.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = "Mở cài đặt",
+                            color = Color(0xFF0B0C0E),
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+
             // Card 1: Cấu hình Daemon URL & Token
             Column(
                 modifier = Modifier
