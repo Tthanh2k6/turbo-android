@@ -1,10 +1,12 @@
 # Hàng việc turbo-android (vòng đêm lấy việc đầu tiên chưa xong)
 
-**ƯU TIÊN ĐÊM 19/11 (user 00:3x): sáng 19/11 phải có bản demo sơ bộ chạy trên tablet.** Theo SPEC_DEMO.md. GĐ0c (THIET_KE.md) dời sau demo.
-- [ ] DEMO-1 agy backend: daemon + MCP android + scripts + test (log scratchpad/agy_ta_backend.log)
-- [ ] DEMO-2 agy app: APK Compose 3 màn (log scratchpad/agy_ta_app.log)
-- [ ] DEMO-3 Claude: chạy test node, build APK (gradle), cài daemon vào chroot qua adb, chạy thử 'mở Cài đặt → Wi-Fi' qua curl rồi qua app, cài APK + đặt token, sửa lỗi (Codex sau 02:22 nếu cần)
-- [ ] DEMO-4 Claude: chụp màn hình app chạy thật, ghi HUONG_DAN_DEMO.md (mở app, gõ gì, nút STOP, duyệt) cho user đọc sáng
+**DEMO XONG 19/11 01:1x (chạy thật trên tablet, xem HUONG_DAN_DEMO.md). Claude sửa: env sạch + runuser (giữ nhóm mạng), android.env cho uiautomator/monkey, pid ngoài /var/run, ui_tree dump+cat có thử lại, thêm open_settings không cần duyệt, ô ảnh màn hình theo chiều ngang. Việc sau demo: GĐ0c THIET_KE.md, adapter Codex/Gemini/opencode, autostart (chờ user), gõ tiếng Việt (IME riêng hoặc clipboard).**
+
+~~ƯU TIÊN ĐÊM 19/11 (user 00:3x): sáng 19/11 phải có bản demo sơ bộ chạy trên tablet.** Theo SPEC_DEMO.md. GĐ0c (THIET_KE.md) dời sau demo.
+- [x] DEMO-1 agy backend: daemon + MCP android + scripts + test (log scratchpad/agy_ta_backend.log)
+- [x] DEMO-2 agy app: APK Compose 3 màn (log scratchpad/agy_ta_app.log)
+- [x] DEMO-3 Claude: chạy test node, build APK (gradle), cài daemon vào chroot qua adb, chạy thử 'mở Cài đặt → Wi-Fi' qua curl rồi qua app, cài APK + đặt token, sửa lỗi (Codex sau 02:22 nếu cần)
+- [x] DEMO-4 Claude: chụp màn hình app chạy thật, ghi HUONG_DAN_DEMO.md (mở app, gõ gì, nút STOP, duyệt) cho user đọc sáng
 
 - [x] GĐ0a agy: NGHIEN_CUU.md — CloudCLI (@cloudcli-ai/cloudcli, repo siteboon/claudecodeui): đủ tính năng, kiến trúc, cách nói chuyện với từng CLI, điểm yếu; đối thủ app di động/harness cho coding agent (Happy Coder, Omnara, VibeTunnel, Claude Code Remote...), Android agent (droidrun, mobile-mcp, android-remote-control-mcp, Open-AutoGLM); giao thức máy đọc của Claude Code / Codex / Gemini CLI / opencode; bản aarch64 Linux của từng CLI. XONG 19/11 00:17. QA Claude: 105 link, 92 mở được (200); 69 chỗ dẫn nguồn là link chuyển hướng vertexaisearch tạm thời (không mở lại được) → số liệu/cờ lệnh trong mục 4–5 phải kiểm lại bằng `--help` thật trong chroot trước khi code; npm chặn bot (403) nhưng gói có thật.
 - [x] GĐ0b Claude: kiểm CLI trong chroot (19/11 00:4x, script đẩy qua adb, chỉ đọc). Debian 13.7 aarch64, node 22.23.4, npm 10.9.9, git 2.47.3, python 3.13.5, tmux, playwright 1.64.1 (npm global). CÓ: Claude Code 2.1.312 (/usr/local/bin/claude, đã đăng nhập: có ~/.claude/.credentials.json), CloudCLI 1.37.7. CHƯA CÀI: codex, gemini, opencode, cursor-agent (có sẵn ~/.codex/config.toml và ~/.config/opencode/opencode.json nhưng không có file đăng nhập). Ổ: 78 GB trống. → Cài codex/gemini/opencode + user đăng nhập OAuth là việc của GĐ1 (cần user bấm đăng nhập ban ngày).
