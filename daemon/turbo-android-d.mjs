@@ -7,6 +7,7 @@ import http from 'node:http';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { createAuditLog, DEFAULT_AUDIT_PATH } from './audit-log.mjs';
 import {
   createAndroidTools,
   isHardDeniedCommand,
@@ -156,11 +157,46 @@ export function isPathInsideCwd(targetPath, cwd = THANH_HOME) {
   if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
   if (typeof cwd !== 'string' || !cwd.trim()) return false;
 
-  const normCwd = path.posix.resolve(cwd.replace(/\\/g, '/'));
-  const normTarget = path.posix.resolve(normCwd, targetPath.replace(/\\/g, '/'));
-  if (normTarget === normCwd) return true;
-  const prefix = normCwd === '/' ? '/' : `${normCwd}/`;
-  return normTarget.startsWith(prefix);
+  function resolveExistingParent(candidate) {
+    const missing = [];
+    while (true) {
+      try {
+        return path.join(fsSync.realpathSync(candidate), ...missing);
+      } catch (err) {
+        if (err.code !== 'ENOENT') throw err;
+        // A dangling symlink is not a safe nonexistent parent.
+        try {
+          if (fsSync.lstatSync(candidate).isSymbolicLink()) throw new Error('Dangling symlink');
+        } catch (statError) {
+          if (statError.code !== 'ENOENT') throw statError;
+        }
+        const parent = path.dirname(candidate);
+        if (parent === candidate) throw err;
+        missing.unshift(path.basename(candidate));
+        candidate = parent;
+      }
+    }
+  }
+  function resolvePath(candidate, base) {
+    const normalized = candidate.replace(/\\/g, '/');
+    const absolute = path.isAbsolute(normalized) ? normalized : `${base}/${normalized}`;
+    const root = path.parse(absolute).root;
+    let resolved = resolveExistingParent(root);
+    // Resolve each component before processing '..': link/../file follows the
+    // symlink's real parent, not its lexical parent inside the workspace.
+    for (const component of absolute.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
+      resolved = resolveExistingParent(path.join(resolved, component));
+    }
+    return resolved;
+  }
+  try {
+    const normCwd = resolvePath(cwd, process.cwd());
+    const normTarget = resolvePath(targetPath, normCwd);
+    const relative = path.relative(normCwd, normTarget);
+    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  } catch {
+    return false;
+  }
 }
 
 export function isReadOnlyBashCommand(command) {
@@ -692,6 +728,12 @@ export function createDaemon(options = {}) {
   const androidTools = options.androidTools || createAndroidTools(options.runner);
   const spawnImpl = options.spawn || spawn;
   const approvalTimeoutMs = options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS;
+  const appToken = String(options.appToken || options.token || fsSync.readFileSync(
+    options.tokenPath || process.env.TURBO_ANDROID_TOKEN_FILE || DEFAULT_TOKEN_PATH, 'utf8'
+  )).trim();
+  if (!appToken) throw new Error('App token must not be empty');
+  const mcpToken = crypto.randomBytes(32).toString('hex');
+  const auditLog = createAuditLog(options.auditPath || DEFAULT_AUDIT_PATH);
 
   let cachedAgents = options.agents || null;
   let usePermissionPromptsHostFlag = false;
@@ -701,17 +743,6 @@ export function createDaemon(options = {}) {
   const pendingApprovals = new Map();
   // recentlyApproved: key -> expiry timestamp (prevents double-asking when control_request + /internal/tool both run)
   const recentlyApproved = new Map();
-
-  function getToken() {
-    if (options.token) return options.token;
-    if (process.env.TURBO_ANDROID_TOKEN) return process.env.TURBO_ANDROID_TOKEN.trim();
-    const tokenFile = process.env.TURBO_ANDROID_TOKEN_FILE || DEFAULT_TOKEN_PATH;
-    try {
-      return fsSync.readFileSync(tokenFile, 'utf8').trim();
-    } catch {
-      return '';
-    }
-  }
 
   function sessionFilePath(sessionId) {
     return path.join(sessionsDir, `${sessionId}.jsonl`);
@@ -819,15 +850,15 @@ export function createDaemon(options = {}) {
     });
   }
 
-  function markRecentlyApproved(tool, input) {
+  function markRecentlyApproved(sessionId, tool, input) {
     const normTool = String(tool || '').replace(/^mcp__android__/, '');
-    const key = `${normTool}:${JSON.stringify(input ?? {})}`;
+    const key = `${sessionId}:${normTool}:${JSON.stringify(input ?? {})}`;
     recentlyApproved.set(key, Date.now() + 30000);
   }
 
-  function consumeRecentlyApproved(tool, input) {
+  function consumeRecentlyApproved(sessionId, tool, input) {
     const normTool = String(tool || '').replace(/^mcp__android__/, '');
-    const key = `${normTool}:${JSON.stringify(input ?? {})}`;
+    const key = `${sessionId}:${normTool}:${JSON.stringify(input ?? {})}`;
     const exp = recentlyApproved.get(key);
     if (exp && exp > Date.now()) {
       recentlyApproved.delete(key);
@@ -839,6 +870,8 @@ export function createDaemon(options = {}) {
   function requestUserApproval(session, { tool, input, summary, risk = 'medium' }) {
     const approvalId = `appr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const ts = new Date().toISOString();
+    auditLog.append({ type: 'approval_requested', session: session.id, tool,
+      decision: 'ask', by: 'policy', summary: summary || summarizeToolUse(tool, input) });
 
     emitEvent(session, {
       type: 'approval_request',
@@ -852,6 +885,8 @@ export function createDaemon(options = {}) {
     return new Promise((resolve) => {
       const timer = setTimeout(() => {
         if (!pendingApprovals.has(approvalId)) return;
+        auditLog.append({ type: 'approval_resolved', session: session.id, tool,
+          decision: 'deny', by: 'policy', summary: summary || summarizeToolUse(tool, input) });
         pendingApprovals.delete(approvalId);
         emitEvent(session, {
           type: 'approval_resolved',
@@ -880,6 +915,8 @@ export function createDaemon(options = {}) {
         ts,
         timer,
         resolve: (decision, by = 'user', message = '') => {
+          auditLog.append({ type: 'approval_resolved', session: session.id, tool,
+            decision, by, summary: summary || summarizeToolUse(tool, input) });
           clearTimeout(timer);
           pendingApprovals.delete(approvalId);
           emitEvent(session, {
@@ -889,7 +926,7 @@ export function createDaemon(options = {}) {
             by
           });
           if (decision === 'allow') {
-            markRecentlyApproved(tool, input);
+            markRecentlyApproved(session.id, tool, input);
           }
           resolve({
             decision,
@@ -945,7 +982,7 @@ export function createDaemon(options = {}) {
     const policy = evaluatePolicy(toolName, input, { cwd: session.cwd });
 
     if (policy.decision === 'allow') {
-      markRecentlyApproved(toolName, input);
+      markRecentlyApproved(session.id, toolName, input);
       writeToClaudeStdin(
         session,
         buildControlResponse(requestId, 'allow', { updatedInput: input })
@@ -954,6 +991,8 @@ export function createDaemon(options = {}) {
     }
 
     if (policy.decision === 'deny') {
+      auditLog.append({ type: 'policy_deny', session: session.id, tool: toolName,
+        decision: 'deny', by: 'policy', summary: policy.summary });
       writeToClaudeStdin(
         session,
         buildControlResponse(requestId, 'deny', {
@@ -1029,7 +1068,13 @@ export function createDaemon(options = {}) {
         USER: 'thanh',
         LOGNAME: 'thanh',
         PATH: THANH_PATH,
-        LANG: 'C.UTF-8'
+        LANG: 'C.UTF-8',
+        // Claude Code inherits its environment for stdio MCP servers by default:
+        // https://code.claude.com/docs/en/env-vars (CLAUDE_CODE_MCP_ALLOWLIST_ENV).
+        // Keep the clean env and pass only the scoped token, never appToken.
+        // mcp.json supplies the URL only; no credential file is needed/readable by thanh.
+        TURBO_ANDROID_TOKEN: mcpToken,
+        TURBO_SESSION_ID: session.id
       },
       stdio: ['pipe', 'pipe', 'pipe']
     };
@@ -1050,6 +1095,7 @@ export function createDaemon(options = {}) {
     session.proc = child;
     const spawnedAt = Date.now();
     let stderrBuf = '';
+    const nativeTools = new Map();
 
     const rl = readline.createInterface({
       input: child.stdout,
@@ -1075,6 +1121,13 @@ export function createDaemon(options = {}) {
       }
 
       for (const ev of mapped.events) {
+        if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
+          nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
+        } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {
+          auditLog.append({ type: 'tool_executed', session: session.id,
+            ...nativeTools.get(ev.toolUseId), decision: ev.ok ? 'allow' : 'error', by: 'agent' });
+          nativeTools.delete(ev.toolUseId);
+        }
         emitEvent(session, ev);
       }
 
@@ -1176,6 +1229,9 @@ export function createDaemon(options = {}) {
 
   function stopSession(session) {
     cancelSessionApprovals(session.id, 'Người dùng đã bấm Dừng');
+    for (const key of recentlyApproved.keys()) {
+      if (key.startsWith(`${session.id}:`)) recentlyApproved.delete(key);
+    }
 
     if (!session.proc || session.proc.exitCode !== null) {
       if (session.state !== 'idle') {
@@ -1221,30 +1277,31 @@ export function createDaemon(options = {}) {
     }
   }
 
-  function findActiveSession() {
-    let latest = null;
-    for (const s of sessions.values()) {
-      if (s.state === 'running') return s;
-      if (!latest || s.createdAt > latest.createdAt) {
-        latest = s;
-      }
-    }
-    return latest;
-  }
-
   async function handleRequest(req, res) {
-    const expectedToken = getToken();
     const authHeader = String(req.headers.authorization || '');
-    if (expectedToken && authHeader !== `Bearer ${expectedToken}`) {
-      sendJson(res, 401, { error: 'Unauthorized' });
-      return;
-    }
-
     const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = url.pathname;
     const method = req.method || 'GET';
 
     try {
+      if (authHeader === `Bearer ${mcpToken}`) {
+        if (method !== 'POST' || pathname !== '/internal/tool') {
+          auditLog.append({ type: 'mcp_token_forbidden',
+            session: req.headers['x-turbo-session'] || null, decision: 'deny', by: 'policy',
+            summary: oneLine(`${method} ${pathname}`) });
+          sendJson(res, 403, { error: 'Forbidden: MCP token is restricted to POST /internal/tool' });
+          return;
+        }
+      } else if (authHeader !== `Bearer ${appToken}`) {
+        sendJson(res, 401, { error: 'Unauthorized' });
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/audit/verify') {
+        sendJson(res, 200, auditLog.verifyAuditChain());
+        return;
+      }
+
       // GET /api/health
       if (method === 'GET' && pathname === '/api/health') {
         if (!cachedAgents) {
@@ -1442,6 +1499,8 @@ export function createDaemon(options = {}) {
       if (method === 'GET' && pathname === '/api/screen.png') {
         const maxSide = Number(url.searchParams.get('max')) || 720;
         const pngBuffer = await androidTools.captureScreenPng(maxSide);
+        auditLog.append({ type: 'tool_executed', tool: 'screenshot', decision: 'allow',
+          by: 'user', summary: summarizeToolUse('screenshot') });
         res.writeHead(200, {
           'Content-Type': 'image/png',
           'Content-Length': pngBuffer.length,
@@ -1453,6 +1512,12 @@ export function createDaemon(options = {}) {
 
       // POST /internal/tool
       if (method === 'POST' && pathname === '/internal/tool') {
+        const sessionId = String(req.headers['x-turbo-session'] || '');
+        const activeSession = sessions.get(sessionId);
+        if (!activeSession) {
+          sendJson(res, sessionId ? 404 : 400, { error: 'X-Turbo-Session must identify an existing session' });
+          return;
+        }
         const body = await readJsonBody(req);
         const name = String(body.name || '');
         const args = body.args && typeof body.args === 'object' ? body.args : {};
@@ -1460,12 +1525,13 @@ export function createDaemon(options = {}) {
           ? name
           : `mcp__android__${name}`;
 
-        const activeSession = findActiveSession();
         const policy = evaluatePolicy(fullToolName, args, {
-          cwd: activeSession?.cwd || THANH_HOME
+          cwd: activeSession.cwd
         });
 
         if (policy.decision === 'deny') {
+          auditLog.append({ type: 'policy_deny', session: activeSession.id, tool: fullToolName,
+            decision: 'deny', by: 'policy', summary: policy.summary });
           sendJson(res, 200, {
             content: [
               {
@@ -1478,20 +1544,7 @@ export function createDaemon(options = {}) {
           return;
         }
 
-        if (policy.decision === 'ask' && !consumeRecentlyApproved(fullToolName, args)) {
-          if (!activeSession) {
-            sendJson(res, 200, {
-              content: [
-                {
-                  type: 'text',
-                  text: 'Từ chối: Không có phiên hoạt động để xin quyền người dùng.'
-                }
-              ],
-              isError: true
-            });
-            return;
-          }
-
+        if (policy.decision === 'ask' && !consumeRecentlyApproved(activeSession.id, fullToolName, args)) {
           const resolution = await requestUserApproval(activeSession, {
             tool: fullToolName,
             input: args,
@@ -1511,9 +1564,15 @@ export function createDaemon(options = {}) {
             });
             return;
           }
+          // This approval was requested here; consume it now so a second call asks again.
+          consumeRecentlyApproved(activeSession.id, fullToolName, args);
         }
 
         const result = await androidTools.executeTool(name, args);
+        auditLog.append({ type: result.decision === 'deny' ? 'policy_deny' : 'tool_executed',
+          session: activeSession.id, tool: fullToolName,
+          decision: result.decision === 'deny' ? 'deny' : result.isError ? 'error' : 'allow',
+          by: 'policy', summary: policy.summary });
         sendJson(res, 200, {
           content: result.content,
           isError: Boolean(result.isError)
@@ -1523,7 +1582,11 @@ export function createDaemon(options = {}) {
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
-      sendJson(res, 500, { error: err?.message || String(err) });
+      if (err?.code === 'POLICY_DENY') {
+        auditLog.append({ type: 'policy_deny', tool: 'screenshot', decision: 'deny',
+          by: 'policy', summary: summarizeToolUse('screenshot') });
+      }
+      sendJson(res, err?.code === 'POLICY_DENY' ? 403 : 500, { error: err?.message || String(err) });
     }
   }
 

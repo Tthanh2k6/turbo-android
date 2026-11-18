@@ -18,12 +18,15 @@ mkdir -p "$DEST_OPT/daemon" "$DEST_OPT/mcp" "$DEST_ETC" "$DEST_VAR" "$CHROOT/var
 
 cp "$SRC_DIR/daemon/turbo-android-d.mjs" "$DEST_OPT/daemon/turbo-android-d.mjs"
 cp "$SRC_DIR/daemon/android-tools.mjs" "$DEST_OPT/daemon/android-tools.mjs"
+cp "$SRC_DIR/daemon/audit-log.mjs" "$DEST_OPT/daemon/audit-log.mjs"
+cp "$SRC_DIR/daemon/deny-zones.mjs" "$DEST_OPT/daemon/deny-zones.mjs"
 cp "$SRC_DIR/daemon/screen.py" "$DEST_OPT/daemon/screen.py"
 cp "$SRC_DIR/mcp/android-mcp.mjs" "$DEST_OPT/mcp/android-mcp.mjs"
 
 chmod 755 "$DEST_OPT" "$DEST_OPT/daemon" "$DEST_OPT/mcp"
 chmod 755 "$DEST_OPT/daemon/turbo-android-d.mjs" "$DEST_OPT/daemon/screen.py" "$DEST_OPT/mcp/android-mcp.mjs"
 chmod 644 "$DEST_OPT/daemon/android-tools.mjs"
+chmod 644 "$DEST_OPT/daemon/audit-log.mjs" "$DEST_OPT/daemon/deny-zones.mjs"
 
 TOKEN_FILE="$DEST_ETC/token"
 if [ ! -s "$TOKEN_FILE" ]; then
@@ -35,6 +38,7 @@ if [ ! -s "$TOKEN_FILE" ]; then
 fi
 chmod 700 "$DEST_ETC"
 chmod 600 "$TOKEN_FILE"
+chown 0:0 "$TOKEN_FILE"
 
 TOKEN=$(tr -d ' \r\n' < "$TOKEN_FILE")
 
@@ -46,7 +50,7 @@ chmod 644 "$DEST_ETC/android.env"
 
 MCP_JSON="$DEST_OPT/mcp.json"
 cat > "$MCP_JSON" <<EOF
-{"mcpServers":{"android":{"command":"node","args":["/opt/turbo-android/mcp/android-mcp.mjs"],"env":{"TURBO_ANDROID_URL":"http://127.0.0.1:8765","TURBO_ANDROID_TOKEN":"$TOKEN"}}}}
+{"mcpServers":{"android":{"command":"node","args":["/opt/turbo-android/mcp/android-mcp.mjs"],"env":{"TURBO_ANDROID_URL":"http://127.0.0.1:8765"}}}}
 EOF
 
 chown 0:10297 "$MCP_JSON" 2>/dev/null || chroot "$CHROOT" /bin/chown root:thanh /opt/turbo-android/mcp.json 2>/dev/null || true
@@ -66,4 +70,3 @@ fi
 
 echo "[install.sh] Installed turbo-android to $DEST_OPT"
 echo "[install.sh] Token file: $TOKEN_FILE"
-echo "[install.sh] Token: $TOKEN"

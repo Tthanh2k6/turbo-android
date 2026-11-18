@@ -21,6 +21,7 @@ export function callDaemonInternalTool(
   {
     baseUrl = process.env.TURBO_ANDROID_URL || 'http://127.0.0.1:8765',
     token = process.env.TURBO_ANDROID_TOKEN || '',
+    sessionId = process.env.TURBO_SESSION_ID || '',
     timeoutMs = 660000
   } = {}
 ) {
@@ -36,6 +37,7 @@ export function callDaemonInternalTool(
         headers: {
           'Content-Type': 'application/json; charset=utf-8',
           'Content-Length': body.length,
+          'X-Turbo-Session': sessionId,
           ...(token ? { Authorization: `Bearer ${token}` } : {})
         },
         timeout: timeoutMs

@@ -3,6 +3,8 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { assertOutsideDenyZone, isHardDeniedPackage, policyDenied } from './deny-zones.mjs';
+export { HARD_DENY_PACKAGE_SUBSTRINGS, isHardDeniedPackage } from './deny-zones.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -18,21 +20,6 @@ export const HARD_DENY_COMMAND_SUBSTRINGS = [
   'fastboot',
   'dd if=',
   'rm -rf /'
-];
-
-export const HARD_DENY_PACKAGE_SUBSTRINGS = [
-  'bank',
-  'vcb',
-  'vietcombank',
-  'techcombank',
-  'mbbank',
-  'bidv',
-  'vietinbank',
-  'momo',
-  'zalopay',
-  'vnpay',
-  'shopeepay',
-  'paypal'
 ];
 
 export const KEY_EVENT_MAP = {
@@ -225,17 +212,6 @@ export function isHardDeniedCommand(text) {
   return null;
 }
 
-export function isHardDeniedPackage(pkg) {
-  if (typeof pkg !== 'string' || !pkg) return null;
-  const lower = pkg.toLowerCase();
-  for (const pat of HARD_DENY_PACKAGE_SUBSTRINGS) {
-    if (lower.includes(pat)) {
-      return pat;
-    }
-  }
-  return null;
-}
-
 export function decodeXmlEntities(str) {
   if (!str) return '';
   return str
@@ -266,27 +242,11 @@ export function parseBoundsCenter(boundsStr) {
   };
 }
 
-/**
- * Parse uiautomator dump XML into compact lines:
- * First line: current app package
- * Subsequent lines: [n] Class "text" desc="..." id=res-id clickable (cx,cy)
- * Only nodes with text, desc or clickable; max 6000 chars.
- */
-export function parseUiTreeXml(xml, options = {}) {
-  const maxChars = typeof options === 'number' ? options : (options.maxChars ?? 6000);
-  const explicitPkg = typeof options === 'string' ? options : options.currentPackage;
-
-  if (typeof xml !== 'string' || !xml.trim()) {
-    const fallbackPkg = explicitPkg || 'unknown';
-    return fallbackPkg.slice(0, maxChars);
-  }
-
+function parseUiNodes(xml) {
   const nodeTagRegex = /<node\b((?:[^>"']|"[^"]*"|'[^']*')*)>/g;
   const attrRegex = /([a-zA-Z0-9_:-]+)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
 
   const rawNodes = [];
-  const packageCounts = new Map();
-  let firstPackage = '';
 
   let tagMatch;
   while ((tagMatch = nodeTagRegex.exec(xml)) !== null) {
@@ -298,11 +258,28 @@ export function parseUiTreeXml(xml, options = {}) {
       const val = decodeXmlEntities(attrMatch[2] ?? attrMatch[3] ?? '');
       attrs[key] = val;
     }
+    rawNodes.push(attrs);
+  }
+  return rawNodes;
+}
+
+/**
+ * Format uiautomator XML as a package line plus compact text/clickable nodes,
+ * with center coordinates and masked password text; max 6000 chars.
+ */
+export function parseUiTreeXml(xml, options = {}) {
+  const maxChars = typeof options === 'number' ? options : (options.maxChars ?? 6000);
+  const explicitPkg = typeof options === 'string' ? options : options.currentPackage;
+  if (typeof xml !== 'string' || !xml.trim()) return (explicitPkg || 'unknown').slice(0, maxChars);
+
+  const rawNodes = parseUiNodes(xml);
+  const packageCounts = new Map();
+  let firstPackage = '';
+  for (const attrs of rawNodes) {
     if (attrs.package) {
       if (!firstPackage) firstPackage = attrs.package;
       packageCounts.set(attrs.package, (packageCounts.get(attrs.package) || 0) + 1);
     }
-    rawNodes.push(attrs);
   }
 
   let detectedPackage = explicitPkg || '';
@@ -323,8 +300,9 @@ export function parseUiTreeXml(xml, options = {}) {
   let index = 1;
 
   for (const attrs of rawNodes) {
-    const text = (attrs.text || '').replace(/\s+/g, ' ').trim();
-    const desc = (attrs['content-desc'] || '').replace(/\s+/g, ' ').trim();
+    const password = attrs.password === 'true';
+    const text = (password ? '••••' : (attrs.text || '')).replace(/\s+/g, ' ').trim();
+    const desc = (password ? '' : (attrs['content-desc'] || '')).replace(/\s+/g, ' ').trim();
     const clickable = attrs.clickable === 'true';
 
     if (!text && !desc && !clickable) {
@@ -516,15 +494,31 @@ export function createAndroidTools(customRunner) {
   const isDefault = !customRunner;
   const runner = isDefault ? createDefaultRunner() : normalizeRunner(customRunner);
 
-  async function getCurrentPackageFast() {
+  let hasFocusedPassword = false;
+
+  async function getCurrentAppInfo() {
     const res = await runner.hostShell(
       "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp|mTopFullscreenOpaqueWindowState|ResumedActivity'"
     );
-    const parsed = parseCurrentAppFromDumpsys(res.stdout);
-    return parsed.package !== 'unknown' ? parsed.package : '';
+    let parsed = parseCurrentAppFromDumpsys(res.stdout);
+    if (parsed.package === 'unknown') {
+      const fullRes = await runner.hostShell('dumpsys window');
+      parsed = parseCurrentAppFromDumpsys(fullRes.stdout);
+    }
+    return parsed;
+  }
+
+  async function checkForeground() {
+    const app = await getCurrentAppInfo();
+    assertOutsideDenyZone(app.package);
+    if (app.package === 'unknown') {
+      throw policyDenied('Từ chối: không xác định được ứng dụng đang hiển thị để kiểm tra vùng cấm.');
+    }
+    return app.package;
   }
 
   async function captureScreenPng(maxSide = 720) {
+    await checkForeground();
     const clampedMax = Math.max(64, Math.min(2944, Math.round(Number(maxSide) || 720)));
     const dumpPath = '/data/local/tmp/turbo_screen.png';
     const capRes = await runner.hostShell(`screencap -p ${dumpPath}`);
@@ -538,6 +532,7 @@ export function createAndroidTools(customRunner) {
   }
 
   async function uiTree() {
+    await checkForeground();
     const dumpPath = '/data/local/tmp/turbo_uidump.xml';
     // Dump and cat in one host shell call; uiautomator fails with "could not get idle state" while an app animates, so retry.
     let xml = '';
@@ -554,12 +549,12 @@ export function createAndroidTools(customRunner) {
       return { content: [{ type: 'text', text: `Không đọc được cây giao diện (uiautomator: ${lastErr || 'không có dữ liệu'}). Thử lại sau 1 giây hoặc dùng screenshot.` }], isError: true };
     }
 
-    let currentPackage = '';
-    try {
-      currentPackage = await getCurrentPackageFast();
-    } catch {
-      currentPackage = '';
-    }
+    const currentPackage = await checkForeground();
+    const nodes = parseUiNodes(xml);
+    for (const node of nodes) assertOutsideDenyZone(node.package);
+    // Best effort from the last complete tree, including nodes beyond the output limit.
+    // Retain only this flag, never the XML or password text.
+    hasFocusedPassword = nodes.some((node) => node.password === 'true' && node.focused === 'true');
 
     const formatted = parseUiTreeXml(xml, {
       currentPackage: currentPackage || undefined,
@@ -588,6 +583,7 @@ export function createAndroidTools(customRunner) {
   }
 
   async function tap(args = {}) {
+    await checkForeground();
     const x = Math.round(Number(args.x));
     const y = Math.round(Number(args.y));
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
@@ -610,6 +606,7 @@ export function createAndroidTools(customRunner) {
   }
 
   async function swipe(args = {}) {
+    await checkForeground();
     const x1 = Math.round(Number(args.x1));
     const y1 = Math.round(Number(args.y1));
     const x2 = Math.round(Number(args.x2));
@@ -667,6 +664,10 @@ export function createAndroidTools(customRunner) {
   }
 
   async function typeText(args = {}) {
+    await checkForeground();
+    if (hasFocusedPassword) {
+      throw policyDenied('Từ chối nhập văn bản: ô đang được chọn là ô mật khẩu. Vui lòng tự nhập mật khẩu.');
+    }
     const text = args.text;
     const escaped = escapeInputText(text);
     if (!escaped.ok) {
@@ -799,14 +800,7 @@ export function createAndroidTools(customRunner) {
   }
 
   async function currentApp() {
-    const res = await runner.hostShell(
-      "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp|mTopFullscreenOpaqueWindowState|ResumedActivity'"
-    );
-    let parsed = parseCurrentAppFromDumpsys(res.stdout);
-    if (parsed.package === 'unknown') {
-      const fullRes = await runner.hostShell('dumpsys window');
-      parsed = parseCurrentAppFromDumpsys(fullRes.stdout);
-    }
+    const parsed = await getCurrentAppInfo();
     const detail = parsed.activity ? `${parsed.package}/${parsed.activity}` : parsed.package;
     return {
       content: [{ type: 'text', text: `Đã kiểm tra ứng dụng hiện tại: ${detail}` }],
@@ -966,7 +960,8 @@ export function createAndroidTools(customRunner) {
             text: `Lỗi khi thực thi ${name}: ${err?.message || String(err)}`
           }
         ],
-        isError: true
+        isError: true,
+        ...(err?.code === 'POLICY_DENY' ? { decision: 'deny' } : {})
       };
     }
   }
