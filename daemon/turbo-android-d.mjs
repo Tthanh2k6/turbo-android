@@ -7,6 +7,8 @@ import http from 'node:http';
 import path from 'node:path';
 import { createClaudeAdapter } from './adapters/claude.mjs';
 import { createCodexAdapter } from './adapters/codex.mjs';
+import { createGeminiAdapter } from './adapters/gemini.mjs';
+import { createOpenCodeAdapter } from './adapters/opencode.mjs';
 import { oneLine, evaluatePolicy, summarizeToolUse } from './agent-policy.mjs';
 export * from './agent-policy.mjs';
 export { extractToolResultInfo, mapClaudeStreamLine, buildControlResponse, buildUserStreamInput } from './adapters/claude.mjs';
@@ -335,7 +337,9 @@ export function createDaemon(options = {}) {
       if (key.startsWith(`${session.id}:`)) recentlyApproved.delete(key);
     }
 
-    if (!session.proc || session.proc.exitCode !== null) {
+    const hasRunningProc = Boolean(session.proc && session.proc.exitCode === null);
+    if (!hasRunningProc && session.agent !== 'opencode') {
+      adapters[session.agent]?.stop(session);
       if (session.state !== 'idle') {
         emitEvent(session, {
           type: 'status',
@@ -346,19 +350,27 @@ export function createDaemon(options = {}) {
       return;
     }
 
-    emitEvent(session, {
-      type: 'status',
-      state: 'stopping',
-      detail: 'Đang dừng...'
-    });
+    if (session.state !== 'idle') {
+      emitEvent(session, {
+        type: 'status',
+        state: 'stopping',
+        detail: 'Đang dừng...'
+      });
+    }
 
     adapters[session.agent]?.stop(session);
   }
 
   const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
-    isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent)) };
-  const adapters = { claude: createClaudeAdapter(adapterContext), codex: createCodexAdapter(adapterContext) };
+    isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent)),
+    opencodePort: options.opencodePort, opencodeBaseUrl: options.opencodeBaseUrl, opencodeIdleMs: options.opencodeIdleMs };
+  const adapters = {
+    claude: createClaudeAdapter(adapterContext),
+    codex: createCodexAdapter(adapterContext),
+    gemini: createGeminiAdapter(adapterContext),
+    opencode: createOpenCodeAdapter(adapterContext)
+  };
 
   async function handleRequest(req, res) {
     const authHeader = String(req.headers.authorization || '');
@@ -465,8 +477,8 @@ export function createDaemon(options = {}) {
         }
 
         if (!adapters[session.agent]) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
-        if (session.agent === 'codex' && ['running', 'stopping'].includes(session.state)) {
-          sendJson(res, 409, { error: 'Codex is busy; stop or wait for the current turn' }); return;
+        if (session.agent !== 'claude' && ['running', 'stopping'].includes(session.state)) {
+          sendJson(res, 409, { error: `${session.agent} is busy; stop or wait for the current turn` }); return;
         }
 
         if (session.title === 'Phiên mới') {
@@ -479,10 +491,17 @@ export function createDaemon(options = {}) {
           text
         });
 
+        const runningDetail = {
+          claude: 'Đang chạy Claude Code...',
+          codex: 'Đang chạy Codex...',
+          gemini: 'Đang chạy Gemini CLI...',
+          opencode: 'Đang chạy OpenCode...'
+        }[session.agent] || `Đang chạy ${session.agent}...`;
+
         emitEvent(session, {
           type: 'status',
           state: 'running',
-          detail: session.agent === 'codex' ? 'Đang chạy Codex...' : 'Đang chạy Claude Code...'
+          detail: runningDetail
         });
 
         adapters[session.agent].send(session, text);
