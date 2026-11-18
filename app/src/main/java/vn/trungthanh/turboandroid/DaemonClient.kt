@@ -19,6 +19,7 @@ data class AgentInfo(
     val id: String,
     val name: String,
     val available: Boolean,
+    val loggedIn: Boolean = false,
     val version: String = "",
 )
 
@@ -114,11 +115,26 @@ object DaemonConfig {
     private const val KEY_URL = "daemon_url"
     private const val KEY_TOKEN = "daemon_token"
     private const val KEY_TOKEN_FILE_MTIME = "token_file_mtime"
+    private const val KEY_SELECTED_AGENT = "selected_agent"
     const val DEFAULT_URL = "http://127.0.0.1:8765"
+    const val DEFAULT_AGENT = "claude"
 
     fun loadUrl(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         return prefs.getString(KEY_URL, DEFAULT_URL)?.trim()?.ifEmpty { DEFAULT_URL } ?: DEFAULT_URL
+    }
+
+    fun loadSelectedAgent(context: Context): String {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val saved = prefs.getString(KEY_SELECTED_AGENT, DEFAULT_AGENT)?.trim()?.lowercase().orEmpty()
+        return if (saved in setOf("claude", "codex", "gemini", "opencode")) saved else DEFAULT_AGENT
+    }
+
+    fun saveSelectedAgent(context: Context, agentId: String) {
+        val clean = agentId.trim().lowercase().ifEmpty { DEFAULT_AGENT }
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putString(KEY_SELECTED_AGENT, clean)
+            .apply()
     }
 
     /**
@@ -187,11 +203,24 @@ object DaemonConfig {
 object DaemonApi {
 
     val defaultAgents = listOf(
-        AgentInfo("claude", "Claude Code", true, "2.1.312"),
-        AgentInfo("codex", "Codex", false, ""),
-        AgentInfo("gemini", "Gemini", false, ""),
-        AgentInfo("opencode", "opencode", false, ""),
+        AgentInfo("claude", "Claude Code", available = true, loggedIn = true, version = "2.1.312"),
+        AgentInfo("codex", "Codex", available = true, loggedIn = false, version = "0.170.0"),
+        AgentInfo("gemini", "Gemini CLI", available = true, loggedIn = false, version = "0.68.0"),
+        AgentInfo("opencode", "OpenCode", available = true, loggedIn = false, version = "1.19.6"),
     )
+
+    private fun extractErrorMessage(code: Int, raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("{")) {
+            try {
+                val obj = JSONObject(trimmed)
+                val err = obj.optString("error").ifEmpty { obj.optString("message") }
+                if (err.isNotBlank()) return err
+            } catch (_: Exception) {
+            }
+        }
+        return if (trimmed.isNotEmpty()) "HTTP $code: $trimmed" else "HTTP $code"
+    }
 
     private fun openConnection(
         baseUrl: String,
@@ -250,16 +279,19 @@ object DaemonApi {
                         when (id) {
                             "claude" -> "Claude Code"
                             "codex" -> "Codex"
-                            "gemini" -> "Gemini"
-                            "opencode" -> "opencode"
+                            "gemini" -> "Gemini CLI"
+                            "opencode" -> "OpenCode"
                             else -> id
                         }
                     }
+                    val available = a.optBoolean("available", false)
+                    val loggedIn = if (a.has("loggedIn")) a.optBoolean("loggedIn", false) else available
                     parsedAgents.add(
                         AgentInfo(
                             id = id,
                             name = name,
-                            available = a.optBoolean("available", false),
+                            available = available,
+                            loggedIn = loggedIn,
                             version = a.optString("version", ""),
                         ),
                     )
@@ -337,9 +369,10 @@ object DaemonApi {
             val code = conn.responseCode
             val raw = readBody(conn)
             if (code !in 200..299) {
-                return Result.failure(IllegalStateException("HTTP $code: $raw"))
+                return Result.failure(IllegalStateException(extractErrorMessage(code, raw)))
             }
-            val id = JSONObject(raw).optString("id")
+            val obj = JSONObject(raw)
+            val id = obj.optString("id").ifEmpty { obj.optJSONObject("session")?.optString("id").orEmpty() }
             if (id.isEmpty()) {
                 Result.failure(IllegalStateException("Daemon không trả về session id"))
             } else {
@@ -364,7 +397,7 @@ object DaemonApi {
             val code = conn.responseCode
             val raw = readBody(conn)
             if (code !in 200..299) {
-                Result.failure(IllegalStateException("HTTP $code: $raw"))
+                Result.failure(IllegalStateException(extractErrorMessage(code, raw)))
             } else {
                 Result.success(Unit)
             }

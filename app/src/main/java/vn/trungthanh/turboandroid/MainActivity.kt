@@ -38,6 +38,7 @@ class MainActivity : ComponentActivity() {
     private var currentScreen by mutableStateOf("chat")
     private var daemonUrl by mutableStateOf(DaemonConfig.DEFAULT_URL)
     private var daemonToken by mutableStateOf("")
+    private var selectedAgent by mutableStateOf(DaemonConfig.DEFAULT_AGENT)
 
     private var healthStatus by mutableStateOf<HealthStatus?>(null)
     private var checkingHealth by mutableStateOf(false)
@@ -68,6 +69,7 @@ class MainActivity : ComponentActivity() {
 
         daemonUrl = DaemonConfig.loadUrl(this)
         daemonToken = DaemonConfig.loadToken(this)
+        selectedAgent = DaemonConfig.loadSelectedAgent(this)
 
         setContent {
             MaterialTheme(
@@ -91,8 +93,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
 
-                val activeTitle = sessions.find { it.id == activeSessionId }?.title
-                    ?: if (activeSessionId != null) "Phiên #${activeSessionId!!.take(6)}" else "Phiên Claude Code"
+                val activeSession = sessions.find { it.id == activeSessionId }
+                val activeSessionAgent = activeSession?.agent?.ifEmpty { selectedAgent } ?: selectedAgent
+                val activeTitle = activeSession?.title
+                    ?: if (activeSessionId != null) {
+                        "Phiên #${activeSessionId!!.take(6)}"
+                    } else {
+                        "Phiên ${agentVisualFor(activeSessionAgent).displayName}"
+                    }
 
                 Crossfade(targetState = currentScreen, label = "screen") { screen ->
                     when (screen) {
@@ -126,6 +134,8 @@ class MainActivity : ComponentActivity() {
                             sessions = sessions,
                             activeSessionId = activeSessionId,
                             activeSessionTitle = activeTitle,
+                            activeSessionAgentId = activeSessionAgent,
+                            selectedAgentId = selectedAgent,
                             sessionState = sessionState,
                             sessionStatusDetail = sessionStatusDetail,
                             timeline = timeline,
@@ -139,7 +149,12 @@ class MainActivity : ComponentActivity() {
                             screenLoading = screenLoading,
                             screenUpdatedLabel = screenUpdatedLabel,
                             onSelectSession = { id -> selectSession(id) },
-                            onCreateSession = { createNewSessionAndSwitch() },
+                            onSelectAgent = { agentId ->
+                                val clean = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
+                                selectedAgent = clean
+                                DaemonConfig.saveSelectedAgent(this@MainActivity, clean)
+                            },
+                            onCreateSession = { createNewSessionAndSwitch(selectedAgent) },
                             onSendMessage = { text -> sendUserMessage(text) },
                             onStopSession = { stopActiveSession() },
                             onRefreshScreen = { fullRes -> refreshScreenThumbnail(fullRes) },
@@ -301,17 +316,21 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun createNewSessionAndSwitch(onCreated: ((String) -> Unit)? = null) {
+    private fun createNewSessionAndSwitch(
+        agentId: String = selectedAgent,
+        onCreated: ((String) -> Unit)? = null,
+    ) {
         val url = daemonUrl
         val token = daemonToken
+        val chosenAgent = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
         ioScope.launch {
             val res = withContext(Dispatchers.IO) {
-                DaemonApi.createSession(url, token, agent = "claude", cwd = "/home/thanh")
+                DaemonApi.createSession(url, token, agent = chosenAgent, cwd = "/home/thanh")
             }
             res.onSuccess { newId ->
                 val newSummary = SessionSummary(
                     id = newId,
-                    agent = "claude",
+                    agent = chosenAgent,
                     title = "Phiên mới #${newId.take(5)}",
                     cwd = "/home/thanh",
                     state = "idle",
@@ -329,7 +348,7 @@ class MainActivity : ComponentActivity() {
     private fun sendUserMessage(text: String) {
         val currentId = activeSessionId
         if (currentId == null) {
-            createNewSessionAndSwitch { createdId ->
+            createNewSessionAndSwitch(selectedAgent) { createdId ->
                 postMessageToSession(createdId, text)
             }
         } else {
@@ -367,8 +386,9 @@ class MainActivity : ComponentActivity() {
         val sessionId = activeSessionId ?: return
         val url = daemonUrl
         val token = daemonToken
+        val sessionAgent = sessions.find { it.id == sessionId }?.agent ?: selectedAgent
         sessionState = "stopping"
-        sessionStatusDetail = "SIGINT → Claude Code"
+        sessionStatusDetail = "SIGINT → ${agentVisualFor(sessionAgent).displayName}"
 
         ioScope.launch {
             val res = withContext(Dispatchers.IO) {

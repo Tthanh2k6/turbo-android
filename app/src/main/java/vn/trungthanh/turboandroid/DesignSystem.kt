@@ -45,6 +45,10 @@ val CodeSurface = Color(0xFF0D0F12)
 val Hairline = Color(0xFF252932)
 
 val ClaudeAmber = Color(0xFFE57C48)
+val CodexGreen = Color(0xFF34D399)
+val GeminiBlue = Color(0xFF60A5FA)
+val OpenCodeNeutral = Color(0xFFA3ABB8)
+
 val TextPrimary = Color(0xFFF3F4F6)
 val TextSecondary = Color(0xFFC2C7D0)
 val TextMuted = Color(0xFF848B98)
@@ -55,6 +59,57 @@ val DangerRed = Color(0xFFFF3B30)
 
 val CardRadius = 14.dp
 val CardShape = RoundedCornerShape(CardRadius)
+
+data class AgentVisual(
+    val id: String,
+    val displayName: String,
+    val shortBadge: String,
+    val tint: Color,
+    val loginCommand: String?,
+)
+
+fun agentVisualFor(agentId: String): AgentVisual {
+    return when (agentId.trim().lowercase()) {
+        "claude" -> AgentVisual(
+            id = "claude",
+            displayName = "Claude Code",
+            shortBadge = "Claude",
+            tint = ClaudeAmber,
+            loginCommand = "claude login",
+        )
+        "codex" -> AgentVisual(
+            id = "codex",
+            displayName = "Codex",
+            shortBadge = "Codex",
+            tint = CodexGreen,
+            loginCommand = "codex login",
+        )
+        "gemini" -> AgentVisual(
+            id = "gemini",
+            displayName = "Gemini CLI",
+            shortBadge = "Gemini",
+            tint = GeminiBlue,
+            loginCommand = "gemini",
+        )
+        "opencode" -> AgentVisual(
+            id = "opencode",
+            displayName = "OpenCode",
+            shortBadge = "OpenCode",
+            tint = OpenCodeNeutral,
+            loginCommand = "opencode auth login",
+        )
+        else -> {
+            val clean = agentId.trim().ifEmpty { "claude" }
+            AgentVisual(
+                id = clean,
+                displayName = clean,
+                shortBadge = clean.take(10),
+                tint = OpenCodeNeutral,
+                loginCommand = null,
+            )
+        }
+    }
+}
 
 // ───────────────────────────── Vector Line Icons (24x24) ─────────────────────────────
 object Ic {

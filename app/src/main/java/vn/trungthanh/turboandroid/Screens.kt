@@ -77,6 +77,8 @@ fun ChatWorkspaceScreen(
     sessions: List<SessionSummary>,
     activeSessionId: String?,
     activeSessionTitle: String,
+    activeSessionAgentId: String,
+    selectedAgentId: String,
     sessionState: String,
     sessionStatusDetail: String,
     timeline: List<TimelineItem>,
@@ -90,6 +92,7 @@ fun ChatWorkspaceScreen(
     screenLoading: Boolean,
     screenUpdatedLabel: String,
     onSelectSession: (String) -> Unit,
+    onSelectAgent: (String) -> Unit,
     onCreateSession: () -> Unit,
     onSendMessage: (String) -> Unit,
     onStopSession: () -> Unit,
@@ -101,6 +104,14 @@ fun ChatWorkspaceScreen(
     var showAgentPicker by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
     var thumbMinimized by rememberSaveable { mutableStateOf(false) }
+
+    val activeAgentInfo = agents.find { it.id.equals(activeSessionAgentId, ignoreCase = true) }
+    val selectedAgentInfo = agents.find { it.id.equals(selectedAgentId, ignoreCase = true) }
+    val unauthAgentForHint = when {
+        activeAgentInfo != null && activeAgentInfo.available && !activeAgentInfo.loggedIn -> activeAgentInfo
+        selectedAgentInfo != null && selectedAgentInfo.available && !selectedAgentInfo.loggedIn -> selectedAgentInfo
+        else -> null
+    }
 
     BoxWithConstraints(
         modifier = Modifier
@@ -117,6 +128,7 @@ fun ChatWorkspaceScreen(
                 SessionSidebar(
                     sessions = sessions,
                     activeSessionId = activeSessionId,
+                    selectedAgentId = selectedAgentId,
                     sessionState = sessionState,
                     onSelectSession = onSelectSession,
                     onCreateSession = onCreateSession,
@@ -130,7 +142,9 @@ fun ChatWorkspaceScreen(
                 ChatTopBar(
                     showMenuButton = !isWideTablet,
                     activeSessionTitle = activeSessionTitle,
+                    activeSessionAgentId = activeSessionAgentId,
                     sessionState = sessionState,
+                    sessionStatusDetail = sessionStatusDetail,
                     sseConnected = sseConnected,
                     sseReconnecting = sseReconnecting,
                     healthOk = healthOk,
@@ -145,10 +159,19 @@ fun ChatWorkspaceScreen(
                     ReconnectBanner()
                 }
 
+                if (unauthAgentForHint != null) {
+                    AgentLoginHintBanner(
+                        agent = unauthAgentForHint,
+                        isForNextSession = !unauthAgentForHint.id.equals(activeSessionAgentId, ignoreCase = true),
+                    )
+                }
+
                 // Vùng nội dung chính: Timeline + Live Screen Thumbnail + Floating STOP
                 Box(Modifier.weight(1f).fillMaxWidth()) {
                     if (timeline.isEmpty()) {
                         EmptyChatCockpit(
+                            agentName = agents.firstOrNull { it.id.equals(activeSessionAgentId, ignoreCase = true) }?.name
+                                ?: "Claude Code",
                             onQuickPrompt = { prompt ->
                                 draftText = prompt
                             },
@@ -169,7 +192,7 @@ fun ChatWorkspaceScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(timeline, key = { it.id }) { item ->
-                                TimelineRow(item)
+                                TimelineRow(item, activeSessionAgentId)
                             }
                         }
                     }
@@ -209,6 +232,7 @@ fun ChatWorkspaceScreen(
                     text = draftText,
                     onTextChange = { draftText = it },
                     sessionState = sessionState,
+                    activeAgentId = activeSessionAgentId,
                     onSend = {
                         val clean = draftText.trim()
                         if (clean.isNotEmpty()) {
@@ -237,6 +261,7 @@ fun ChatWorkspaceScreen(
                     SessionSidebar(
                         sessions = sessions,
                         activeSessionId = activeSessionId,
+                        selectedAgentId = selectedAgentId,
                         sessionState = sessionState,
                         onSelectSession = { id ->
                             showDrawer = false
@@ -261,6 +286,12 @@ fun ChatWorkspaceScreen(
     if (showAgentPicker) {
         AgentPickerDialog(
             agents = agents,
+            selectedAgentId = selectedAgentId,
+            activeSessionAgentId = activeSessionAgentId,
+            onSelectAgent = { pickedId ->
+                onSelectAgent(pickedId)
+                showAgentPicker = false
+            },
             onDismiss = { showAgentPicker = false },
         )
     }
@@ -277,15 +308,42 @@ fun ChatWorkspaceScreen(
 }
 
 @Composable
+private fun AgentBadge(
+    agentId: String,
+    modifier: Modifier = Modifier,
+) {
+    val vis = agentVisualFor(agentId)
+    Box(
+        modifier = modifier
+            .clip(RoundedCornerShape(5.dp))
+            .background(vis.tint.copy(alpha = 0.15f))
+            .border(1.dp, vis.tint.copy(alpha = 0.38f), RoundedCornerShape(5.dp))
+            .padding(horizontal = 6.dp, vertical = 2.dp),
+        contentAlignment = Alignment.Center,
+    ) {
+        Text(
+            text = vis.shortBadge,
+            color = vis.tint,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.2.sp,
+        )
+    }
+}
+
+@Composable
 private fun SessionSidebar(
     sessions: List<SessionSummary>,
     activeSessionId: String?,
+    selectedAgentId: String,
     sessionState: String,
     onSelectSession: (String) -> Unit,
     onCreateSession: () -> Unit,
     onOpenSettings: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val selectedVis = agentVisualFor(selectedAgentId)
+
     Column(
         modifier = modifier
             .background(PanelBg)
@@ -324,7 +382,7 @@ private fun SessionSidebar(
 
         Spacer(Modifier.height(14.dp))
 
-        // Nút "Phiên mới"
+        // Nút "Phiên mới" (tạo với agent đang chọn)
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -344,6 +402,20 @@ private fun SessionSidebar(
                 fontSize = 14.sp,
                 fontWeight = FontWeight.Bold,
             )
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(Color(0xFF0B0C0E).copy(alpha = 0.18f))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = selectedVis.shortBadge,
+                    color = Color(0xFF0B0C0E),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
         }
 
         Spacer(Modifier.height(16.dp))
@@ -364,13 +436,14 @@ private fun SessionSidebar(
             items(sessions, key = { it.id }) { session ->
                 val isSelected = session.id == activeSessionId
                 val effectiveState = if (isSelected) sessionState else session.state
+                val sessionVis = agentVisualFor(session.agent)
                 val stateColor = when (effectiveState) {
-                    "running", "stopping" -> ClaudeAmber
+                    "running", "stopping" -> sessionVis.tint
                     "error" -> DangerRed
                     else -> StatusGreen
                 }
                 val bg = if (isSelected) ElevatedSurface else Color.Transparent
-                val border = if (isSelected) ClaudeAmber.copy(alpha = 0.45f) else Color.Transparent
+                val border = if (isSelected) sessionVis.tint.copy(alpha = 0.45f) else Color.Transparent
 
                 Column(
                     modifier = Modifier
@@ -383,7 +456,7 @@ private fun SessionSidebar(
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (effectiveState == "running" || effectiveState == "stopping") {
-                            SpinningRing(color = ClaudeAmber, size = 10.dp, stroke = 1.6.dp)
+                            SpinningRing(color = sessionVis.tint, size = 10.dp, stroke = 1.6.dp)
                         } else {
                             StatusDot(color = stateColor, size = 7.dp)
                         }
@@ -397,6 +470,8 @@ private fun SessionSidebar(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f),
                         )
+                        Spacer(Modifier.width(6.dp))
+                        AgentBadge(agentId = session.agent)
                     }
                     Spacer(Modifier.height(3.dp))
                     Text(
@@ -442,7 +517,9 @@ private fun SessionSidebar(
 private fun ChatTopBar(
     showMenuButton: Boolean,
     activeSessionTitle: String,
+    activeSessionAgentId: String,
     sessionState: String,
+    sessionStatusDetail: String,
     sseConnected: Boolean,
     sseReconnecting: Boolean,
     healthOk: Boolean,
@@ -451,8 +528,10 @@ private fun ChatTopBar(
     onOpenAgentPicker: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
-    val claudeAgent = agents.find { it.id == "claude" }
-    val versionTag = claudeAgent?.version?.takeIf { it.isNotEmpty() }?.let { "v$it" }.orEmpty()
+    val activeVis = agentVisualFor(activeSessionAgentId)
+    val matchedAgent = agents.find { it.id.equals(activeSessionAgentId, ignoreCase = true) }
+    val displayName = matchedAgent?.name?.ifEmpty { activeVis.displayName } ?: activeVis.displayName
+    val versionTag = matchedAgent?.version?.takeIf { it.isNotEmpty() }?.let { "v$it" }.orEmpty()
 
     Row(
         modifier = Modifier
@@ -475,23 +554,23 @@ private fun ChatTopBar(
             Spacer(Modifier.width(10.dp))
         }
 
-        // Agent picker chip
+        // Agent picker chip (hiển thị agent của phiên đang mở)
         Row(
             modifier = Modifier
                 .height(36.dp)
                 .surfaceCard(
                     radius = 10.dp,
                     bg = CardSurface,
-                    borderColor = ClaudeAmber.copy(alpha = 0.45f),
+                    borderColor = activeVis.tint.copy(alpha = 0.45f),
                 )
                 .clickable(onClick = onOpenAgentPicker)
                 .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(ClaudeAmber, size = 7.dp)
+            StatusDot(activeVis.tint, size = 7.dp)
             Spacer(Modifier.width(7.dp))
             Text(
-                text = "Claude Code",
+                text = displayName,
                 color = TextPrimary,
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
@@ -522,14 +601,14 @@ private fun ChatTopBar(
                 overflow = TextOverflow.Ellipsis,
             )
             val stateText = when (sessionState) {
-                "running" -> "Đang thực thi trên máy tính bảng…"
-                "stopping" -> "Đang gửi tín hiệu dừng…"
-                "error" -> "Có lỗi trong lượt chạy"
+                "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trên máy tính bảng…" }
+                "stopping" -> sessionStatusDetail.ifEmpty { "Đang gửi tín hiệu dừng…" }
+                "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy" }
                 else -> "Sẵn sàng nhận lệnh · /home/thanh"
             }
             Text(
                 text = stateText,
-                color = if (sessionState == "running") ClaudeAmber else TextMuted,
+                color = if (sessionState == "running") activeVis.tint else TextMuted,
                 fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -580,6 +659,53 @@ private fun ChatTopBar(
 }
 
 @Composable
+private fun AgentLoginHintBanner(
+    agent: AgentInfo,
+    isForNextSession: Boolean,
+) {
+    val vis = agentVisualFor(agent.id)
+    val cmd = vis.loginCommand ?: agent.id
+    Column(Modifier.fillMaxWidth().background(StatusAmber.copy(alpha = 0.12f))) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 7.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            StatusDot(StatusAmber, size = 7.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = if (isForNextSession) {
+                    "Đã chọn ${agent.name} cho phiên tiếp theo · Chưa đăng nhập · chạy với user thanh:"
+                } else {
+                    "${agent.name}: Chưa đăng nhập · chạy với user thanh:"
+                },
+                color = TextSecondary,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+            )
+            Spacer(Modifier.width(6.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(5.dp))
+                    .background(CodeSurface)
+                    .border(1.dp, StatusAmber.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = cmd,
+                    color = StatusAmber,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    fontFamily = FontFamily.Monospace,
+                )
+            }
+        }
+        Box(Modifier.fillMaxWidth().height(1.dp).background(StatusAmber.copy(alpha = 0.25f)))
+    }
+}
+
+@Composable
 private fun ReconnectBanner() {
     Column(Modifier.fillMaxWidth().background(StatusAmber.copy(alpha = 0.14f))) {
         Row(
@@ -603,6 +729,7 @@ private fun ReconnectBanner() {
 
 @Composable
 private fun EmptyChatCockpit(
+    agentName: String,
     onQuickPrompt: (String) -> Unit,
     onSendPromptImmediate: (String) -> Unit,
 ) {
@@ -624,7 +751,7 @@ private fun EmptyChatCockpit(
                 Spacer(Modifier.width(12.dp))
                 Column {
                     Text(
-                        text = "Claude Code · Điều khiển Android trực tiếp",
+                        text = "$agentName · Điều khiển Android trực tiếp",
                         color = TextPrimary,
                         fontSize = 17.sp,
                         fontWeight = FontWeight.Bold,
@@ -638,7 +765,7 @@ private fun EmptyChatCockpit(
             }
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "Nhập yêu cầu bằng tiếng Việt ở khung bên dưới hoặc chạm vào một mẫu lệnh để Claude tự đọc cây giao diện và thao tác từng bước.",
+                text = "Nhập yêu cầu bằng tiếng Việt ở khung bên dưới hoặc chạm vào một mẫu lệnh để $agentName tự đọc cây giao diện và thao tác từng bước.",
                 color = TextSecondary,
                 fontSize = 13.sp,
                 lineHeight = 19.sp,
@@ -706,10 +833,10 @@ private fun EmptyChatCockpit(
 // ───────────────────────────── Dòng sự kiện trong Timeline ─────────────────────────────
 
 @Composable
-private fun TimelineRow(item: TimelineItem) {
+private fun TimelineRow(item: TimelineItem, activeAgentId: String) {
     when (item) {
         is TimelineItem.UserMessage -> UserBubble(item)
-        is TimelineItem.AssistantMessage -> AssistantBubble(item)
+        is TimelineItem.AssistantMessage -> AssistantBubble(item, activeAgentId)
         is TimelineItem.ToolStep -> ToolStepRow(item)
         is TimelineItem.ApprovalNotice -> ApprovalNoticeRow(item)
         is TimelineItem.TurnResult -> TurnResultRow(item)
@@ -745,7 +872,8 @@ private fun UserBubble(item: TimelineItem.UserMessage) {
 }
 
 @Composable
-private fun AssistantBubble(item: TimelineItem.AssistantMessage) {
+private fun AssistantBubble(item: TimelineItem.AssistantMessage, activeAgentId: String) {
+    val vis = agentVisualFor(activeAgentId)
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.Start,
@@ -758,12 +886,12 @@ private fun AssistantBubble(item: TimelineItem.AssistantMessage) {
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(
-                    color = if (item.partial) ClaudeAmber else StatusGreen,
+                    color = if (item.partial) vis.tint else StatusGreen,
                     size = 6.dp,
                 )
                 Spacer(Modifier.width(7.dp))
                 Text(
-                    text = if (item.partial) "Claude Code · đang trả lời…" else "Claude Code",
+                    text = if (item.partial) "${vis.displayName} · đang trả lời…" else vis.displayName,
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -1242,9 +1370,11 @@ private fun MessageComposerBar(
     text: String,
     onTextChange: (String) -> Unit,
     sessionState: String,
+    activeAgentId: String,
     onSend: () -> Unit,
 ) {
     val canSend = text.trim().isNotEmpty()
+    val agentVis = agentVisualFor(activeAgentId)
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -1267,7 +1397,7 @@ private fun MessageComposerBar(
             if (text.isEmpty()) {
                 Text(
                     text = if (sessionState == "running") {
-                        "Nhập tin nhắn tiếp theo cho Claude Code…"
+                        "Nhập tin nhắn tiếp theo cho ${agentVis.displayName}…"
                     } else {
                         "Nhập yêu cầu (vd: Mở Cài đặt rồi vào mục Wi-Fi)…"
                     },
@@ -1316,6 +1446,9 @@ private fun MessageComposerBar(
 @Composable
 private fun AgentPickerDialog(
     agents: List<AgentInfo>,
+    selectedAgentId: String,
+    activeSessionAgentId: String?,
+    onSelectAgent: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     Dialog(onDismissRequest = onDismiss) {
@@ -1345,7 +1478,7 @@ private fun AgentPickerDialog(
             }
             Spacer(Modifier.height(6.dp))
             Text(
-                text = "Các CLI được tìm thấy trong môi trường Debian 13 (/home/thanh):",
+                text = "Áp dụng cho \"Phiên mới\" trong Debian 13 (/home/thanh) · Đã nhớ lựa chọn:",
                 color = TextMuted,
                 fontSize = 12.sp,
             )
@@ -1353,57 +1486,152 @@ private fun AgentPickerDialog(
 
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 agents.forEach { agent ->
-                    val isClaude = agent.id == "claude"
-                    val enabled = agent.available && isClaude
+                    val vis = agentVisualFor(agent.id)
+                    val isSelected = agent.id.equals(selectedAgentId, ignoreCase = true)
+                    val isCurrentSession = activeSessionAgentId != null &&
+                        agent.id.equals(activeSessionAgentId, ignoreCase = true)
+                    val isReady = agent.available && agent.loggedIn
+                    val isNotLoggedIn = agent.available && !agent.loggedIn
+                    val loginCmd = vis.loginCommand ?: agent.id
+
+                    val cardBg = when {
+                        isSelected -> ElevatedSurface
+                        agent.available -> CardSurface
+                        else -> CardSurface.copy(alpha = 0.55f)
+                    }
+                    val cardBorder = when {
+                        isSelected -> vis.tint.copy(alpha = 0.65f)
+                        isNotLoggedIn -> StatusAmber.copy(alpha = 0.3f)
+                        else -> Hairline
+                    }
+
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .surfaceCard(
                                 radius = 12.dp,
-                                bg = if (enabled) ElevatedSurface else CardSurface.copy(alpha = 0.55f),
-                                borderColor = if (enabled) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                                bg = cardBg,
+                                borderColor = cardBorder,
                             )
-                            .clickable(enabled = enabled) { onDismiss() }
+                            .clickable(enabled = agent.available) {
+                                onSelectAgent(agent.id)
+                            }
                             .padding(horizontal = 14.dp, vertical = 12.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         StatusDot(
-                            color = if (agent.available) StatusGreen else TextMuted.copy(alpha = 0.4f),
+                            color = when {
+                                isReady -> vis.tint
+                                isNotLoggedIn -> StatusAmber
+                                else -> TextMuted.copy(alpha = 0.4f)
+                            },
                             size = 8.dp,
                         )
                         Spacer(Modifier.width(11.dp))
                         Column(Modifier.weight(1f)) {
-                            Text(
-                                text = agent.name,
-                                color = if (agent.available) TextPrimary else TextMuted,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                            Text(
-                                text = if (agent.available) {
-                                    "Đang hoạt động${if (agent.version.isNotEmpty()) " · v${agent.version}" else ""}"
-                                } else {
-                                    "chưa cài"
-                                },
-                                color = if (agent.available) ClaudeAmber else TextMuted,
-                                fontSize = 12.sp,
-                            )
-                        }
-                        if (enabled) {
-                            LineIcon(Ic.CHECK, ClaudeAmber, size = 17.dp, stroke = 2.2.dp)
-                        } else {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(Hairline)
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                            ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
                                 Text(
-                                    text = "chưa cài",
-                                    color = TextMuted,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Medium,
+                                    text = agent.name,
+                                    color = if (agent.available) TextPrimary else TextMuted,
+                                    fontSize = 14.sp,
+                                    fontWeight = FontWeight.SemiBold,
                                 )
+                                if (agent.version.isNotEmpty()) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "v${agent.version}",
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                                if (isCurrentSession) {
+                                    Spacer(Modifier.width(6.dp))
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(5.dp))
+                                            .background(vis.tint.copy(alpha = 0.14f))
+                                            .padding(horizontal = 6.dp, vertical = 2.dp),
+                                    ) {
+                                        Text(
+                                            text = "Phiên đang mở",
+                                            color = vis.tint,
+                                            fontSize = 10.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                            }
+                            Spacer(Modifier.height(3.dp))
+                            when {
+                                isReady -> {
+                                    Text(
+                                        text = "Sẵn sàng",
+                                        color = StatusGreen,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                                isNotLoggedIn -> {
+                                    Text(
+                                        text = "Chưa đăng nhập",
+                                        color = StatusAmber,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    Spacer(Modifier.height(4.dp))
+                                    Row(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(6.dp))
+                                            .background(CodeSurface)
+                                            .border(1.dp, StatusAmber.copy(alpha = 0.32f), RoundedCornerShape(6.dp))
+                                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Text(
+                                            text = "user thanh: ",
+                                            color = TextMuted,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                        Text(
+                                            text = loginCmd,
+                                            color = StatusAmber,
+                                            fontSize = 11.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    Text(
+                                        text = "Chưa cài",
+                                        color = TextMuted,
+                                        fontSize = 12.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        when {
+                            isSelected -> {
+                                LineIcon(Ic.CHECK, vis.tint, size = 18.dp, stroke = 2.2.dp)
+                            }
+                            !agent.available -> {
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(6.dp))
+                                        .background(Hairline)
+                                        .padding(horizontal = 8.dp, vertical = 3.dp),
+                                ) {
+                                    Text(
+                                        text = "Chưa cài",
+                                        color = TextMuted,
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                    )
+                                }
                             }
                         }
                     }
@@ -2006,6 +2234,11 @@ fun SettingsScreen(
                 val agents = healthStatus?.agents ?: DaemonApi.defaultAgents
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     agents.forEach { agent ->
+                        val vis = agentVisualFor(agent.id)
+                        val isReady = agent.available && agent.loggedIn
+                        val isNotLoggedIn = agent.available && !agent.loggedIn
+                        val loginCmd = vis.loginCommand ?: agent.id
+
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -2014,52 +2247,88 @@ fun SettingsScreen(
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             StatusDot(
-                                color = if (agent.available) StatusGreen else TextMuted.copy(alpha = 0.4f),
+                                color = when {
+                                    isReady -> vis.tint
+                                    isNotLoggedIn -> StatusAmber
+                                    else -> TextMuted.copy(alpha = 0.4f)
+                                },
                                 size = 8.dp,
                             )
                             Spacer(Modifier.width(10.dp))
                             Column(Modifier.weight(1f)) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Text(
+                                        text = agent.name,
+                                        color = if (agent.available) TextPrimary else TextMuted,
+                                        fontSize = 14.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                    )
+                                    if (agent.version.isNotEmpty()) {
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(
+                                            text = "v${agent.version}",
+                                            color = TextMuted,
+                                            fontSize = 11.sp,
+                                            fontFamily = FontFamily.Monospace,
+                                        )
+                                    }
+                                }
                                 Text(
-                                    text = agent.name,
-                                    color = if (agent.available) TextPrimary else TextMuted,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                Text(
-                                    text = "ID: ${agent.id}",
-                                    color = TextMuted,
+                                    text = if (isNotLoggedIn) {
+                                        "Chưa đăng nhập · user thanh: $loginCmd"
+                                    } else {
+                                        "ID: ${agent.id}"
+                                    },
+                                    color = if (isNotLoggedIn) StatusAmber else TextMuted,
                                     fontSize = 11.sp,
                                     fontFamily = FontFamily.Monospace,
                                 )
                             }
-                            if (agent.available) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(StatusGreen.copy(alpha = 0.14f))
-                                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                                ) {
-                                    Text(
-                                        text = if (agent.version.isNotEmpty()) "Sẵn sàng · v${agent.version}" else "Sẵn sàng",
-                                        color = StatusGreen,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
+                            when {
+                                isReady -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(StatusGreen.copy(alpha = 0.14f))
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = "Sẵn sàng",
+                                            color = StatusGreen,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
                                 }
-                            } else {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .background(Hairline)
-                                        .padding(horizontal = 9.dp, vertical = 4.dp),
-                                ) {
-                                    Text(
-                                        text = "chưa cài",
-                                        color = TextMuted,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
+                                isNotLoggedIn -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(StatusAmber.copy(alpha = 0.14f))
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = "Chưa đăng nhập",
+                                            color = StatusAmber,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                        )
+                                    }
+                                }
+                                else -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(7.dp))
+                                            .background(Hairline)
+                                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                                    ) {
+                                        Text(
+                                            text = "Chưa cài",
+                                            color = TextMuted,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.Medium,
+                                        )
+                                    }
                                 }
                             }
                         }
