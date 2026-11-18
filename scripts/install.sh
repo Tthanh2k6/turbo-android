@@ -14,15 +14,19 @@ DEST_OPT="$CHROOT/opt/turbo-android"
 DEST_ETC="$CHROOT/etc/turbo-android"
 DEST_VAR="$CHROOT/var/lib/turbo-android/sessions"
 
-mkdir -p "$DEST_OPT/daemon" "$DEST_OPT/mcp" "$DEST_ETC" "$DEST_VAR" "$CHROOT/var/log" "$CHROOT/var/run"
+mkdir -p "$DEST_OPT/daemon/adapters" "$DEST_OPT/daemon" "$DEST_OPT/mcp" "$DEST_ETC" "$DEST_VAR" "$CHROOT/var/log" "$CHROOT/var/run"
 
 cp "$SRC_DIR/daemon/turbo-android-d.mjs" "$DEST_OPT/daemon/turbo-android-d.mjs"
+cp "$SRC_DIR/daemon/agent-policy.mjs" "$DEST_OPT/daemon/agent-policy.mjs"
+cp "$SRC_DIR/daemon/adapters/"*.mjs "$DEST_OPT/daemon/adapters/"
 cp "$SRC_DIR/daemon/android-tools.mjs" "$DEST_OPT/daemon/android-tools.mjs"
 cp "$SRC_DIR/daemon/audit-log.mjs" "$DEST_OPT/daemon/audit-log.mjs"
 cp "$SRC_DIR/daemon/deny-zones.mjs" "$DEST_OPT/daemon/deny-zones.mjs"
 cp "$SRC_DIR/daemon/screen.py" "$DEST_OPT/daemon/screen.py"
 cp "$SRC_DIR/mcp/android-mcp.mjs" "$DEST_OPT/mcp/android-mcp.mjs"
 
+chmod 755 "$DEST_OPT/daemon/adapters"
+chmod 644 "$DEST_OPT/daemon/agent-policy.mjs" "$DEST_OPT/daemon/adapters/"*.mjs
 chmod 755 "$DEST_OPT" "$DEST_OPT/daemon" "$DEST_OPT/mcp"
 chmod 755 "$DEST_OPT/daemon/turbo-android-d.mjs" "$DEST_OPT/daemon/screen.py" "$DEST_OPT/mcp/android-mcp.mjs"
 chmod 644 "$DEST_OPT/daemon/android-tools.mjs"

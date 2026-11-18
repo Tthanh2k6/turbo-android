@@ -1,0 +1,501 @@
+import readline from 'node:readline';
+import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
+import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
+export function extractToolResultInfo(block) {
+  const toolUseId = String(block.tool_use_id || block.toolUseId || '');
+  const ok = !block.is_error;
+  const rawContent = block.content;
+
+  let text = '';
+  let hasImage = false;
+
+  if (typeof rawContent === 'string') {
+    text = rawContent;
+  } else if (Array.isArray(rawContent)) {
+    const textParts = [];
+    for (const part of rawContent) {
+      if (!part || typeof part !== 'object') continue;
+      if (part.type === 'text' && typeof part.text === 'string') {
+        textParts.push(part.text);
+      } else if (
+        part.type === 'image' ||
+        part.source?.type === 'base64' ||
+        (typeof part.mimeType === 'string' && part.mimeType.startsWith('image/'))
+      ) {
+        hasImage = true;
+      }
+    }
+    text = textParts.join('\n');
+  } else if (rawContent && typeof rawContent === 'object') {
+    if (typeof rawContent.text === 'string') {
+      text = rawContent.text;
+    }
+    if (rawContent.type === 'image') {
+      hasImage = true;
+    }
+  }
+
+  return {
+    type: 'tool_result',
+    toolUseId,
+    ok,
+    text: text.slice(0, 500),
+    hasImage
+  };
+}
+
+/**
+ * Pure mapper from one Claude Code stream-json stdout line (or parsed object)
+ * to normalized event payloads (without seq/ts/session wrapper) and control metadata.
+ */
+export function mapClaudeStreamLine(lineOrObj) {
+  let obj = lineOrObj;
+  let rawLine = typeof lineOrObj === 'string' ? lineOrObj : '';
+
+  if (typeof lineOrObj === 'string') {
+    const trimmed = lineOrObj.trim();
+    if (!trimmed) {
+      return { events: [], empty: true };
+    }
+    try {
+      obj = JSON.parse(trimmed);
+    } catch {
+      return { events: [], unknown: true, raw: lineOrObj };
+    }
+  }
+
+  if (!obj || typeof obj !== 'object') {
+    return { events: [], unknown: true, raw: rawLine };
+  }
+
+  const events = [];
+  let claudeSessionId;
+  let controlRequest;
+
+  if (typeof obj.session_id === 'string' && obj.session_id) {
+    claudeSessionId = obj.session_id;
+  }
+
+  switch (obj.type) {
+    case 'system': {
+      if (obj.subtype === 'init' && typeof obj.session_id === 'string') {
+        claudeSessionId = obj.session_id;
+      }
+      return { events, claudeSessionId };
+    }
+
+    case 'stream_event': {
+      const inner = obj.event || obj;
+      const delta = inner.delta || obj.delta;
+      if (delta && delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
+        events.push({
+          type: 'assistant_text',
+          text: delta.text,
+          partial: true
+        });
+      }
+      return { events, claudeSessionId };
+    }
+
+    case 'assistant': {
+      const content = obj.message?.content;
+      if (typeof content === 'string' && content) {
+        events.push({
+          type: 'assistant_text',
+          text: content,
+          partial: false
+        });
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== 'object') continue;
+          if (block.type === 'text' && typeof block.text === 'string' && block.text) {
+            events.push({
+              type: 'assistant_text',
+              text: block.text,
+              partial: false
+            });
+          } else if (block.type === 'tool_use') {
+            const toolName = String(block.name || '');
+            const toolInput =
+              block.input && typeof block.input === 'object' ? block.input : {};
+            events.push({
+              type: 'tool_use',
+              toolUseId: String(block.id || ''),
+              tool: toolName,
+              input: toolInput,
+              summary: summarizeToolUse(toolName, toolInput)
+            });
+          }
+        }
+      }
+      return { events, claudeSessionId };
+    }
+
+    case 'user': {
+      const content = obj.message?.content;
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (block && typeof block === 'object' && block.type === 'tool_result') {
+            events.push(extractToolResultInfo(block));
+          }
+        }
+      }
+      return { events, claudeSessionId };
+    }
+
+    case 'result': {
+      const usage = obj.usage || {};
+      events.push({
+        type: 'result',
+        costUsd: Number(obj.total_cost_usd ?? obj.cost_usd ?? obj.costUsd ?? 0),
+        durationMs: Number(obj.duration_ms ?? obj.durationMs ?? 0),
+        numTurns: Number(obj.num_turns ?? obj.numTurns ?? 1),
+        inputTokens: Number(usage.input_tokens ?? obj.inputTokens ?? 0),
+        outputTokens: Number(usage.output_tokens ?? obj.outputTokens ?? 0)
+      });
+      if (obj.is_error) {
+        const errMsg =
+          typeof obj.result === 'string' && obj.result
+            ? obj.result
+            : typeof obj.error === 'string' && obj.error
+              ? obj.error
+              : 'Phiên Claude Code kết thúc với lỗi.';
+        events.push({
+          type: 'error',
+          message: errMsg
+        });
+      }
+      return { events, claudeSessionId, isResult: true };
+    }
+
+    case 'control_request': {
+      const req = obj.request || {};
+      controlRequest = {
+        requestId: String(obj.request_id || ''),
+        subtype: String(req.subtype || ''),
+        toolName: String(req.tool_name || ''),
+        input: req.input && typeof req.input === 'object' ? req.input : {},
+        raw: obj
+      };
+      return { events, claudeSessionId, controlRequest };
+    }
+
+    case 'error': {
+      const msg =
+        typeof obj.message === 'string'
+          ? obj.message
+          : typeof obj.error?.message === 'string'
+            ? obj.error.message
+            : 'Lỗi từ Claude Code';
+      events.push({ type: 'error', message: msg });
+      return { events, claudeSessionId };
+    }
+
+    default:
+      return {
+        events: [],
+        claudeSessionId,
+        unknown: true,
+        raw: rawLine || JSON.stringify(obj)
+      };
+  }
+}
+
+export function buildControlResponse(requestId, behavior, options = {}) {
+  if (behavior === 'allow') {
+    return {
+      type: 'control_response',
+      response: {
+        subtype: 'success',
+        request_id: requestId,
+        response: {
+          behavior: 'allow',
+          updatedInput: options.updatedInput ?? {}
+        }
+      }
+    };
+  }
+  return {
+    type: 'control_response',
+    response: {
+      subtype: 'success',
+      request_id: requestId,
+      response: {
+        behavior: 'deny',
+        message: options.message || 'Người dùng từ chối'
+      }
+    }
+  };
+}
+
+export function buildUserStreamInput(text) {
+  return {
+    type: 'user',
+    message: {
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: String(text ?? '')
+        }
+      ]
+    }
+  };
+}
+
+
+export function createClaudeAdapter(ctx) {
+ const {mcpConfigPath,mcpToken,spawnImpl,emitEvent,saveSessionMeta,appendJsonlLine,auditLog,cancelSessionApprovals,markRecentlyApproved,requestUserApproval}=ctx;
+ let usePermissionPromptsHostFlag=false;
+  function writeToClaudeStdin(session, payloadObj) {
+    if (!session.proc || !session.proc.stdin || session.proc.stdin.destroyed) {
+      return false;
+    }
+    try {
+      session.proc.stdin.write(`${JSON.stringify(payloadObj)}\n`);
+      return true;
+    } catch (err) {
+      process.stderr.write(`[turbo-android-d] stdin write failed: ${err.message}\n`);
+      return false;
+    }
+  }
+
+  async function handleControlRequest(session, ctrl) {
+    const { requestId, subtype, toolName, input } = ctrl;
+
+    if (subtype !== 'can_use_tool') {
+      process.stderr.write(
+        `[turbo-android-d] Unhandled control_request subtype="${subtype}" request_id="${requestId}"\n`
+      );
+      writeToClaudeStdin(session, {
+        type: 'control_response',
+        response: {
+          subtype: 'success',
+          request_id: requestId,
+          response: {}
+        }
+      });
+      return;
+    }
+
+    const policy = evaluatePolicy(toolName, input, { cwd: session.cwd });
+
+    if (policy.decision === 'allow') {
+      markRecentlyApproved(session.id, toolName, input);
+      writeToClaudeStdin(
+        session,
+        buildControlResponse(requestId, 'allow', { updatedInput: input })
+      );
+      return;
+    }
+
+    if (policy.decision === 'deny') {
+      auditLog.append({ type: 'policy_deny', session: session.id, tool: toolName,
+        decision: 'deny', by: 'policy', summary: policy.summary });
+      writeToClaudeStdin(
+        session,
+        buildControlResponse(requestId, 'deny', {
+          message: policy.reason || 'Bị chặn bởi chính sách an toàn'
+        })
+      );
+      return;
+    }
+
+    // policy.decision === 'ask'
+    const resolution = await requestUserApproval(session, {
+      tool: toolName,
+      input,
+      summary: policy.summary,
+      risk: policy.risk || 'medium'
+    });
+
+    if (resolution.decision === 'allow') {
+      writeToClaudeStdin(
+        session,
+        buildControlResponse(requestId, 'allow', { updatedInput: input })
+      );
+    } else {
+      writeToClaudeStdin(
+        session,
+        buildControlResponse(requestId, 'deny', {
+          message: resolution.message || 'Người dùng từ chối'
+        })
+      );
+    }
+  }
+
+  function buildClaudeArgs(session) {
+    const permFlag = usePermissionPromptsHostFlag
+      ? ['--permission-prompts', 'host']
+      : ['--permission-prompt-tool', 'stdio'];
+
+    const args = [
+      '-p',
+      '--input-format',
+      'stream-json',
+      '--output-format',
+      'stream-json',
+      '--verbose',
+      '--include-partial-messages',
+      ...permFlag,
+      '--mcp-config',
+      mcpConfigPath,
+      '--append-system-prompt',
+      SYSTEM_PROMPT_APPEND
+    ];
+
+    if (session.claudeSessionId) {
+      args.push('--resume', session.claudeSessionId);
+    }
+
+    return args;
+  }
+
+  function ensureClaudeProcess(session, initialMessagePayload = null) {
+    if (session.proc && session.proc.exitCode === null && !session.proc.killed) {
+      return session.proc;
+    }
+
+    const args = buildClaudeArgs(session);
+    const child = spawnAsThanh(findBinaryInPath('claude') || 'claude', args, session, mcpToken, spawnImpl);
+    session.proc = child;
+    const spawnedAt = Date.now();
+    let stderrBuf = '';
+    const nativeTools = new Map();
+
+    const rl = readline.createInterface({
+      input: child.stdout,
+      crlfDelay: Infinity
+    });
+
+    rl.on('line', (line) => {
+      const mapped = mapClaudeStreamLine(line);
+      if (mapped.empty) return;
+
+      if (mapped.claudeSessionId && mapped.claudeSessionId !== session.claudeSessionId) {
+        session.claudeSessionId = mapped.claudeSessionId;
+        session.vendorSessionIds.claude = mapped.claudeSessionId;
+        saveSessionMeta(session);
+      }
+
+      if (mapped.unknown) {
+        appendJsonlLine(session.id, {
+          _raw: true,
+          ts: new Date().toISOString(),
+          line: mapped.raw
+        });
+        return;
+      }
+
+      for (const ev of mapped.events) {
+        if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
+          nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
+        } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {
+          auditLog.append({ type: 'tool_executed', session: session.id,
+            ...nativeTools.get(ev.toolUseId), decision: ev.ok ? 'allow' : 'error', by: 'agent' });
+          nativeTools.delete(ev.toolUseId);
+        }
+        emitEvent(session, ev);
+      }
+
+      if (mapped.controlRequest) {
+        handleControlRequest(session, mapped.controlRequest).catch((err) => {
+          process.stderr.write(
+            `[turbo-android-d] control_request error: ${err?.stack || err}\n`
+          );
+        });
+      }
+
+      if (mapped.isResult) {
+        emitEvent(session, {
+          type: 'status',
+          state: 'idle',
+          detail: 'Hoàn tất'
+        });
+      }
+    });
+
+    child.stderr.on('data', (chunk) => {
+      const text = chunk.toString('utf8');
+      stderrBuf += text;
+      if (stderrBuf.length > 8192) {
+        stderrBuf = stderrBuf.slice(-8192);
+      }
+    });
+
+    child.on('error', (err) => {
+      emitEvent(session, {
+        type: 'error',
+        message: `Không thể chạy Claude Code: ${err.message}`
+      });
+      emitEvent(session, {
+        type: 'status',
+        state: 'error',
+        detail: err.message
+      });
+    });
+
+    child.on('close', (code, signal) => {
+      if (session.stopTimer) {
+        clearTimeout(session.stopTimer);
+        session.stopTimer = null;
+      }
+      if (session.proc === child) {
+        session.proc = null;
+      }
+
+      // Automatic fallback if CLI rejected --permission-prompt-tool in favor of --permission-prompts host
+      if (
+        !usePermissionPromptsHostFlag &&
+        Date.now() - spawnedAt < 4000 &&
+        /unknown option.*permission-prompt-tool/i.test(stderrBuf)
+      ) {
+        usePermissionPromptsHostFlag = true;
+        process.stderr.write(
+          '[turbo-android-d] Retrying claude with --permission-prompts host\n'
+        );
+        ensureClaudeProcess(session, initialMessagePayload);
+        if (initialMessagePayload) {
+          writeToClaudeStdin(session, initialMessagePayload);
+        }
+        return;
+      }
+
+      cancelSessionApprovals(session.id, 'Tiến trình Claude đã kết thúc');
+
+      if (session.state === 'stopping') {
+        emitEvent(session, {
+          type: 'status',
+          state: 'idle',
+          detail: 'Đã dừng'
+        });
+      } else if (session.state === 'running') {
+        if (code !== 0 && signal !== 'SIGINT' && signal !== 'SIGTERM') {
+          const msg = stderrBuf.trim().slice(-400) || `Claude thoát với mã ${code}`;
+          emitEvent(session, {
+            type: 'error',
+            message: msg
+          });
+          emitEvent(session, {
+            type: 'status',
+            state: 'error',
+            detail: msg
+          });
+        } else {
+          emitEvent(session, {
+            type: 'status',
+            state: 'idle',
+            detail: 'Hoàn tất'
+          });
+        }
+      }
+    });
+
+    return child;
+  }
+
+
+ return { start:ensureClaudeProcess, resume:ensureClaudeProcess, stop:stopProcess,
+ send(session,text) {const payload=buildUserStreamInput(text); ensureClaudeProcess(session,payload); writeToClaudeStdin(session,payload);},
+ answerApproval:writeToClaudeStdin };
+}

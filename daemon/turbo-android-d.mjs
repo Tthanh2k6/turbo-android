@@ -5,633 +5,16 @@ import fsSync from 'node:fs';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
-import readline from 'node:readline';
+import { createClaudeAdapter } from './adapters/claude.mjs';
+import { createCodexAdapter } from './adapters/codex.mjs';
+import { oneLine, evaluatePolicy, summarizeToolUse } from './agent-policy.mjs';
+export * from './agent-policy.mjs';
+export { extractToolResultInfo, mapClaudeStreamLine, buildControlResponse, buildUserStreamInput } from './adapters/claude.mjs';
+import { DAEMON_VERSION, DEFAULT_PORT, DEFAULT_HOST, DEFAULT_TOKEN_PATH, DEFAULT_SESSIONS_DIR, DEFAULT_MCP_CONFIG_PATH, THANH_HOME, THANH_PATH, APPROVAL_TIMEOUT_MS, findBinaryInPath } from './adapters/base.mjs';
+export * from './adapters/base.mjs';
 import { fileURLToPath } from 'node:url';
 import { createAuditLog, DEFAULT_AUDIT_PATH } from './audit-log.mjs';
-import {
-  createAndroidTools,
-  isHardDeniedCommand,
-  isHardDeniedPackage
-} from './android-tools.mjs';
-
-export const DAEMON_VERSION = '0.1.0';
-export const DEFAULT_PORT = 8765;
-export const DEFAULT_HOST = '127.0.0.1';
-export const DEFAULT_TOKEN_PATH = '/etc/turbo-android/token';
-export const DEFAULT_SESSIONS_DIR = '/var/lib/turbo-android/sessions';
-export const DEFAULT_MCP_CONFIG_PATH = '/opt/turbo-android/mcp.json';
-export const THANH_UID = 10297;
-export const THANH_GID = 10297;
-export const THANH_HOME = '/home/thanh';
-export const THANH_PATH = '/usr/local/bin:/usr/bin:/bin:/home/thanh/.local/bin';
-export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
-
-export const SYSTEM_PROMPT_APPEND =
-  'Bạn đang chạy trên chính máy tính bảng Android của người dùng (có root). Dùng các công cụ mcp__android__* để nhìn và thao tác màn hình: gọi ui_tree trước, chỉ chụp screenshot khi cây giao diện không đủ. Mở trang Cài đặt bằng open_settings, mở app bằng open_app; chỉ dùng root_shell khi không công cụ nào làm được (root_shell luôn phải chờ người dùng duyệt). Trả lời ngắn bằng tiếng Việt.';
-
-export const AUTO_ALLOW_CLAUDE_TOOLS = new Set([
-  'Read',
-  'Glob',
-  'Grep',
-  'LS',
-  'WebFetch',
-  'WebSearch',
-  'TodoWrite'
-]);
-
-export const AUTO_ALLOW_ANDROID_TOOLS = new Set([
-  'ui_tree',
-  'screenshot',
-  'current_app',
-  'list_apps',
-  'tap',
-  'swipe',
-  'type_text',
-  'open_app',
-  'open_settings',
-  'wait'
-]);
-
-export const READ_ONLY_BASH_PREFIXES = [
-  'git status',
-  'git log',
-  'git diff',
-  'ls',
-  'cat',
-  'head',
-  'tail',
-  'pwd',
-  'echo',
-  'df',
-  'du',
-  'free',
-  'uname',
-  'whoami',
-  'date',
-  'find'
-];
-
-function oneLine(str, maxLen = 160) {
-  const cleaned = String(str ?? '').replace(/\s+/g, ' ').trim();
-  if (cleaned.length <= maxLen) return cleaned;
-  return `${cleaned.slice(0, maxLen - 1)}…`;
-}
-
-export function summarizeToolUse(tool, input = {}) {
-  const rawName = String(tool || '');
-  const shortAndroid = rawName.startsWith('mcp__android__')
-    ? rawName.slice('mcp__android__'.length)
-    : null;
-  const args = input && typeof input === 'object' ? input : {};
-
-  if (shortAndroid || AUTO_ALLOW_ANDROID_TOOLS.has(rawName) || ['key', 'root_shell', 'settings_put'].includes(rawName)) {
-    const name = shortAndroid || rawName;
-    switch (name) {
-      case 'tap':
-        return oneLine(`Chạm (${args.x ?? '?'}, ${args.y ?? '?'})`);
-      case 'swipe':
-        return oneLine(
-          `Vuốt (${args.x1 ?? '?'}, ${args.y1 ?? '?'}) -> (${args.x2 ?? '?'}, ${args.y2 ?? '?'})`
-        );
-      case 'ui_tree':
-        return 'Đọc cây giao diện màn hình';
-      case 'screenshot':
-        return 'Chụp ảnh màn hình';
-      case 'type_text':
-        return oneLine(`Nhập chữ: ${args.text ?? ''}`);
-      case 'key':
-        return oneLine(`Nhấn phím ${args.key ?? ''}`);
-      case 'open_app':
-        return oneLine(`Mở app ${args.package ?? ''}`);
-      case 'open_settings':
-        return oneLine(`Mở trang cài đặt ${args.page ?? ''}${args.package ? ' của ' + args.package : ''}`);
-      case 'list_apps':
-        return args.filter
-          ? oneLine(`Liệt kê ứng dụng (lọc: ${args.filter})`)
-          : 'Liệt kê danh sách ứng dụng';
-      case 'current_app':
-        return 'Kiểm tra ứng dụng hiện tại';
-      case 'wait':
-        return oneLine(`Đợi ${args.ms ?? 1000}ms`);
-      case 'root_shell':
-        return oneLine(`Chạy lệnh root: ${args.command ?? ''}`);
-      case 'settings_put':
-        return oneLine(
-          `Đổi cài đặt ${args.namespace ?? ''}.${args.key ?? ''} = ${args.value ?? ''}`
-        );
-      default:
-        break;
-    }
-  }
-
-  switch (rawName) {
-    case 'Bash':
-      return oneLine(`Chạy lệnh: ${args.command ?? ''}`);
-    case 'Read':
-      return oneLine(`Đọc file ${args.file_path || args.path || ''}`);
-    case 'Write':
-      return oneLine(`Ghi file ${args.file_path || args.path || ''}`);
-    case 'Edit':
-    case 'MultiEdit':
-      return oneLine(`Sửa file ${args.file_path || args.path || ''}`);
-    case 'NotebookEdit':
-      return oneLine(`Sửa notebook ${args.notebook_path || args.file_path || ''}`);
-    case 'Glob':
-      return oneLine(`Tìm file: ${args.pattern ?? ''}`);
-    case 'Grep':
-      return oneLine(`Tìm chữ: ${args.pattern ?? ''}`);
-    case 'LS':
-      return oneLine(`Xem thư mục ${args.path || '.'}`);
-    case 'WebFetch':
-      return oneLine(`Tải trang: ${args.url ?? ''}`);
-    case 'WebSearch':
-      return oneLine(`Tìm kiếm web: ${args.query ?? ''}`);
-    case 'TodoWrite':
-      return 'Cập nhật danh sách công việc';
-    default:
-      return oneLine(`Gọi công cụ ${rawName}`);
-  }
-}
-
-export function isPathInsideCwd(targetPath, cwd = THANH_HOME) {
-  if (typeof targetPath !== 'string' || !targetPath.trim()) return false;
-  if (typeof cwd !== 'string' || !cwd.trim()) return false;
-
-  function resolveExistingParent(candidate) {
-    const missing = [];
-    while (true) {
-      try {
-        return path.join(fsSync.realpathSync(candidate), ...missing);
-      } catch (err) {
-        if (err.code !== 'ENOENT') throw err;
-        // A dangling symlink is not a safe nonexistent parent.
-        try {
-          if (fsSync.lstatSync(candidate).isSymbolicLink()) throw new Error('Dangling symlink');
-        } catch (statError) {
-          if (statError.code !== 'ENOENT') throw statError;
-        }
-        const parent = path.dirname(candidate);
-        if (parent === candidate) throw err;
-        missing.unshift(path.basename(candidate));
-        candidate = parent;
-      }
-    }
-  }
-  function resolvePath(candidate, base) {
-    const normalized = candidate.replace(/\\/g, '/');
-    const absolute = path.isAbsolute(normalized) ? normalized : `${base}/${normalized}`;
-    const root = path.parse(absolute).root;
-    let resolved = resolveExistingParent(root);
-    // Resolve each component before processing '..': link/../file follows the
-    // symlink's real parent, not its lexical parent inside the workspace.
-    for (const component of absolute.slice(root.length).split(/[\\/]+/).filter(Boolean)) {
-      resolved = resolveExistingParent(path.join(resolved, component));
-    }
-    return resolved;
-  }
-  try {
-    const normCwd = resolvePath(cwd, process.cwd());
-    const normTarget = resolvePath(targetPath, normCwd);
-    const relative = path.relative(normCwd, normTarget);
-    return relative !== '..' && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
-  } catch {
-    return false;
-  }
-}
-
-export function isReadOnlyBashCommand(command) {
-  if (typeof command !== 'string') return false;
-  const trimmed = command.trim();
-  if (!trimmed) return false;
-
-  // Reject shell chaining, pipes, redirects, command substitution, or multiline scripts
-  if (/[;&|><`\r\n]/.test(trimmed) || trimmed.includes('$(')) {
-    return false;
-  }
-
-  let matchedPrefix = null;
-  for (const prefix of READ_ONLY_BASH_PREFIXES) {
-    if (
-      trimmed === prefix ||
-      trimmed.startsWith(`${prefix} `) ||
-      trimmed.startsWith(`${prefix}\t`)
-    ) {
-      matchedPrefix = prefix;
-      break;
-    }
-  }
-
-  if (!matchedPrefix) return false;
-
-  if (matchedPrefix === 'find') {
-    if (/(?:^|\s)-(delete|exec|execdir|ok|okdir|fprint|fprint0|fprintf|fls)(?:\s|$)/.test(trimmed)) {
-      return false;
-    }
-  }
-
-  return true;
-}
-
-function collectInputStrings(val, out = []) {
-  if (typeof val === 'string') {
-    out.push(val);
-  } else if (Array.isArray(val)) {
-    for (const item of val) collectInputStrings(item, out);
-  } else if (val && typeof val === 'object') {
-    for (const v of Object.values(val)) collectInputStrings(v, out);
-  }
-  return out;
-}
-
-/**
- * Approval policy "easy" (default).
- * Returns { decision: 'allow' | 'deny' | 'ask', risk?: 'medium' | 'high', reason?: string, summary: string, by?: 'policy' }
- */
-export function evaluatePolicy(tool, input = {}, options = {}) {
-  const cwd = options.cwd || THANH_HOME;
-  const rawName = String(tool || '');
-  const shortAndroid = rawName.startsWith('mcp__android__')
-    ? rawName.slice('mcp__android__'.length)
-    : null;
-  const args = input && typeof input === 'object' ? input : {};
-  const summary = summarizeToolUse(rawName, args);
-
-  // 1. Hard deny checks across all tools and arguments
-  const allStrings = collectInputStrings(args);
-  for (const str of allStrings) {
-    const matchedCmd = isHardDeniedCommand(str);
-    if (matchedCmd) {
-      return {
-        decision: 'deny',
-        by: 'policy',
-        reason: `Bị chặn bởi chính sách an toàn (hard-deny: ${matchedCmd})`,
-        summary
-      };
-    }
-  }
-
-  const isOpenApp = rawName === 'mcp__android__open_app' || rawName === 'open_app';
-  if (isOpenApp || typeof args.package === 'string') {
-    const matchedPkg = isHardDeniedPackage(String(args.package || ''));
-    if (matchedPkg) {
-      return {
-        decision: 'deny',
-        by: 'policy',
-        reason: `Bị chặn mở ứng dụng ngân hàng/thanh toán (hard-deny: ${matchedPkg})`,
-        summary
-      };
-    }
-  }
-
-  // Also block launching banking packages via Bash or root_shell
-  if (rawName === 'Bash' || rawName === 'mcp__android__root_shell' || rawName === 'root_shell') {
-    const cmdText = String(args.command || '');
-    if (/\b(monkey|am\s+start)\b/i.test(cmdText)) {
-      const matchedPkg = isHardDeniedPackage(cmdText);
-      if (matchedPkg) {
-        return {
-          decision: 'deny',
-          by: 'policy',
-          reason: `Bị chặn mở ứng dụng ngân hàng/thanh toán qua lệnh shell (${matchedPkg})`,
-          summary
-        };
-      }
-    }
-  }
-
-  // 2. High-risk Android tools that ALWAYS ask
-  const androidName = shortAndroid || rawName;
-  if (androidName === 'root_shell' || androidName === 'settings_put') {
-    return {
-      decision: 'ask',
-      risk: 'high',
-      summary
-    };
-  }
-
-  // 3. Android key tool: POWER asks, other keys auto-allow
-  if (androidName === 'key') {
-    const k = String(args.key || '').trim().toUpperCase();
-    if (k === 'POWER') {
-      return {
-        decision: 'ask',
-        risk: 'medium',
-        summary
-      };
-    }
-    return {
-      decision: 'allow',
-      by: 'policy',
-      summary
-    };
-  }
-
-  // 4. Auto-allow Android tools
-  if (AUTO_ALLOW_ANDROID_TOOLS.has(androidName)) {
-    return {
-      decision: 'allow',
-      by: 'policy',
-      summary
-    };
-  }
-
-  // 5. Auto-allow read-only Claude tools
-  if (AUTO_ALLOW_CLAUDE_TOOLS.has(rawName)) {
-    return {
-      decision: 'allow',
-      by: 'policy',
-      summary
-    };
-  }
-
-  // 6. Bash: auto-allow read-only prefix list, ask for anything else
-  if (rawName === 'Bash') {
-    const command = String(args.command ?? '');
-    if (isReadOnlyBashCommand(command)) {
-      return {
-        decision: 'allow',
-        by: 'policy',
-        summary
-      };
-    }
-    return {
-      decision: 'ask',
-      risk: 'medium',
-      summary
-    };
-  }
-
-  // 7. Edit / Write / MultiEdit / NotebookEdit: allow inside session cwd, ask outside
-  if (
-    rawName === 'Edit' ||
-    rawName === 'Write' ||
-    rawName === 'MultiEdit' ||
-    rawName === 'NotebookEdit'
-  ) {
-    const targetPath = args.file_path || args.notebook_path || args.path || '';
-    if (isPathInsideCwd(targetPath, cwd)) {
-      return {
-        decision: 'allow',
-        by: 'policy',
-        summary
-      };
-    }
-    return {
-      decision: 'ask',
-      risk: 'medium',
-      summary
-    };
-  }
-
-  // 8. Any other tool -> ask
-  return {
-    decision: 'ask',
-    risk: 'medium',
-    summary
-  };
-}
-
-export function extractToolResultInfo(block) {
-  const toolUseId = String(block.tool_use_id || block.toolUseId || '');
-  const ok = !block.is_error;
-  const rawContent = block.content;
-
-  let text = '';
-  let hasImage = false;
-
-  if (typeof rawContent === 'string') {
-    text = rawContent;
-  } else if (Array.isArray(rawContent)) {
-    const textParts = [];
-    for (const part of rawContent) {
-      if (!part || typeof part !== 'object') continue;
-      if (part.type === 'text' && typeof part.text === 'string') {
-        textParts.push(part.text);
-      } else if (
-        part.type === 'image' ||
-        part.source?.type === 'base64' ||
-        (typeof part.mimeType === 'string' && part.mimeType.startsWith('image/'))
-      ) {
-        hasImage = true;
-      }
-    }
-    text = textParts.join('\n');
-  } else if (rawContent && typeof rawContent === 'object') {
-    if (typeof rawContent.text === 'string') {
-      text = rawContent.text;
-    }
-    if (rawContent.type === 'image') {
-      hasImage = true;
-    }
-  }
-
-  return {
-    type: 'tool_result',
-    toolUseId,
-    ok,
-    text: text.slice(0, 500),
-    hasImage
-  };
-}
-
-/**
- * Pure mapper from one Claude Code stream-json stdout line (or parsed object)
- * to normalized event payloads (without seq/ts/session wrapper) and control metadata.
- */
-export function mapClaudeStreamLine(lineOrObj) {
-  let obj = lineOrObj;
-  let rawLine = typeof lineOrObj === 'string' ? lineOrObj : '';
-
-  if (typeof lineOrObj === 'string') {
-    const trimmed = lineOrObj.trim();
-    if (!trimmed) {
-      return { events: [], empty: true };
-    }
-    try {
-      obj = JSON.parse(trimmed);
-    } catch {
-      return { events: [], unknown: true, raw: lineOrObj };
-    }
-  }
-
-  if (!obj || typeof obj !== 'object') {
-    return { events: [], unknown: true, raw: rawLine };
-  }
-
-  const events = [];
-  let claudeSessionId;
-  let controlRequest;
-
-  if (typeof obj.session_id === 'string' && obj.session_id) {
-    claudeSessionId = obj.session_id;
-  }
-
-  switch (obj.type) {
-    case 'system': {
-      if (obj.subtype === 'init' && typeof obj.session_id === 'string') {
-        claudeSessionId = obj.session_id;
-      }
-      return { events, claudeSessionId };
-    }
-
-    case 'stream_event': {
-      const inner = obj.event || obj;
-      const delta = inner.delta || obj.delta;
-      if (delta && delta.type === 'text_delta' && typeof delta.text === 'string' && delta.text) {
-        events.push({
-          type: 'assistant_text',
-          text: delta.text,
-          partial: true
-        });
-      }
-      return { events, claudeSessionId };
-    }
-
-    case 'assistant': {
-      const content = obj.message?.content;
-      if (typeof content === 'string' && content) {
-        events.push({
-          type: 'assistant_text',
-          text: content,
-          partial: false
-        });
-      } else if (Array.isArray(content)) {
-        for (const block of content) {
-          if (!block || typeof block !== 'object') continue;
-          if (block.type === 'text' && typeof block.text === 'string' && block.text) {
-            events.push({
-              type: 'assistant_text',
-              text: block.text,
-              partial: false
-            });
-          } else if (block.type === 'tool_use') {
-            const toolName = String(block.name || '');
-            const toolInput =
-              block.input && typeof block.input === 'object' ? block.input : {};
-            events.push({
-              type: 'tool_use',
-              toolUseId: String(block.id || ''),
-              tool: toolName,
-              input: toolInput,
-              summary: summarizeToolUse(toolName, toolInput)
-            });
-          }
-        }
-      }
-      return { events, claudeSessionId };
-    }
-
-    case 'user': {
-      const content = obj.message?.content;
-      if (Array.isArray(content)) {
-        for (const block of content) {
-          if (block && typeof block === 'object' && block.type === 'tool_result') {
-            events.push(extractToolResultInfo(block));
-          }
-        }
-      }
-      return { events, claudeSessionId };
-    }
-
-    case 'result': {
-      const usage = obj.usage || {};
-      events.push({
-        type: 'result',
-        costUsd: Number(obj.total_cost_usd ?? obj.cost_usd ?? obj.costUsd ?? 0),
-        durationMs: Number(obj.duration_ms ?? obj.durationMs ?? 0),
-        numTurns: Number(obj.num_turns ?? obj.numTurns ?? 1),
-        inputTokens: Number(usage.input_tokens ?? obj.inputTokens ?? 0),
-        outputTokens: Number(usage.output_tokens ?? obj.outputTokens ?? 0)
-      });
-      if (obj.is_error) {
-        const errMsg =
-          typeof obj.result === 'string' && obj.result
-            ? obj.result
-            : typeof obj.error === 'string' && obj.error
-              ? obj.error
-              : 'Phiên Claude Code kết thúc với lỗi.';
-        events.push({
-          type: 'error',
-          message: errMsg
-        });
-      }
-      return { events, claudeSessionId, isResult: true };
-    }
-
-    case 'control_request': {
-      const req = obj.request || {};
-      controlRequest = {
-        requestId: String(obj.request_id || ''),
-        subtype: String(req.subtype || ''),
-        toolName: String(req.tool_name || ''),
-        input: req.input && typeof req.input === 'object' ? req.input : {},
-        raw: obj
-      };
-      return { events, claudeSessionId, controlRequest };
-    }
-
-    case 'error': {
-      const msg =
-        typeof obj.message === 'string'
-          ? obj.message
-          : typeof obj.error?.message === 'string'
-            ? obj.error.message
-            : 'Lỗi từ Claude Code';
-      events.push({ type: 'error', message: msg });
-      return { events, claudeSessionId };
-    }
-
-    default:
-      return {
-        events: [],
-        claudeSessionId,
-        unknown: true,
-        raw: rawLine || JSON.stringify(obj)
-      };
-  }
-}
-
-export function buildControlResponse(requestId, behavior, options = {}) {
-  if (behavior === 'allow') {
-    return {
-      type: 'control_response',
-      response: {
-        subtype: 'success',
-        request_id: requestId,
-        response: {
-          behavior: 'allow',
-          updatedInput: options.updatedInput ?? {}
-        }
-      }
-    };
-  }
-  return {
-    type: 'control_response',
-    response: {
-      subtype: 'success',
-      request_id: requestId,
-      response: {
-        behavior: 'deny',
-        message: options.message || 'Người dùng từ chối'
-      }
-    }
-  };
-}
-
-export function buildUserStreamInput(text) {
-  return {
-    type: 'user',
-    message: {
-      role: 'user',
-      content: [
-        {
-          type: 'text',
-          text: String(text ?? '')
-        }
-      ]
-    }
-  };
-}
+import { createAndroidTools } from './android-tools.mjs';
 
 export function formatSseEvent(eventObj) {
   return `data: ${JSON.stringify(eventObj)}\n\n`;
@@ -639,20 +22,6 @@ export function formatSseEvent(eventObj) {
 
 export function formatSseComment(comment = 'heartbeat') {
   return `: ${String(comment).replace(/[\r\n]+/g, ' ')}\n\n`;
-}
-
-function findBinaryInPath(binName, searchPath = THANH_PATH) {
-  const dirs = searchPath.split(':').filter(Boolean);
-  for (const dir of dirs) {
-    const full = path.join(dir, binName);
-    try {
-      fsSync.accessSync(full, fsSync.constants.X_OK);
-      return full;
-    } catch {
-      // continue
-    }
-  }
-  return null;
 }
 
 function detectBinaryVersion(binPath) {
@@ -670,6 +39,11 @@ function detectBinaryVersion(binPath) {
   }
 }
 
+export function agentLoggedIn(agent, home = THANH_HOME) {
+ const files = {claude:'.claude/.credentials.json',codex:'.codex/auth.json',gemini:'.gemini/oauth_creds.json',opencode:'.local/share/opencode/auth.json'};
+ return Boolean(files[agent] && fsSync.existsSync(path.join(home, files[agent])));
+}
+
 export function detectAgents(searchPath = THANH_PATH) {
   const specs = [
     { id: 'claude', bin: 'claude', name: 'Claude Code' },
@@ -682,7 +56,7 @@ export function detectAgents(searchPath = THANH_PATH) {
     const found = findBinaryInPath(s.bin, searchPath);
     if (!found) {
       return s.id === 'claude'
-        ? { id: s.id, name: s.name, available: false }
+        ? { id: s.id, name: s.name, available: false, loggedIn: agentLoggedIn(s.id) }
         : { id: s.id, available: false };
     }
     const version = detectBinaryVersion(found);
@@ -690,6 +64,7 @@ export function detectAgents(searchPath = THANH_PATH) {
       id: s.id,
       name: s.name,
       available: true,
+      loggedIn: agentLoggedIn(s.id),
       ...(version ? { version } : {})
     };
   });
@@ -736,7 +111,7 @@ export function createDaemon(options = {}) {
   const auditLog = createAuditLog(options.auditPath || DEFAULT_AUDIT_PATH);
 
   let cachedAgents = options.agents || null;
-  let usePermissionPromptsHostFlag = false;
+
 
   const sessions = new Map();
   // pendingApprovals: approvalId -> { approvalId, session, tool, input, summary, risk, ts, resolve, timer }
@@ -779,6 +154,7 @@ export function createDaemon(options = {}) {
           state: 'idle',
           createdAt: new Date().toISOString(),
           claudeSessionId: null,
+          vendorSessionIds: {},
           events: [],
           nextSeq: 1,
           subscribers: new Set(),
@@ -794,9 +170,12 @@ export function createDaemon(options = {}) {
               if (parsed.title) session.title = parsed.title;
               if (parsed.cwd) session.cwd = parsed.cwd;
               if (parsed.createdAt) session.createdAt = parsed.createdAt;
-              if (parsed.claudeSessionId) session.claudeSessionId = parsed.claudeSessionId;
+              if (parsed.vendorSessionIds) Object.assign(session.vendorSessionIds, parsed.vendorSessionIds);
+              if (parsed.claudeSessionId) session.vendorSessionIds.claude = parsed.claudeSessionId;
+              session.claudeSessionId = session.vendorSessionIds.claude || null;
             } else if (typeof parsed.seq === 'number' && typeof parsed.type === 'string') {
               session.events.push(parsed);
+              if (session.events.length > 500) session.events.shift();
               if (parsed.seq >= session.nextSeq) {
                 session.nextSeq = parsed.seq + 1;
               }
@@ -821,6 +200,7 @@ export function createDaemon(options = {}) {
       ...payload
     };
     session.events.push(event);
+    if (session.events.length > 500) session.events.shift();
     appendJsonlLine(session.id, event);
 
     if (event.type === 'status' && event.state) {
@@ -846,7 +226,8 @@ export function createDaemon(options = {}) {
       title: session.title,
       cwd: session.cwd,
       createdAt: session.createdAt,
-      claudeSessionId: session.claudeSessionId
+      claudeSessionId: session.claudeSessionId,
+      vendorSessionIds: session.vendorSessionIds
     });
   }
 
@@ -948,285 +329,6 @@ export function createDaemon(options = {}) {
     }
   }
 
-  function writeToClaudeStdin(session, payloadObj) {
-    if (!session.proc || !session.proc.stdin || session.proc.stdin.destroyed) {
-      return false;
-    }
-    try {
-      session.proc.stdin.write(`${JSON.stringify(payloadObj)}\n`);
-      return true;
-    } catch (err) {
-      process.stderr.write(`[turbo-android-d] stdin write failed: ${err.message}\n`);
-      return false;
-    }
-  }
-
-  async function handleControlRequest(session, ctrl) {
-    const { requestId, subtype, toolName, input } = ctrl;
-
-    if (subtype !== 'can_use_tool') {
-      process.stderr.write(
-        `[turbo-android-d] Unhandled control_request subtype="${subtype}" request_id="${requestId}"\n`
-      );
-      writeToClaudeStdin(session, {
-        type: 'control_response',
-        response: {
-          subtype: 'success',
-          request_id: requestId,
-          response: {}
-        }
-      });
-      return;
-    }
-
-    const policy = evaluatePolicy(toolName, input, { cwd: session.cwd });
-
-    if (policy.decision === 'allow') {
-      markRecentlyApproved(session.id, toolName, input);
-      writeToClaudeStdin(
-        session,
-        buildControlResponse(requestId, 'allow', { updatedInput: input })
-      );
-      return;
-    }
-
-    if (policy.decision === 'deny') {
-      auditLog.append({ type: 'policy_deny', session: session.id, tool: toolName,
-        decision: 'deny', by: 'policy', summary: policy.summary });
-      writeToClaudeStdin(
-        session,
-        buildControlResponse(requestId, 'deny', {
-          message: policy.reason || 'Bị chặn bởi chính sách an toàn'
-        })
-      );
-      return;
-    }
-
-    // policy.decision === 'ask'
-    const resolution = await requestUserApproval(session, {
-      tool: toolName,
-      input,
-      summary: policy.summary,
-      risk: policy.risk || 'medium'
-    });
-
-    if (resolution.decision === 'allow') {
-      writeToClaudeStdin(
-        session,
-        buildControlResponse(requestId, 'allow', { updatedInput: input })
-      );
-    } else {
-      writeToClaudeStdin(
-        session,
-        buildControlResponse(requestId, 'deny', {
-          message: resolution.message || 'Người dùng từ chối'
-        })
-      );
-    }
-  }
-
-  function buildClaudeArgs(session) {
-    const permFlag = usePermissionPromptsHostFlag
-      ? ['--permission-prompts', 'host']
-      : ['--permission-prompt-tool', 'stdio'];
-
-    const args = [
-      '-p',
-      '--input-format',
-      'stream-json',
-      '--output-format',
-      'stream-json',
-      '--verbose',
-      '--include-partial-messages',
-      ...permFlag,
-      '--mcp-config',
-      mcpConfigPath,
-      '--append-system-prompt',
-      SYSTEM_PROMPT_APPEND
-    ];
-
-    if (session.claudeSessionId) {
-      args.push('--resume', session.claudeSessionId);
-    }
-
-    return args;
-  }
-
-  function ensureClaudeProcess(session, initialMessagePayload = null) {
-    if (session.proc && session.proc.exitCode === null && !session.proc.killed) {
-      return session.proc;
-    }
-
-    const args = buildClaudeArgs(session);
-    const spawnOpts = {
-      cwd: fsSync.existsSync(session.cwd) ? session.cwd : process.cwd(),
-      // Clean env: the daemon is started from Android `su`, whose env (TMPDIR=/data/local/tmp, ANDROID_*) breaks Claude Code inside the chroot.
-      env: {
-        TMPDIR: '/tmp',
-        TERM: 'xterm-256color',
-        HOME: THANH_HOME,
-        USER: 'thanh',
-        LOGNAME: 'thanh',
-        PATH: THANH_PATH,
-        LANG: 'C.UTF-8',
-        // Claude Code inherits its environment for stdio MCP servers by default:
-        // https://code.claude.com/docs/en/env-vars (CLAUDE_CODE_MCP_ALLOWLIST_ENV).
-        // Keep the clean env and pass only the scoped token, never appToken.
-        // mcp.json supplies the URL only; no credential file is needed/readable by thanh.
-        TURBO_ANDROID_TOKEN: mcpToken,
-        TURBO_SESSION_ID: session.id
-      },
-      stdio: ['pipe', 'pipe', 'pipe']
-    };
-
-    const claudeBin = findBinaryInPath('claude', THANH_PATH) || 'claude';
-    let child;
-    if (typeof process.getuid === 'function' && process.getuid() === 0 && fsSync.existsSync('/usr/sbin/runuser')) {
-      // runuser calls initgroups, so thanh keeps supplementary groups such as aid_inet (3003); Android needs it for network sockets.
-      // Plain spawn({uid,gid}) drops supplementary groups and Claude Code would lose network access.
-      child = spawnImpl('/usr/sbin/runuser', ['-u', 'thanh', '--', claudeBin, ...args], spawnOpts);
-    } else {
-      if (typeof process.getuid === 'function' && process.getuid() === 0) {
-        spawnOpts.uid = THANH_UID;
-        spawnOpts.gid = THANH_GID;
-      }
-      child = spawnImpl(claudeBin, args, spawnOpts);
-    }
-    session.proc = child;
-    const spawnedAt = Date.now();
-    let stderrBuf = '';
-    const nativeTools = new Map();
-
-    const rl = readline.createInterface({
-      input: child.stdout,
-      crlfDelay: Infinity
-    });
-
-    rl.on('line', (line) => {
-      const mapped = mapClaudeStreamLine(line);
-      if (mapped.empty) return;
-
-      if (mapped.claudeSessionId && mapped.claudeSessionId !== session.claudeSessionId) {
-        session.claudeSessionId = mapped.claudeSessionId;
-        saveSessionMeta(session);
-      }
-
-      if (mapped.unknown) {
-        appendJsonlLine(session.id, {
-          _raw: true,
-          ts: new Date().toISOString(),
-          line: mapped.raw
-        });
-        return;
-      }
-
-      for (const ev of mapped.events) {
-        if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
-          nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
-        } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {
-          auditLog.append({ type: 'tool_executed', session: session.id,
-            ...nativeTools.get(ev.toolUseId), decision: ev.ok ? 'allow' : 'error', by: 'agent' });
-          nativeTools.delete(ev.toolUseId);
-        }
-        emitEvent(session, ev);
-      }
-
-      if (mapped.controlRequest) {
-        handleControlRequest(session, mapped.controlRequest).catch((err) => {
-          process.stderr.write(
-            `[turbo-android-d] control_request error: ${err?.stack || err}\n`
-          );
-        });
-      }
-
-      if (mapped.isResult) {
-        emitEvent(session, {
-          type: 'status',
-          state: 'idle',
-          detail: 'Hoàn tất'
-        });
-      }
-    });
-
-    child.stderr.on('data', (chunk) => {
-      const text = chunk.toString('utf8');
-      stderrBuf += text;
-      if (stderrBuf.length > 8192) {
-        stderrBuf = stderrBuf.slice(-8192);
-      }
-    });
-
-    child.on('error', (err) => {
-      emitEvent(session, {
-        type: 'error',
-        message: `Không thể chạy Claude Code: ${err.message}`
-      });
-      emitEvent(session, {
-        type: 'status',
-        state: 'error',
-        detail: err.message
-      });
-    });
-
-    child.on('close', (code, signal) => {
-      if (session.stopTimer) {
-        clearTimeout(session.stopTimer);
-        session.stopTimer = null;
-      }
-      if (session.proc === child) {
-        session.proc = null;
-      }
-
-      // Automatic fallback if CLI rejected --permission-prompt-tool in favor of --permission-prompts host
-      if (
-        !usePermissionPromptsHostFlag &&
-        Date.now() - spawnedAt < 4000 &&
-        /unknown option.*permission-prompt-tool/i.test(stderrBuf)
-      ) {
-        usePermissionPromptsHostFlag = true;
-        process.stderr.write(
-          '[turbo-android-d] Retrying claude with --permission-prompts host\n'
-        );
-        ensureClaudeProcess(session, initialMessagePayload);
-        if (initialMessagePayload) {
-          writeToClaudeStdin(session, initialMessagePayload);
-        }
-        return;
-      }
-
-      cancelSessionApprovals(session.id, 'Tiến trình Claude đã kết thúc');
-
-      if (session.state === 'stopping') {
-        emitEvent(session, {
-          type: 'status',
-          state: 'idle',
-          detail: 'Đã dừng'
-        });
-      } else if (session.state === 'running') {
-        if (code !== 0 && signal !== 'SIGINT' && signal !== 'SIGTERM') {
-          const msg = stderrBuf.trim().slice(-400) || `Claude thoát với mã ${code}`;
-          emitEvent(session, {
-            type: 'error',
-            message: msg
-          });
-          emitEvent(session, {
-            type: 'status',
-            state: 'error',
-            detail: msg
-          });
-        } else {
-          emitEvent(session, {
-            type: 'status',
-            state: 'idle',
-            detail: 'Hoàn tất'
-          });
-        }
-      }
-    });
-
-    return child;
-  }
-
   function stopSession(session) {
     cancelSessionApprovals(session.id, 'Người dùng đã bấm Dừng');
     for (const key of recentlyApproved.keys()) {
@@ -1250,32 +352,13 @@ export function createDaemon(options = {}) {
       detail: 'Đang dừng...'
     });
 
-    const proc = session.proc;
-    try {
-      proc.kill('SIGINT');
-    } catch {
-      // ignore
-    }
-
-    if (session.stopTimer) {
-      clearTimeout(session.stopTimer);
-    }
-
-    session.stopTimer = setTimeout(() => {
-      session.stopTimer = null;
-      if (proc.exitCode === null) {
-        try {
-          proc.kill('SIGKILL');
-        } catch {
-          // ignore
-        }
-      }
-    }, 3000);
-
-    if (typeof session.stopTimer.unref === 'function') {
-      session.stopTimer.unref();
-    }
+    adapters[session.agent]?.stop(session);
   }
+
+  const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
+    auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
+    isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent)) };
+  const adapters = { claude: createClaudeAdapter(adapterContext), codex: createCodexAdapter(adapterContext) };
 
   async function handleRequest(req, res) {
     const authHeader = String(req.headers.authorization || '');
@@ -1310,7 +393,7 @@ export function createDaemon(options = {}) {
         sendJson(res, 200, {
           ok: true,
           version: DAEMON_VERSION,
-          agents: cachedAgents
+          agents: cachedAgents.map((agent) => ({ ...agent, loggedIn: adapterContext.isLoggedIn(agent.id) }))
         });
         return;
       }
@@ -1334,6 +417,7 @@ export function createDaemon(options = {}) {
       // POST /api/sessions
       if (method === 'POST' && pathname === '/api/sessions') {
         const body = await readJsonBody(req);
+        if (!adapters[body.agent || 'claude']) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
         const id = crypto.randomUUID();
         const session = {
           id,
@@ -1343,6 +427,7 @@ export function createDaemon(options = {}) {
           state: 'idle',
           createdAt: new Date().toISOString(),
           claudeSessionId: null,
+          vendorSessionIds: {},
           events: [],
           nextSeq: 1,
           subscribers: new Set(),
@@ -1379,6 +464,11 @@ export function createDaemon(options = {}) {
           return;
         }
 
+        if (!adapters[session.agent]) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
+        if (session.agent === 'codex' && ['running', 'stopping'].includes(session.state)) {
+          sendJson(res, 409, { error: 'Codex is busy; stop or wait for the current turn' }); return;
+        }
+
         if (session.title === 'Phiên mới') {
           session.title = oneLine(text, 48);
           saveSessionMeta(session);
@@ -1392,12 +482,10 @@ export function createDaemon(options = {}) {
         emitEvent(session, {
           type: 'status',
           state: 'running',
-          detail: 'Đang chạy Claude Code...'
+          detail: session.agent === 'codex' ? 'Đang chạy Codex...' : 'Đang chạy Claude Code...'
         });
 
-        const stdinPayload = buildUserStreamInput(text);
-        ensureClaudeProcess(session, stdinPayload);
-        writeToClaudeStdin(session, stdinPayload);
+        adapters[session.agent].send(session, text);
 
         sendJson(res, 202, { ok: true, seq: userEv.seq });
         return;
@@ -1423,7 +511,12 @@ export function createDaemon(options = {}) {
           'X-Accel-Buffering': 'no'
         });
 
-        for (const ev of session.events) {
+        const replay = afterSeq < (session.events[0]?.seq || 1) - 1
+          ? fsSync.readFileSync(sessionFilePath(session.id), 'utf8').split(/\r?\n/).flatMap((line) => {
+              try { const ev = JSON.parse(line); return typeof ev.seq === 'number' ? [ev] : []; } catch { return []; }
+            })
+          : session.events;
+        for (const ev of replay) {
           if (ev.seq > afterSeq) {
             res.write(formatSseEvent(ev));
           }
