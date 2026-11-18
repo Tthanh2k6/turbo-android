@@ -162,3 +162,17 @@ test('invalid or empty text does not change the IME', async () => {
     assert.ok(f.commands.every((command) => command.startsWith('dumpsys window')));
   }
 });
+
+test('keepAppWindows keeps both panes of the foreground app and drops system windows', async () => {
+  const { keepAppWindows } = await import('../daemon/android-tools.mjs');
+  const xml = `<?xml version='1.0' ?><displays><display id="0">`
+    + `<window index="0" title="Taskbar" focused="false" type="TYPE_SYSTEM"><hierarchy rotation="3"><node text="Dock" package="com.zui.launcher" bounds="[0,0][10,10]" /></hierarchy></window>`
+    + `<window index="1" title="Settings" focused="true" type="TYPE_APPLICATION"><hierarchy rotation="3"><node text="Wi-Fi" package="com.android.settings" bounds="[0,0][10,10]" /></hierarchy></window>`
+    + `<window index="2" title="Settings" focused="false" type="TYPE_APPLICATION"><hierarchy rotation="3"><node text="Tìm chế độ cài đặt" package="com.android.settings" bounds="[0,0][10,10]" /></hierarchy></window>`
+    + `</display></displays>`;
+  const out = keepAppWindows(xml, 'com.android.settings');
+  assert.ok(out.includes('Wi-Fi'));
+  assert.ok(out.includes('Tìm chế độ cài đặt'));
+  assert.ok(!out.includes('Dock'));
+  assert.ok(out.startsWith('<?xml'));
+});

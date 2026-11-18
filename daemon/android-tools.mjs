@@ -408,6 +408,27 @@ const ANDROID_ENV_PREFIX =
   `export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin; ` +
   `[ -f ${ANDROID_ENV_FILE} ] && . ${ANDROID_ENV_FILE}; `;
 
+/**
+ * Reduce a multi-window `uiautomator dump --windows` XML to the windows that matter for the agent:
+ * windows whose nodes belong to the foreground package, plus the focused window (dialogs from other packages).
+ * Status bar, navigation bar, launcher taskbar and the keyboard are dropped. Returns one <hierarchy> document.
+ */
+export function keepAppWindows(xml, currentPackage) {
+  const windows = xml.match(/<window\b[\s\S]*?<\/window>/g) || [];
+  if (windows.length === 0) return xml;
+  const kept = windows.filter((w) => {
+    const head = w.slice(0, w.indexOf('>') + 1);
+    const pkg = (w.match(/<node\b[^>]*\spackage="([^"]*)"/) || [])[1] || '';
+    return (currentPackage && pkg === currentPackage) || /\sfocused="true"/.test(head);
+  });
+  const chosen = kept.length > 0 ? kept : windows;
+  const inner = chosen.map((w) => {
+    const m = w.match(/<hierarchy\b[^>]*>([\s\S]*)<\/hierarchy>/);
+    return m ? m[1] : '';
+  }).join('');
+  return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${inner}</hierarchy>`;
+}
+
 export function createDefaultRunner() {
   return {
     async hostShell(cmd, { timeoutMs = 20000 } = {}) {
@@ -543,7 +564,10 @@ export function createAndroidTools(customRunner) {
     let lastErr = '';
     for (let attempt = 0; attempt < 3 && !xml; attempt++) {
       if (attempt > 0) await new Promise((r) => setTimeout(r, 700));
-      const res = await runner.hostShell(`rm -f ${dumpPath}; uiautomator dump ${dumpPath} 2>&1; cat ${dumpPath} 2>/dev/null`);
+      // --windows (undocumented, Android 13+) dumps every window, so split-screen and two-pane apps (Settings on a tablet)
+      // keep their left pane; plain dump only has one window. Fall back to the plain dump on the last attempt.
+      const flag = attempt < 2 ? '--windows ' : '';
+      const res = await runner.hostShell(`rm -f ${dumpPath}; uiautomator dump ${flag}${dumpPath} 2>&1; cat ${dumpPath} 2>/dev/null`);
       const out = res.stdout || '';
       const at = out.indexOf('<?xml') >= 0 ? out.indexOf('<?xml') : out.indexOf('<hierarchy');
       if (at >= 0) xml = out.slice(at);
@@ -554,6 +578,7 @@ export function createAndroidTools(customRunner) {
     }
 
     const currentPackage = await checkForeground();
+    if (xml.includes('<displays')) xml = keepAppWindows(xml, currentPackage);
     const nodes = parseUiNodes(xml);
     for (const node of nodes) assertOutsideDenyZone(node.package);
     // Best effort from the last complete tree, including nodes beyond the output limit.
