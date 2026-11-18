@@ -13,9 +13,20 @@
 - "Mở Cài đặt rồi vào mục Wi-Fi, cho tôi biết đang kết nối mạng nào, rồi về màn hình chính": 7 bước, 32 giây, không cần duyệt.
 - "Dùng root_shell chạy getprop ro.product.model": hiện bảng duyệt, bấm Cho phép, trả về TB375FC.
 
+
+## Thêm trong đêm 19/11 (01:30–05:40)
+- **Chọn agent:** bấm tên agent ở thanh trên. Claude Code dùng được ngay. Codex, Gemini CLI, OpenCode đã cài nhưng **chưa đăng nhập**: mở terminal Debian bằng user `thanh` rồi chạy `codex login`, `gemini` (lần đầu sẽ hỏi đăng nhập), `opencode auth login`. Chưa đăng nhập mà vẫn chọn thì app báo rõ, không treo.
+- **Nút ■ DỪNG nổi trên mọi app:** khi agent đang điều khiển Cài đặt/YouTube…, góc phải trên có nút đỏ; bấm là dừng ngay (đã sửa lỗi bấm Dừng mà agent vẫn chạy). Thanh thông báo cũng có nút Dừng.
+- **Gõ tiếng Việt có dấu vào app khác:** agent tạm chuyển sang bàn phím ẩn "Turbo Android (agent)" để gõ, rồi trả lại Gboard.
+- **Bảo mật:** agent không tự bấm "Cho phép" được nữa (khoá riêng cho app và cho agent); không đọc/chạm/chụp khi đang mở app ngân hàng, ví, VNeID, KernelSU; ô mật khẩu bị che; nhật ký thao tác có chuỗi băm (`/var/log/turbo-android/audit.jsonl`).
+- **Đọc màn hình 2 khung:** Cài đặt dạng 2 khung giờ đọc được cả khung trái.
+
+## Việc anh cần làm
+1. Đăng nhập Codex / Gemini / OpenCode (lệnh ở trên) nếu muốn dùng.
+2. Quyết có cho tiến trình nền tự chạy khi khởi động máy không (cần thêm 1 file vào service.d).
+
 ## Giới hạn của bản demo
-- Chỉ Claude Code chạy được. Codex, Gemini CLI, opencode chưa cài trong Debian (cần anh đăng nhập từng cái).
-- Chưa gõ được tiếng Việt có dấu vào app khác (lệnh `input text` của Android chỉ nhận ASCII). Chat trong app Turbo Android thì gõ có dấu bình thường.
+- Codex, Gemini CLI, opencode đã cài, chờ anh đăng nhập; phần nối của 3 agent này mới thử bằng dữ liệu giả, chạy thật sau khi đăng nhập.
 - Tiến trình nền chưa tự chạy khi khởi động lại máy (cần thêm 1 file vào service.d, chờ anh đồng ý). Sau khi khởi động lại, chạy qua USB: `adb shell su -c 'sh /data/local/tmp/ta/scripts/start.sh'`.
 - CloudCLI vẫn chạy song song như cũ (cổng 3001), chưa gỡ.
 - Agent không được đụng: Lune Bridge, CrossControl, `/data/adb`, service.d, khởi động lại máy, app ngân hàng/ví.
