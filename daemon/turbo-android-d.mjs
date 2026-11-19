@@ -625,6 +625,7 @@ export function createDaemon(options = {}) {
               try { const ev = JSON.parse(line); return typeof ev.seq === 'number' ? [ev] : []; } catch { return []; }
             })
           : session.events;
+        if (session.agent === 'claude' && replay !== session.events) normalizeClaudeResultCosts(replay);
         for (const ev of replay) {
           if (ev.seq > afterSeq) {
             res.write(formatSseEvent(ev));
