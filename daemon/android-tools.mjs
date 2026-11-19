@@ -22,8 +22,7 @@ export const HARD_DENY_COMMAND_SUBSTRINGS = [
   'setenforce',
   'reboot',
   'fastboot',
-  'dd if=',
-  'rm -rf /'
+  'dd if='
 ];
 
 export const KEY_EVENT_MAP = {
@@ -211,7 +210,9 @@ export function isHardDeniedCommand(text) {
       return pat;
     }
   }
-  if (/\brm\s+-[a-z]*r[a-z]*f[a-z]*\s+\/(\s|$|\*)/i.test(text) || /\brm\s+-[a-z]*f[a-z]*r[a-z]*\s+\/(\s|$|\*)/i.test(text)) {
+  // Recursive delete of / or a top-level system directory. Deleting /tmp/build or a project folder is left to the mode policy.
+  const rmRf = /\brm\s+(?:-[a-z]*r[a-z]*f[a-z]*|-[a-z]*f[a-z]*r[a-z]*|-r\s+-f|-f\s+-r|--recursive\s+--force|--force\s+--recursive)\s+(?:--\s+)?["']?\/(?:\*|(?:bin|boot|data|dev|etc|home|lib|lib64|opt|proc|root|sbin|sdcard|storage|sys|system|usr|var|vendor)\/?\*?)?["']?(?=\s|$|;|&|\|)/i;
+  if (rmRf.test(text)) {
     return 'rm -rf /';
   }
   return null;

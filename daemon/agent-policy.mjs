@@ -317,7 +317,7 @@ export function isWriteOutsideAllowedRoots(targetPath, currentCwd = THANH_HOME, 
     ? expanded
     : `${normBase}/${expanded}`;
 
-  const allowedRoots = [THANH_HOME, '/sdcard', '/storage/emulated'];
+  const allowedRoots = [THANH_HOME, '/sdcard', '/storage/emulated', '/tmp', '/var/tmp'];
   const tempRoot = getTempFixtureRoot(rootCwd);
   if (tempRoot) allowedRoots.push(tempRoot);
 

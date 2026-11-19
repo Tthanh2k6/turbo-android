@@ -290,8 +290,13 @@ test('usage readers tolerate JSON null records in vendor and daemon logs', async
 });
 
 test('hard-deny rules still win over auto/bypass, including legacy absolute rm and nested commands', () => {
-  for (const command of ['rm -rf /tmp/build', 'echo hi >/tmp/result.txt', 'rm -rf /', 'echo $(sudo id)', 'bash -c "sudo id"']) {
+  for (const command of ['rm -rf /', 'rm -rf /*', 'rm -rf /etc', 'rm -rf /home/', 'echo hi >/etc/x', 'echo $(sudo id)', 'bash -c "sudo id"']) {
     for (const mode of PERMISSION_MODES) assert.equal(evaluatePolicy('Bash', { command }, { cwd, mode }).decision, 'deny', `${mode}: ${command}`);
+  }
+  // Owner decision 19/11: /tmp is a normal scratch area, not a hard-deny zone.
+  for (const command of ['rm -rf /tmp/build', 'echo hi >/tmp/result.txt']) {
+    assert.equal(evaluatePolicy('Bash', { command }, { cwd, mode: 'auto' }).decision, 'allow', `auto: ${command}`);
+    assert.equal(evaluatePolicy('Bash', { command }, { cwd, mode: 'bypass' }).decision, 'allow', `bypass: ${command}`);
   }
   assert.equal(evaluatePolicy('Edit', { changes: [{ path: '/outside/a' }] }, { cwd, mode: 'bypass' }).decision, 'deny');
 });
