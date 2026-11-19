@@ -11,6 +11,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.drawable.Icon
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -218,7 +220,13 @@ object AgentNotificationCenter {
     }
 
     internal fun notifyApprovalResolvedFromAction(approvalId: String, decision: String) {
-        onApprovalResolvedListener?.invoke(approvalId, decision)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            onApprovalResolvedListener?.invoke(approvalId, decision)
+        } else {
+            Handler(Looper.getMainLooper()).post {
+                onApprovalResolvedListener?.invoke(approvalId, decision)
+            }
+        }
     }
 
     private fun handleIncomingGlobalEvent(json: JSONObject) {

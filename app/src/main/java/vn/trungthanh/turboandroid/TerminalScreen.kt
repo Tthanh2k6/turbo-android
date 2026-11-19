@@ -1,7 +1,24 @@
 package vn.trungthanh.turboandroid
 
+import android.annotation.SuppressLint
+import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
+import android.graphics.Color as AndroidColor
+import android.net.Uri
+import android.os.Handler
+import android.os.Looper
+import android.util.Base64
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
@@ -11,31 +28,25 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -47,350 +58,1187 @@ import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.input.key.Key
-import androidx.compose.ui.input.key.KeyEventType
-import androidx.compose.ui.input.key.isAltPressed
-import androidx.compose.ui.input.key.isCtrlPressed
-import androidx.compose.ui.input.key.key
-import androidx.compose.ui.input.key.onPreviewKeyEvent
-import androidx.compose.ui.input.key.type
-import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.AnnotatedString
-import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayInputStream
 
-private const val MAX_TERMINALS = 4
-private const val MAX_SCROLLBACK_LINES = 5000
+// Phát hiện URL dev server cục bộ trong output terminal để gợi ý mở tab Xem trước
+private val LocalPreviewUrlRegex = Regex(
+    """https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0):(\d{2,5})(/[^\s"'<>)]*)?""",
+    RegexOption.IGNORE_CASE,
+)
 
-@Composable
-fun TerminalScreen(
-    daemonUrl: String,
-    daemonToken: String,
-    selectedProjectPath: String,
-    projects: List<ProjectItem>,
-    sidePanelCollapsed: Boolean = true,
-    onToggleSidePanel: (() -> Unit)? = null,
-    pendingTerminalCwd: String? = null,
-    onConsumePendingTerminalCwd: () -> Unit = {},
-    onSelectProjectPath: (String) -> Unit,
-    onOpenPreview: (port: Int, path: String) -> Unit = { _, _ -> },
-    onOpenCommandPalette: () -> Unit = {},
-) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val projectRoot = selectedProjectPath.trim().ifEmpty { "/home/thanh" }
+private val AnsiEscapeStripRegex = Regex("""\u001B\[[0-9;?]*[ -/]*[@-~]""")
 
-    val terminals = remember { mutableStateListOf<TerminalSessionInfo>() }
-    val emulators = remember { mutableStateMapOf<String, Vt100Emulator>() }
-    val streams = remember { mutableStateMapOf<String, TerminalSseStream>() }
-    val renderTickByTerm = remember { mutableStateMapOf<String, Int>() }
+private val IgnoredDaemonPorts = setOf(8765, 9222, 9224)
 
-    var activeTerminalId by rememberSaveable { mutableStateOf<String?>(null) }
-    var fontSizeSp by rememberSaveable { mutableIntStateOf(13) }
-    var ctrlSticky by rememberSaveable { mutableStateOf(false) }
-    var altSticky by rememberSaveable { mutableStateOf(false) }
-    var commandLineInput by rememberSaveable { mutableStateOf("") }
+data class PreviewUrlTarget(
+    val port: Int,
+    val path: String,
+    val displayUrl: String,
+)
 
-    var spawning by remember { mutableStateOf(false) }
-    var errorNotice by remember { mutableStateOf<String?>(null) }
-    var showProjectSwitcher by rememberSaveable { mutableStateOf(false) }
-    var showFolderPicker by rememberSaveable { mutableStateOf(false) }
-
-    val listState = rememberLazyListState()
-
-    fun attachStream(term: TerminalSessionInfo) {
-        if (streams.containsKey(term.id)) return
-        val emulator = emulators.getOrPut(term.id) {
-            Vt100Emulator(cols = term.cols, rows = term.rows)
+fun extractPreviewUrlTarget(rawText: String): PreviewUrlTarget? {
+    val clean = rawText.replace(AnsiEscapeStripRegex, "")
+    val matches = LocalPreviewUrlRegex.findAll(clean).toList()
+    for (m in matches.asReversed()) {
+        val port = m.groupValues[1].toIntOrNull() ?: continue
+        if (port in 1..65535 && port !in IgnoredDaemonPorts) {
+            val rawPath = m.groupValues.getOrNull(2)?.trim().orEmpty().ifEmpty { "/" }
+            val path = if (rawPath.startsWith("/")) rawPath else "/$rawPath"
+            return PreviewUrlTarget(
+                port = port,
+                path = path,
+                displayUrl = "http://127.0.0.1:$port$path",
+            )
         }
+    }
+    return null
+}
+
+fun normalizeTerminalCwd(rawCwd: String, fallback: String = "/home/thanh"): String {
+    val trimmed = rawCwd.trim().trimEnd('/')
+    return when {
+        trimmed.isEmpty() && rawCwd.trim().startsWith("/") -> "/"
+        trimmed.isEmpty() -> fallback.trim().trimEnd('/').ifEmpty { "/home/thanh" }
+        else -> trimmed
+    }
+}
+
+fun folderNameFromCwd(rawCwd: String): String {
+    val norm = normalizeTerminalCwd(rawCwd)
+    if (norm == "/") return "/"
+    return norm.substringAfterLast('/').ifEmpty { norm }
+}
+
+private val GenericShellNames = setOf(
+    "bash",
+    "/bin/bash",
+    "sh",
+    "/bin/sh",
+    "zsh",
+    "/bin/zsh",
+    "fish",
+    "terminal",
+    "turbo terminal",
+)
+
+fun formatTerminalTabTitle(
+    term: TerminalSessionInfo,
+    dynamicTitle: String?,
+    duplicateIndex: Int = 0,
+): String {
+    val folder = folderNameFromCwd(term.cwd)
+    val dyn = dynamicTitle?.trim().orEmpty()
+    val rawTitle = term.title.trim()
+
+    val baseLabel = when {
+        dyn.isNotEmpty() && dyn.lowercase() !in GenericShellNames && !dyn.startsWith("bash · ", ignoreCase = true) -> {
+            // Nếu title kiểu user@host:/path/to/dir thì lấy phần tên thư mục hoặc lệnh ngắn gọn
+            if (dyn.contains(":/") || dyn.contains(":~")) {
+                val afterColon = dyn.substringAfterLast(':')
+                afterColon.trim().trimEnd('/').substringAfterLast('/').ifEmpty { folder }
+            } else {
+                dyn.take(24)
+            }
+        }
+        rawTitle.isNotEmpty() && rawTitle.lowercase() !in GenericShellNames -> {
+            val stripped = if (rawTitle.startsWith("bash · ", ignoreCase = true)) {
+                rawTitle.removePrefix("bash · ").trim()
+            } else {
+                rawTitle
+            }
+            if (stripped.lowercase() in GenericShellNames || stripped.isEmpty()) folder else stripped
+        }
+        else -> folder
+    }
+
+    return if (duplicateIndex > 1) "$baseLabel #$duplicateIndex" else baseLabel
+}
+
+/**
+ * Kho lưu trạng thái phiên Terminal được hoist ra ngoài vòng đời Composable để:
+ * 1. Chuyển tab (Chat / Tệp / Git / Terminal) hoặc xoay màn hình không làm mất danh sách tab đang mở
+ *    và không tự spawn thêm các tab bash trùng lặp.
+ * 2. Lưu lịch sử chunk base64 (giới hạn dung lượng mỗi tab) để khi WebView tạo mới lại sau xoay màn
+ *    hoặc quay lại tab Terminal thì phát lại tức thì toàn bộ nội dung terminal.
+ */
+object TerminalSessionStore {
+    private val storeScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val spawnMutex = Mutex()
+
+    private const val MAX_CHUNKS_PER_TERMINAL = 360
+    private const val MAX_BASE64_CHARS_PER_TERMINAL = 520_000
+    private const val MAX_TAIL_TEXT_CHARS = 4_000
+
+    val terminals = mutableStateListOf<TerminalSessionInfo>()
+    var activeTerminalId by mutableStateOf("")
+    var fontSizeSp by mutableIntStateOf(13)
+    var loadingTerminals by mutableStateOf(false)
+    var spawning by mutableStateOf(false)
+    var fetchError by mutableStateOf<String?>(null)
+    var statusNotice by mutableStateOf<String?>(null)
+
+    val streamConnectedByTerm = mutableStateMapOf<String, Boolean>()
+    val lastSeqByTerm = mutableStateMapOf<String, Int>()
+    val dynamicTitleByTerm = mutableStateMapOf<String, String>()
+    val detectedPreviewByTerm = mutableStateMapOf<String, PreviewUrlTarget>()
+    val dismissedPreviewByTerm = mutableStateMapOf<String, String>()
+    val lastColsRowsByTerm = mutableStateMapOf<String, Pair<Int, Int>>()
+
+    private val streams = mutableMapOf<String, TerminalSseStream>()
+    private val base64HistoryByTerm = mutableMapOf<String, ArrayDeque<String>>()
+    private val base64CharsCountByTerm = mutableMapOf<String, Int>()
+    private val recentTextTailByTerm = mutableMapOf<String, StringBuilder>()
+    private val liveChunkCallbacks = mutableMapOf<String, (String) -> Unit>()
+
+    private var loadedForDaemonKey: String = ""
+    private var initialSyncCompleted: Boolean = false
+
+    fun runningTerminals(): List<TerminalSessionInfo> =
+        terminals.filter { it.alive && it.state != "exited" }
+
+    fun getHistorySnapshot(termId: String): List<String> {
+        return base64HistoryByTerm[termId]?.toList().orEmpty()
+    }
+
+    fun getRecentPlainText(termId: String): String {
+        return recentTextTailByTerm[termId]?.toString().orEmpty()
+    }
+
+    fun registerWebViewConsumer(termId: String, onBase64Chunk: (String) -> Unit) {
+        liveChunkCallbacks[termId] = onBase64Chunk
+    }
+
+    fun unregisterWebViewConsumer(termId: String) {
+        liveChunkCallbacks.remove(termId)
+    }
+
+    fun clearTerminalBuffer(termId: String) {
+        base64HistoryByTerm[termId]?.clear()
+        base64CharsCountByTerm[termId] = 0
+        recentTextTailByTerm[termId]?.clear()
+    }
+
+    private fun recordBase64Chunk(termId: String, b64Chunk: String) {
+        if (b64Chunk.isEmpty()) return
+        val deque = base64HistoryByTerm.getOrPut(termId) { ArrayDeque() }
+        deque.addLast(b64Chunk)
+        var totalChars = (base64CharsCountByTerm[termId] ?: 0) + b64Chunk.length
+        while (deque.size > MAX_CHUNKS_PER_TERMINAL || (totalChars > MAX_BASE64_CHARS_PER_TERMINAL && deque.size > 1)) {
+            val removed = deque.removeFirst()
+            totalChars = (totalChars - removed.length).coerceAtLeast(0)
+        }
+        base64CharsCountByTerm[termId] = totalChars
+        liveChunkCallbacks[termId]?.invoke(b64Chunk)
+    }
+
+    private fun recordPlainTextForPreview(termId: String, textChunk: String) {
+        if (textChunk.isEmpty()) return
+        val sb = recentTextTailByTerm.getOrPut(termId) { StringBuilder() }
+        sb.append(textChunk)
+        if (sb.length > MAX_TAIL_TEXT_CHARS) {
+            sb.delete(0, sb.length - MAX_TAIL_TEXT_CHARS)
+        }
+        val found = extractPreviewUrlTarget(sb.toString())
+        if (found != null) {
+            detectedPreviewByTerm[termId] = found
+        }
+    }
+
+    fun attachStreamIfNeeded(
+        daemonUrl: String,
+        daemonToken: String,
+        term: TerminalSessionInfo,
+    ) {
+        if (daemonUrl.isBlank() || !term.alive || term.state == "exited") return
+        if (streams.containsKey(term.id)) return
+        val since = lastSeqByTerm[term.id] ?: 0
+
         val stream = TerminalSseStream(
             baseUrl = daemonUrl,
             token = daemonToken,
             terminalId = term.id,
-            initialSinceSeq = 0,
-            onConnectionState = { _ -> },
-            onOutput = { chunk, _ ->
-                emulator.feed(chunk)
-                val newTitle = emulator.windowTitle
-                if (newTitle.isNotBlank()) {
-                    val idx = terminals.indexOfFirst { it.id == term.id }
-                    if (idx >= 0 && terminals[idx].title != newTitle) {
-                        terminals[idx] = terminals[idx].copy(title = newTitle)
-                    }
+            initialSinceSeq = since,
+            onConnectionState = { connected ->
+                streamConnectedByTerm[term.id] = connected
+            },
+            onOutput = { chunkText, seq ->
+                if (seq > (lastSeqByTerm[term.id] ?: 0)) {
+                    lastSeqByTerm[term.id] = seq
                 }
-                renderTickByTerm[term.id] = (renderTickByTerm[term.id] ?: 0) + 1
+                recordPlainTextForPreview(term.id, chunkText)
+            },
+            onOutputBase64 = { b64Chunk, seq ->
+                if (seq > (lastSeqByTerm[term.id] ?: 0)) {
+                    lastSeqByTerm[term.id] = seq
+                }
+                recordBase64Chunk(term.id, b64Chunk)
             },
             onExited = { code ->
-                emulator.feed("\r\n\u001b[33m[Tiến trình shell đã kết thúc${code?.let { " (mã $it)" }.orEmpty()}]\u001b[0m\r\n")
+                streamConnectedByTerm[term.id] = false
+                streams.remove(term.id)?.stop()
+                val exitMsg = "\r\n\u001B[33m[Tiến trình đã kết thúc${if (code != null) " (mã $code)" else ""}]\u001B[0m\r\n"
+                val exitB64 = Base64.encodeToString(exitMsg.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                recordBase64Chunk(term.id, exitB64)
                 val idx = terminals.indexOfFirst { it.id == term.id }
                 if (idx >= 0) {
-                    terminals[idx] = terminals[idx].copy(alive = false)
+                    terminals[idx] = terminals[idx].copy(alive = false, state = "exited")
                 }
-                renderTickByTerm[term.id] = (renderTickByTerm[term.id] ?: 0) + 1
             },
         )
         streams[term.id] = stream
         stream.start()
     }
 
-    fun spawnNewTerminal(targetCwd: String = projectRoot) {
-        if (spawning) return
-        if (terminals.count { it.alive } >= MAX_TERMINALS) {
-            errorNotice = "Đã đạt giới hạn tối đa $MAX_TERMINALS phiên Terminal đang mở. Hãy đóng bớt 1 tab."
-            return
-        }
-        val cleanCwd = targetCwd.trim().ifEmpty { projectRoot }
-        val cols = (96 * 13 / fontSizeSp.coerceAtLeast(10)).coerceIn(40, 180)
-        val rows = (28 * 13 / fontSizeSp.coerceAtLeast(10)).coerceIn(12, 80)
+    private fun mergeFetchedRunningTerminals(
+        daemonUrl: String,
+        daemonToken: String,
+        remoteRunning: List<TerminalSessionInfo>,
+    ) {
+        val uniqueRemote = remoteRunning
+            .filter { it.alive && it.state != "exited" }
+            .distinctBy { it.id }
 
-        spawning = true
-        errorNotice = null
-        scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                DaemonApi.createTerminal(daemonUrl, daemonToken, cwd = cleanCwd, cols = cols, rows = rows)
+        val remoteIds = uniqueRemote.map { it.id }.toSet()
+
+        // Giữ lại các tab đang chạy trên daemon; bỏ các tab đã exited từ phiên cũ để tránh dồn ứ tab bash
+        val toRemoveIds = terminals
+            .filter { it.id !in remoteIds }
+            .map { it.id }
+
+        toRemoveIds.forEach { oldId ->
+            streams.remove(oldId)?.stop()
+            streamConnectedByTerm.remove(oldId)
+            liveChunkCallbacks.remove(oldId)
+            terminals.removeAll { it.id == oldId }
+        }
+
+        uniqueRemote.forEach { info ->
+            val existingIdx = terminals.indexOfFirst { it.id == info.id }
+            if (existingIdx >= 0) {
+                terminals[existingIdx] = info
+            } else {
+                terminals.add(info)
             }
-            spawning = false
-            res.onSuccess { created ->
-                if (terminals.none { it.id == created.id }) {
-                    terminals.add(created)
+            attachStreamIfNeeded(daemonUrl, daemonToken, info)
+        }
+
+        if (activeTerminalId.isEmpty() || terminals.none { it.id == activeTerminalId }) {
+            activeTerminalId = terminals.firstOrNull { it.alive && it.state != "exited" }?.id
+                ?: terminals.firstOrNull()?.id.orEmpty()
+        }
+    }
+
+    fun ensureInitialized(
+        daemonUrl: String,
+        daemonToken: String,
+        defaultCwd: String,
+        requestedCwd: String?,
+        defaultCols: Int = 96,
+        defaultRows: Int = 28,
+    ) {
+        if (daemonUrl.isBlank()) return
+        val daemonKey = "${daemonUrl.trim()}|${daemonToken.trim()}"
+
+        storeScope.launch {
+            spawnMutex.withLock {
+                if (loadedForDaemonKey != daemonKey) {
+                    // Đổi địa chỉ daemon: dọn sạch kết nối cũ
+                    streams.values.forEach { it.stop() }
+                    streams.clear()
+                    terminals.clear()
+                    base64HistoryByTerm.clear()
+                    base64CharsCountByTerm.clear()
+                    recentTextTailByTerm.clear()
+                    streamConnectedByTerm.clear()
+                    lastSeqByTerm.clear()
+                    dynamicTitleByTerm.clear()
+                    detectedPreviewByTerm.clear()
+                    dismissedPreviewByTerm.clear()
+                    lastColsRowsByTerm.clear()
+                    activeTerminalId = ""
+                    loadedForDaemonKey = daemonKey
+                    initialSyncCompleted = false
                 }
-                activeTerminalId = created.id
-                attachStream(created)
-            }.onFailure { err ->
-                errorNotice = "Không mở được Terminal tại \"$cleanCwd\": ${err.message}"
+
+                // Nếu người dùng vừa yêu cầu mở Terminal tại một thư mục cụ thể (từ Explorer/Dự án)
+                val targetRequestCwd = requestedCwd?.trim()?.takeIf { it.isNotEmpty() }
+                if (targetRequestCwd != null) {
+                    focusOrSpawnLocked(
+                        daemonUrl = daemonUrl,
+                        daemonToken = daemonToken,
+                        cwd = targetRequestCwd,
+                        forceNew = false,
+                        cols = defaultCols,
+                        rows = defaultRows,
+                    )
+                    initialSyncCompleted = true
+                    return@withLock
+                }
+
+                // Nếu đã đồng bộ và đang có ít nhất 1 terminal sống thì chỉ cần nối lại stream nếu thiếu
+                val localAlive = runningTerminals()
+                if (initialSyncCompleted && localAlive.isNotEmpty()) {
+                    localAlive.forEach { attachStreamIfNeeded(daemonUrl, daemonToken, it) }
+                    if (activeTerminalId.isEmpty() || terminals.none { it.id == activeTerminalId }) {
+                        activeTerminalId = localAlive.first().id
+                    }
+                    return@withLock
+                }
+
+                // Đồng bộ danh sách terminal đang chạy từ GET /api/terminals
+                loadingTerminals = true
+                fetchError = null
+                val res = withContext(Dispatchers.IO) {
+                    DaemonApi.fetchTerminals(daemonUrl, daemonToken, includeExited = false)
+                }
+                loadingTerminals = false
+
+                res.onSuccess { remoteList ->
+                    initialSyncCompleted = true
+                    mergeFetchedRunningTerminals(daemonUrl, daemonToken, remoteList)
+                    val aliveNow = runningTerminals()
+                    if (aliveNow.isEmpty()) {
+                        // Chỉ auto-spawn đúng 1 terminal khi GET /api/terminals THÀNH CÔNG và danh sách đang trống
+                        val startCwd = normalizeTerminalCwd(defaultCwd)
+                        spawnLocked(
+                            daemonUrl = daemonUrl,
+                            daemonToken = daemonToken,
+                            cwd = startCwd,
+                            cols = defaultCols,
+                            rows = defaultRows,
+                        )
+                    } else {
+                        val normDefault = normalizeTerminalCwd(defaultCwd)
+                        val matchingProjectTerm = aliveNow.firstOrNull {
+                            normalizeTerminalCwd(it.cwd) == normDefault
+                        }
+                        if (activeTerminalId.isEmpty() || terminals.none { it.id == activeTerminalId }) {
+                            activeTerminalId = (matchingProjectTerm ?: aliveNow.first()).id
+                        }
+                    }
+                }.onFailure { err ->
+                    // Tuyệt đối KHÔNG tự spawn terminal mới khi GET /api/terminals thất bại / timeout
+                    fetchError = err.message ?: "Không kết nối được tới daemon để tải danh sách Terminal."
+                }
             }
         }
     }
 
-    fun closeTerminalTab(term: TerminalSessionInfo) {
-        streams.remove(term.id)?.stop()
-        emulators.remove(term.id)
-        renderTickByTerm.remove(term.id)
-        val idx = terminals.indexOfFirst { it.id == term.id }
+    fun retryFetchTerminals(
+        daemonUrl: String,
+        daemonToken: String,
+        defaultCwd: String,
+        defaultCols: Int = 96,
+        defaultRows: Int = 28,
+    ) {
+        if (daemonUrl.isBlank()) return
+        storeScope.launch {
+            spawnMutex.withLock {
+                loadingTerminals = true
+                fetchError = null
+                val res = withContext(Dispatchers.IO) {
+                    DaemonApi.fetchTerminals(daemonUrl, daemonToken, includeExited = false)
+                }
+                loadingTerminals = false
+
+                res.onSuccess { remoteList ->
+                    initialSyncCompleted = true
+                    mergeFetchedRunningTerminals(daemonUrl, daemonToken, remoteList)
+                    if (runningTerminals().isEmpty()) {
+                        spawnLocked(
+                            daemonUrl = daemonUrl,
+                            daemonToken = daemonToken,
+                            cwd = normalizeTerminalCwd(defaultCwd),
+                            cols = defaultCols,
+                            rows = defaultRows,
+                        )
+                    }
+                }.onFailure { err ->
+                    fetchError = err.message ?: "Không tải được danh sách Terminal từ daemon."
+                }
+            }
+        }
+    }
+
+    fun focusOrSpawnForCwd(
+        daemonUrl: String,
+        daemonToken: String,
+        cwd: String,
+        forceNew: Boolean = false,
+        cols: Int = 96,
+        rows: Int = 28,
+    ) {
+        if (daemonUrl.isBlank()) return
+        storeScope.launch {
+            spawnMutex.withLock {
+                focusOrSpawnLocked(
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    cwd = cwd,
+                    forceNew = forceNew,
+                    cols = cols,
+                    rows = rows,
+                )
+            }
+        }
+    }
+
+    private suspend fun focusOrSpawnLocked(
+        daemonUrl: String,
+        daemonToken: String,
+        cwd: String,
+        forceNew: Boolean,
+        cols: Int,
+        rows: Int,
+    ) {
+        val normTarget = normalizeTerminalCwd(cwd)
+
+        if (!forceNew) {
+            val localMatch = runningTerminals().firstOrNull {
+                normalizeTerminalCwd(it.cwd) == normTarget
+            }
+            if (localMatch != null) {
+                activeTerminalId = localMatch.id
+                attachStreamIfNeeded(daemonUrl, daemonToken, localMatch)
+                return
+            }
+        }
+
+        // Luôn đối chiếu với GET /api/terminals trước khi POST tạo mới để chống trùng lặp
+        val remoteRes = withContext(Dispatchers.IO) {
+            DaemonApi.fetchTerminals(daemonUrl, daemonToken, includeExited = false)
+        }
+        remoteRes.onSuccess { remoteList ->
+            fetchError = null
+            initialSyncCompleted = true
+            mergeFetchedRunningTerminals(daemonUrl, daemonToken, remoteList)
+        }.onFailure { err ->
+            if (!forceNew && runningTerminals().isEmpty()) {
+                fetchError = err.message ?: "Không kiểm tra được danh sách Terminal hiện có."
+                return
+            }
+        }
+
+        if (!forceNew) {
+            val matchedAfterSync = runningTerminals().firstOrNull {
+                normalizeTerminalCwd(it.cwd) == normTarget
+            }
+            if (matchedAfterSync != null) {
+                activeTerminalId = matchedAfterSync.id
+                attachStreamIfNeeded(daemonUrl, daemonToken, matchedAfterSync)
+                return
+            }
+        }
+
+        spawnLocked(
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            cwd = normTarget,
+            cols = cols,
+            rows = rows,
+        )
+    }
+
+    private suspend fun spawnLocked(
+        daemonUrl: String,
+        daemonToken: String,
+        cwd: String,
+        cols: Int,
+        rows: Int,
+    ) {
+        if (spawning) return
+        spawning = true
+        statusNotice = null
+        val cleanCwd = normalizeTerminalCwd(cwd)
+        val res = withContext(Dispatchers.IO) {
+            DaemonApi.createTerminal(
+                baseUrl = daemonUrl,
+                token = daemonToken,
+                cwd = cleanCwd,
+                cols = cols,
+                rows = rows,
+            )
+        }
+        spawning = false
+        res.onSuccess { info ->
+            fetchError = null
+            val existingIdx = terminals.indexOfFirst { it.id == info.id }
+            if (existingIdx >= 0) {
+                terminals[existingIdx] = info
+            } else {
+                terminals.add(info)
+            }
+            activeTerminalId = info.id
+            attachStreamIfNeeded(daemonUrl, daemonToken, info)
+        }.onFailure { err ->
+            statusNotice = "Không mở được Terminal: ${err.message}"
+        }
+    }
+
+    fun closeTerminalTab(
+        daemonUrl: String,
+        daemonToken: String,
+        termId: String,
+    ) {
+        streams.remove(termId)?.stop()
+        streamConnectedByTerm.remove(termId)
+        lastSeqByTerm.remove(termId)
+        dynamicTitleByTerm.remove(termId)
+        detectedPreviewByTerm.remove(termId)
+        dismissedPreviewByTerm.remove(termId)
+        lastColsRowsByTerm.remove(termId)
+        base64HistoryByTerm.remove(termId)
+        base64CharsCountByTerm.remove(termId)
+        recentTextTailByTerm.remove(termId)
+        liveChunkCallbacks.remove(termId)
+
+        val idx = terminals.indexOfFirst { it.id == termId }
         if (idx >= 0) {
             terminals.removeAt(idx)
-            if (activeTerminalId == term.id) {
-                activeTerminalId = terminals.getOrNull(idx.coerceAtMost(terminals.lastIndex))?.id
+        }
+        if (activeTerminalId == termId) {
+            activeTerminalId = runningTerminals().lastOrNull()?.id
+                ?: terminals.lastOrNull()?.id.orEmpty()
+        }
+        storeScope.launch(Dispatchers.IO) {
+            DaemonApi.killTerminal(daemonUrl, daemonToken, termId)
+        }
+    }
+}
+
+private fun colorToCssHex(color: Color): String {
+    val argb = color.toArgb()
+    val r = (argb shr 16) and 0xFF
+    val g = (argb shr 8) and 0xFF
+    val b = argb and 0xFF
+    return String.format("#%02X%02X%02X", r, g, b)
+}
+
+private fun buildXtermThemeJson(): String {
+    val palette = AppThemeState.palette
+    val isLight = !palette.isDark
+    val bgHex = colorToCssHex(CodeSurface)
+    val fgHex = colorToCssHex(TextPrimary)
+    val accentHex = colorToCssHex(ClaudeAmber)
+    val selectionCss = if (isLight) "rgba(196, 98, 63, 0.25)" else "rgba(217, 119, 87, 0.32)"
+
+    return JSONObject().apply {
+        put("background", bgHex)
+        put("foreground", fgHex)
+        put("cursor", accentHex)
+        put("cursorAccent", bgHex)
+        put("selectionBackground", selectionCss)
+        if (isLight) {
+            put("black", "#18181A")
+            put("red", "#DC2626")
+            put("green", "#16A34A")
+            put("yellow", "#CA8A04")
+            put("blue", "#2563EB")
+            put("magenta", "#9333EA")
+            put("cyan", "#0891B2")
+            put("white", "#F4F2ED")
+            put("brightBlack", "#575653")
+            put("brightRed", "#EF4444")
+            put("brightGreen", "#22C55E")
+            put("brightYellow", "#EAB308")
+            put("brightBlue", "#3B82F6")
+            put("brightMagenta", "#A855F7")
+            put("brightCyan", "#06B6D4")
+            put("brightWhite", "#18181A")
+        } else {
+            put("black", "#1F232A")
+            put("red", "#EF4444")
+            put("green", "#22C55E")
+            put("yellow", "#EAB308")
+            put("blue", "#3B82F6")
+            put("magenta", "#A855F7")
+            put("cyan", "#06B6D4")
+            put("white", "#E5E7EB")
+            put("brightBlack", "#6B7280")
+            put("brightRed", "#F87171")
+            put("brightGreen", "#4ADE80")
+            put("brightYellow", "#FACC15")
+            put("brightBlue", "#60A5FA")
+            put("brightMagenta", "#C084FC")
+            put("brightCyan", "#22D3EE")
+            put("brightWhite", "#FFFFFF")
+        }
+    }.toString()
+}
+
+private class TerminalJsBridge(
+    private val mainHandler: Handler,
+    private val onReadyCallback: (cols: Int, rows: Int) -> Unit,
+    private val onDataCallback: (data: String) -> Unit,
+    private val onResizeCallback: (cols: Int, rows: Int) -> Unit,
+    private val onTitleCallback: (title: String) -> Unit,
+    private val onLinkCallback: (url: String) -> Unit,
+    private val onPinchZoomCallback: (stepDelta: Int) -> Unit,
+) {
+    @JavascriptInterface
+    fun onReady(cols: Int, rows: Int) {
+        val safeCols = cols.coerceIn(20, 300)
+        val safeRows = rows.coerceIn(5, 150)
+        mainHandler.post {
+            onReadyCallback(safeCols, safeRows)
+        }
+    }
+
+    @JavascriptInterface
+    fun onData(str: String?) {
+        if (str.isNullOrEmpty()) return
+        mainHandler.post {
+            onDataCallback(str)
+        }
+    }
+
+    @JavascriptInterface
+    fun onResize(cols: Int, rows: Int) {
+        val safeCols = cols.coerceIn(20, 300)
+        val safeRows = rows.coerceIn(5, 150)
+        mainHandler.post {
+            onResizeCallback(safeCols, safeRows)
+        }
+    }
+
+    @JavascriptInterface
+    fun onTitle(title: String?) {
+        val clean = title?.trim().orEmpty()
+        mainHandler.post {
+            onTitleCallback(clean)
+        }
+    }
+
+    @JavascriptInterface
+    fun onLink(url: String?) {
+        val clean = url?.trim().orEmpty()
+        if (clean.isEmpty()) return
+        mainHandler.post {
+            onLinkCallback(clean)
+        }
+    }
+
+    @JavascriptInterface
+    fun onPinchZoom(stepDelta: Int) {
+        if (stepDelta == 0) return
+        mainHandler.post {
+            onPinchZoomCallback(stepDelta)
+        }
+    }
+}
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun createConfiguredXtermWebView(
+    context: Context,
+    bridge: TerminalJsBridge,
+): WebView {
+    return WebView(context).apply {
+        layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+        )
+        setBackgroundColor(AndroidColor.parseColor(colorToCssHex(CodeSurface)))
+        isFocusable = true
+        isFocusableInTouchMode = true
+        overScrollMode = View.OVER_SCROLL_NEVER
+        isVerticalScrollBarEnabled = false
+        isHorizontalScrollBarEnabled = false
+
+        settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = false
+            databaseEnabled = false
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            blockNetworkLoads = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+            cacheMode = WebSettings.LOAD_NO_CACHE
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            mediaPlaybackRequiresUserGesture = true
+            textZoom = 100
+        }
+
+        addJavascriptInterface(bridge, "AndroidBridge")
+
+        webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): WebResourceResponse? {
+                val url = request?.url?.toString().orEmpty()
+                val prefix = "file:///android_asset/xterm/"
+                if (url.startsWith(prefix)) {
+                    val relPath = url
+                        .removePrefix("file:///android_asset/")
+                        .substringBefore('?')
+                        .substringBefore('#')
+                    if (!relPath.contains("..") && relPath.startsWith("xterm/")) {
+                        val mime = when {
+                            relPath.endsWith(".html", ignoreCase = true) -> "text/html"
+                            relPath.endsWith(".css", ignoreCase = true) -> "text/css"
+                            relPath.endsWith(".js", ignoreCase = true) -> "application/javascript"
+                            else -> "application/octet-stream"
+                        }
+                        return try {
+                            val stream = context.assets.open(relPath)
+                            WebResourceResponse(mime, "UTF-8", stream)
+                        } catch (_: Exception) {
+                            WebResourceResponse(
+                                "text/plain",
+                                "UTF-8",
+                                404,
+                                "Not Found",
+                                emptyMap(),
+                                ByteArrayInputStream(ByteArray(0)),
+                            )
+                        }
+                    }
+                }
+                return WebResourceResponse(
+                    "text/plain",
+                    "UTF-8",
+                    403,
+                    "Forbidden",
+                    emptyMap(),
+                    ByteArrayInputStream(ByteArray(0)),
+                )
+            }
+
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?,
+            ): Boolean {
+                val targetUrl = request?.url?.toString().orEmpty()
+                if (targetUrl.startsWith("file:///android_asset/xterm/")) {
+                    return false
+                }
+                if (targetUrl.startsWith("http://") || targetUrl.startsWith("https://")) {
+                    bridge.onLink(targetUrl)
+                }
+                return true
             }
         }
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                DaemonApi.killTerminal(daemonUrl, daemonToken, term.id)
+
+        val htmlContent = try {
+            context.assets.open("xterm/terminal.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
+        } catch (_: Exception) {
+            "<html><body style='background:#0D0E12;color:#EF4444;font-family:monospace;padding:16px'>Không nạp được xterm/terminal.html</body></html>"
+        }
+
+        loadDataWithBaseURL(
+            "file:///android_asset/xterm/terminal.html",
+            htmlContent,
+            "text/html",
+            "UTF-8",
+            null,
+        )
+    }
+}
+
+@Composable
+fun TerminalScreen(
+    daemonUrl: String,
+    daemonToken: String,
+    selectedProjectPath: String = "/home/thanh",
+    projectRoot: String = selectedProjectPath,
+    projects: List<ProjectItem> = emptyList(),
+    sidePanelCollapsed: Boolean = true,
+    onToggleSidePanel: (() -> Unit)? = null,
+    pendingTerminalCwd: String? = null,
+    onConsumePendingTerminalCwd: () -> Unit = {},
+    onSelectProjectPath: (path: String) -> Unit = {},
+    onOpenPreview: (port: Int, path: String) -> Unit = { _, _ -> },
+    onOpenCommandPalette: () -> Unit = {},
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val effectiveProjectRoot = projectRoot.trim().ifEmpty { selectedProjectPath.trim() }.ifEmpty { "/home/thanh" }
+
+    val terminals = TerminalSessionStore.terminals
+    val activeTerminalId = TerminalSessionStore.activeTerminalId
+    val fontSizeSp = TerminalSessionStore.fontSizeSp
+    val loadingTerminals = TerminalSessionStore.loadingTerminals
+    val spawning = TerminalSessionStore.spawning
+    val fetchError = TerminalSessionStore.fetchError
+    val statusNotice = TerminalSessionStore.statusNotice
+
+    var ctrlLocked by remember { mutableStateOf(false) }
+    var altLocked by remember { mutableStateOf(false) }
+    var showFolderPicker by remember { mutableStateOf(false) }
+    var showProjectSwitcher by remember { mutableStateOf(false) }
+    var pendingPreviewConfirm by remember { mutableStateOf<PreviewUrlTarget?>(null) }
+
+    // Quản lý 1 WebView cho mỗi tab đang mở trong FrameLayout container
+    val webViewsByTermId = remember { mutableMapOf<String, WebView>() }
+    val readyTermIds = remember { mutableStateMapOf<String, Boolean>() }
+    var containerFrame by remember { mutableStateOf<FrameLayout?>(null) }
+
+    val activeTerm = terminals.firstOrNull { it.id == activeTerminalId }
+        ?: terminals.firstOrNull { it.alive && it.state != "exited" }
+        ?: terminals.firstOrNull()
+
+    fun sendInputToTerminal(termId: String, rawData: String) {
+        if (termId.isEmpty() || rawData.isEmpty()) return
+        scope.launch(Dispatchers.IO) {
+            DaemonApi.sendTerminalInput(daemonUrl, daemonToken, termId, rawData)
+        }
+    }
+
+    fun dispatchUserInputWithModifiers(termId: String, rawData: String) {
+        if (termId.isEmpty() || rawData.isEmpty()) return
+        var payload = rawData
+        if (ctrlLocked && payload.length == 1) {
+            val ch = payload[0]
+            val code = ch.uppercaseChar().code
+            payload = when {
+                code in 64..95 -> (code and 0x1F).toChar().toString()
+                ch == ' ' -> "\u0000"
+                else -> payload
+            }
+            ctrlLocked = false
+        }
+        if (altLocked) {
+            payload = "\u001B$payload"
+            altLocked = false
+        }
+        sendInputToTerminal(termId, payload)
+    }
+
+    fun sendResizeToDaemon(termId: String, cols: Int, rows: Int) {
+        if (termId.isEmpty() || cols < 20 || rows < 5) return
+        val prev = TerminalSessionStore.lastColsRowsByTerm[termId]
+        if (prev != null && prev.first == cols && prev.second == rows) return
+        TerminalSessionStore.lastColsRowsByTerm[termId] = cols to rows
+        scope.launch(Dispatchers.IO) {
+            DaemonApi.resizeTerminal(daemonUrl, daemonToken, termId, cols, rows)
+        }
+    }
+
+    fun focusActiveWebView() {
+        val currentId = activeTerm?.id ?: return
+        val wv = webViewsByTermId[currentId] ?: return
+        wv.requestFocus()
+        if (readyTermIds[currentId] == true) {
+            wv.evaluateJavascript("window.focus && window.focus();", null)
+        }
+    }
+
+    fun handleTappedUrl(termId: String, url: String) {
+        val previewTarget = extractPreviewUrlTarget(url)
+        if (previewTarget != null) {
+            TerminalSessionStore.detectedPreviewByTerm[termId] = previewTarget
+            TerminalSessionStore.dismissedPreviewByTerm.remove(termId)
+            pendingPreviewConfirm = previewTarget
+            return
+        }
+        if (url.startsWith("http://") || url.startsWith("https://")) {
+            try {
+                val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                }
+                context.startActivity(intent)
+            } catch (_: Exception) {
+                TerminalSessionStore.statusNotice = "Không mở được liên kết: $url"
             }
         }
     }
 
-    fun sendRawInput(data: String) {
-        val termId = activeTerminalId ?: return
-        if (data.isEmpty()) return
-        scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                DaemonApi.sendTerminalInput(daemonUrl, daemonToken, termId, data)
-            }
-            res.onFailure { err ->
-                errorNotice = "Gửi dữ liệu vào Terminal thất bại: ${err.message}"
-            }
-        }
-    }
-
-    fun sendTextWithStickyModifiers(rawText: String) {
-        if (rawText.isEmpty()) return
-        if (ctrlSticky && rawText.length == 1) {
-            val ch = rawText[0].uppercaseChar()
-            val payload = if (ch in 'A'..'Z') {
-                (ch.code - 64).toChar().toString()
+    fun pasteFromClipboard() {
+        val term = activeTerm ?: return
+        try {
+            val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipText = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
+            if (clipText.isNotEmpty()) {
+                val wv = webViewsByTermId[term.id]
+                if (wv != null && readyTermIds[term.id] == true) {
+                    val quoted = JSONObject.quote(clipText)
+                    wv.evaluateJavascript("window.paste($quoted);", null)
+                } else {
+                    sendInputToTerminal(term.id, clipText)
+                }
             } else {
-                when (ch) {
-                    '[' -> "\u001b"
-                    '\\' -> "\u001c"
-                    ']' -> "\u001d"
-                    '^' -> "\u001e"
-                    '_' -> "\u001f"
-                    else -> rawText
+                TerminalSessionStore.statusNotice = "Bộ nhớ tạm đang trống"
+            }
+        } catch (_: Exception) {
+            TerminalSessionStore.statusNotice = "Không đọc được bộ nhớ tạm"
+        }
+    }
+
+    fun copyScreenText() {
+        val term = activeTerm ?: return
+        val wv = webViewsByTermId[term.id]
+        if (wv != null && readyTermIds[term.id] == true) {
+            wv.evaluateJavascript("(window.getSelectionOrBuffer && window.getSelectionOrBuffer()) || ''") { rawJsonResult ->
+                val extracted = try {
+                    if (!rawJsonResult.isNullOrBlank() && rawJsonResult != "null") {
+                        JSONArray("[$rawJsonResult]").optString(0, "")
+                    } else {
+                        ""
+                    }
+                } catch (_: Exception) {
+                    ""
+                }.ifBlank {
+                    TerminalSessionStore.getRecentPlainText(term.id)
+                }
+
+                if (extracted.isNotBlank()) {
+                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    cm?.setPrimaryClip(ClipData.newPlainText("Terminal Output", extracted))
+                    TerminalSessionStore.statusNotice = "Đã chép nội dung Terminal vào bộ nhớ tạm"
+                } else {
+                    TerminalSessionStore.statusNotice = "Chưa có nội dung để sao chép"
                 }
             }
-            ctrlSticky = false
-            sendRawInput(payload)
-            return
-        }
-        if (altSticky) {
-            altSticky = false
-            sendRawInput("\u001b$rawText")
-            return
-        }
-        sendRawInput(rawText)
-    }
-
-    fun adjustFontSize(newSizeSp: Int) {
-        val clamped = newSizeSp.coerceIn(10, 22)
-        if (clamped == fontSizeSp) return
-        fontSizeSp = clamped
-        val termId = activeTerminalId ?: return
-        val cols = (96 * 13 / clamped).coerceIn(40, 200)
-        val rows = (28 * 13 / clamped).coerceIn(12, 90)
-        emulators[termId]?.resize(cols, rows)
-        renderTickByTerm[termId] = (renderTickByTerm[termId] ?: 0) + 1
-        scope.launch {
-            withContext(Dispatchers.IO) {
-                DaemonApi.resizeTerminal(daemonUrl, daemonToken, termId, cols, rows)
+        } else {
+            val fallback = TerminalSessionStore.getRecentPlainText(term.id)
+            if (fallback.isNotBlank()) {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cm?.setPrimaryClip(ClipData.newPlainText("Terminal Output", fallback))
+                TerminalSessionStore.statusNotice = "Đã chép nội dung Terminal vào bộ nhớ tạm"
             }
         }
     }
 
-    // Khởi tạo danh sách terminal từ GET /api/terminals
+    fun clearActiveTerminalDisplay() {
+        val term = activeTerm ?: return
+        TerminalSessionStore.clearTerminalBuffer(term.id)
+        val wv = webViewsByTermId[term.id]
+        if (wv != null && readyTermIds[term.id] == true) {
+            wv.evaluateJavascript("window.reset && window.reset();", null)
+        }
+        sendInputToTerminal(term.id, "\u000C")
+    }
+
+    fun updateFontSize(newSizeSp: Int) {
+        val clamped = newSizeSp.coerceIn(9, 24)
+        if (TerminalSessionStore.fontSizeSp == clamped) return
+        TerminalSessionStore.fontSizeSp = clamped
+        webViewsByTermId.forEach { (termId, wv) ->
+            if (readyTermIds[termId] == true) {
+                wv.evaluateJavascript("window.setFontSize($clamped);", null)
+            }
+        }
+    }
+
+    // Khởi tạo hoặc đồng bộ danh sách terminal khi vào màn hình
     LaunchedEffect(daemonUrl, daemonToken) {
-        val res = withContext(Dispatchers.IO) {
-            DaemonApi.fetchTerminals(daemonUrl, daemonToken)
-        }
-        val existing = res.getOrNull().orEmpty()
-        if (existing.isNotEmpty()) {
-            existing.forEach { t ->
-                if (terminals.none { it.id == t.id }) {
-                    terminals.add(t)
-                }
-                attachStream(t)
-            }
-            if (activeTerminalId == null || terminals.none { it.id == activeTerminalId }) {
-                activeTerminalId = existing.first().id
-            }
-        } else if (terminals.isEmpty() && pendingTerminalCwd.isNullOrBlank()) {
-            spawnNewTerminal(projectRoot)
-        }
-    }
-
-    // Xử lý yêu cầu "Mở Terminal ở đây" từ Explorer hoặc ProjectsSidebar hoặc CommandPalette
-    LaunchedEffect(pendingTerminalCwd) {
-        val reqCwd = pendingTerminalCwd?.trim().orEmpty()
-        if (reqCwd.isNotEmpty()) {
+        val reqCwd = pendingTerminalCwd?.trim()?.takeIf { it.isNotEmpty() }
+        if (reqCwd != null) {
             onConsumePendingTerminalCwd()
-            val matching = terminals.firstOrNull { it.cwd == reqCwd && it.alive }
-            if (matching != null) {
-                activeTerminalId = matching.id
-            } else if (terminals.count { it.alive } < MAX_TERMINALS) {
-                spawnNewTerminal(reqCwd)
-            } else {
-                // Nếu đã đủ 4 terminal thì gửi lệnh cd tới terminal đang mở
-                val active = terminals.firstOrNull { it.id == activeTerminalId } ?: terminals.firstOrNull()
-                if (active != null) {
-                    activeTerminalId = active.id
-                    val escaped = reqCwd.replace("'", "'\\''")
-                    sendRawInput("cd '$escaped'\r")
-                }
+        }
+        TerminalSessionStore.ensureInitialized(
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            defaultCwd = effectiveProjectRoot,
+            requestedCwd = reqCwd,
+        )
+    }
+
+    // Xử lý yêu cầu "Mở Terminal tại đây" khi đã ở sẵn trong màn hình Terminal
+    LaunchedEffect(pendingTerminalCwd) {
+        val targetCwd = pendingTerminalCwd?.trim().orEmpty()
+        if (targetCwd.isNotEmpty() && daemonUrl.isNotBlank()) {
+            onConsumePendingTerminalCwd()
+            TerminalSessionStore.focusOrSpawnForCwd(
+                daemonUrl = daemonUrl,
+                daemonToken = daemonToken,
+                cwd = targetCwd,
+                forceNew = false,
+            )
+        }
+    }
+
+    // Cập nhật bảng màu xterm khi người dùng chuyển giao diện Sáng / Tối hoặc đổi bảng màu
+    val currentPalette = AppThemeState.palette
+    LaunchedEffect(currentPalette) {
+        val themeJsonQuoted = JSONObject.quote(buildXtermThemeJson())
+        val bgInt = AndroidColor.parseColor(colorToCssHex(CodeSurface))
+        webViewsByTermId.forEach { (termId, wv) ->
+            wv.setBackgroundColor(bgInt)
+            if (readyTermIds[termId] == true) {
+                wv.evaluateJavascript("window.setTheme($themeJsonQuoted);", null)
             }
         }
     }
 
+    // Đồng bộ danh sách WebView con theo các tab đang mở và tab đang chọn
+    val openTermIds = terminals.map { it.id }
+    LaunchedEffect(openTermIds, activeTerm?.id, containerFrame) {
+        val frame = containerFrame ?: return@LaunchedEffect
+        val openSet = openTermIds.toSet()
+
+        // Huỷ các WebView của những tab đã đóng
+        val obsoleteIds = webViewsByTermId.keys.filter { it !in openSet }
+        obsoleteIds.forEach { closedId ->
+            TerminalSessionStore.unregisterWebViewConsumer(closedId)
+            readyTermIds.remove(closedId)
+            webViewsByTermId.remove(closedId)?.let { oldWv ->
+                try {
+                    frame.removeView(oldWv)
+                    oldWv.stopLoading()
+                    oldWv.removeJavascriptInterface("AndroidBridge")
+                    oldWv.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }
+
+        // Tạo WebView cho các tab mới và bật hiển thị cho tab đang chọn
+        val currentActiveId = activeTerm?.id.orEmpty()
+        terminals.forEach { term ->
+            val termId = term.id
+            var wv = webViewsByTermId[termId]
+            if (wv == null) {
+                val bridge = TerminalJsBridge(
+                    mainHandler = mainHandler,
+                    onReadyCallback = { cols, rows ->
+                        val targetWv = webViewsByTermId[termId] ?: return@TerminalJsBridge
+                        readyTermIds[termId] = true
+                        val themeJsonQuoted = JSONObject.quote(buildXtermThemeJson())
+                        val curFontSize = TerminalSessionStore.fontSizeSp
+                        targetWv.evaluateJavascript(
+                            "window.setTheme($themeJsonQuoted); window.setFontSize($curFontSize);",
+                            null,
+                        )
+                        // Phát lại toàn bộ lịch sử base64 đã lưu của tab này
+                        val snapshot = TerminalSessionStore.getHistorySnapshot(termId)
+                        if (snapshot.isNotEmpty()) {
+                            val jsonArr = JSONArray(snapshot).toString()
+                            targetWv.evaluateJavascript("window.writeBatch($jsonArr);", null)
+                        }
+                        // Đăng ký nhận các chunk base64 tiếp theo theo thời gian thực
+                        TerminalSessionStore.registerWebViewConsumer(termId) { b64Chunk ->
+                            val liveWv = webViewsByTermId[termId]
+                            if (liveWv != null && readyTermIds[termId] == true) {
+                                liveWv.evaluateJavascript("window.write('$b64Chunk');", null)
+                            }
+                        }
+                        sendResizeToDaemon(termId, cols, rows)
+                        if (termId == TerminalSessionStore.activeTerminalId) {
+                            targetWv.requestFocus()
+                            targetWv.evaluateJavascript("window.focus && window.focus();", null)
+                        }
+                    },
+                    onDataCallback = { data ->
+                        dispatchUserInputWithModifiers(termId, data)
+                    },
+                    onResizeCallback = { cols, rows ->
+                        sendResizeToDaemon(termId, cols, rows)
+                    },
+                    onTitleCallback = { title ->
+                        if (title.isNotEmpty()) {
+                            TerminalSessionStore.dynamicTitleByTerm[termId] = title
+                        }
+                    },
+                    onLinkCallback = { url ->
+                        handleTappedUrl(termId, url)
+                    },
+                    onPinchZoomCallback = { stepDelta ->
+                        updateFontSize(TerminalSessionStore.fontSizeSp + stepDelta)
+                    },
+                )
+                wv = createConfiguredXtermWebView(context, bridge)
+                webViewsByTermId[termId] = wv
+                frame.addView(wv)
+            }
+
+            val isSelected = termId == currentActiveId
+            wv.visibility = if (isSelected) View.VISIBLE else View.INVISIBLE
+            if (isSelected && readyTermIds[termId] == true) {
+                wv.requestFocus()
+                wv.evaluateJavascript("window.fit && window.fit(); window.focus && window.focus();", null)
+            }
+        }
+    }
+
+    // Khi rời màn hình Terminal hoặc xoay màn hình, giải phóng các WebView gắn với Activity Context cũ
+    // trong khi vẫn giữ nguyên các phiên PTY và luồng SSE trong TerminalSessionStore
     DisposableEffect(Unit) {
         onDispose {
-            streams.values.forEach { it.stop() }
-            streams.clear()
+            val frame = containerFrame
+            webViewsByTermId.forEach { (termId, wv) ->
+                TerminalSessionStore.unregisterWebViewConsumer(termId)
+                try {
+                    frame?.removeView(wv)
+                    wv.stopLoading()
+                    wv.removeJavascriptInterface("AndroidBridge")
+                    wv.destroy()
+                } catch (_: Exception) {
+                }
+            }
+            webViewsByTermId.clear()
+            readyTermIds.clear()
+            containerFrame = null
         }
     }
 
-    val activeTerminal = terminals.firstOrNull { it.id == activeTerminalId } ?: terminals.firstOrNull()
-    if (activeTerminal != null && activeTerminalId != activeTerminal.id) {
-        activeTerminalId = activeTerminal.id
-    }
-    val activeTick = activeTerminal?.let { renderTickByTerm[it.id] ?: 0 } ?: 0
-    val activeEmulator = activeTerminal?.let { emulators[it.id] }
-    val renderedLines = remember(activeTerminal?.id, activeTick) {
-        activeEmulator?.renderLines() ?: emptyList()
-    }
-    val detectedPreviewTargets = remember(activeTerminal?.id, activeTick, renderedLines.size) {
-        extractPreviewTargetsFromTerminalLines(renderedLines.takeLast(250).map { it.text })
-    }
-
-    LaunchedEffect(activeTerminal?.id, renderedLines.size, activeTick) {
-        if (renderedLines.isNotEmpty()) {
-            listState.scrollToItem(renderedLines.lastIndex)
+    // Tính số thứ tự cho các tab trùng tên thư mục để người dùng dễ phân biệt
+    val tabLabelsById = remember(
+        terminals.toList(),
+        TerminalSessionStore.dynamicTitleByTerm.toMap(),
+    ) {
+        val countsByBase = mutableMapOf<String, Int>()
+        val totalsByBase = mutableMapOf<String, Int>()
+        terminals.forEach { t ->
+            val base = formatTerminalTabTitle(t, TerminalSessionStore.dynamicTitleByTerm[t.id], 0)
+            totalsByBase[base] = (totalsByBase[base] ?: 0) + 1
         }
+        val result = mutableMapOf<String, String>()
+        terminals.forEach { t ->
+            val base = formatTerminalTabTitle(t, TerminalSessionStore.dynamicTitleByTerm[t.id], 0)
+            val total = totalsByBase[base] ?: 1
+            if (total > 1) {
+                val idx = (countsByBase[base] ?: 0) + 1
+                countsByBase[base] = idx
+                result[t.id] = formatTerminalTabTitle(t, TerminalSessionStore.dynamicTitleByTerm[t.id], idx)
+            } else {
+                result[t.id] = base
+            }
+        }
+        result
     }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
-            .onPreviewKeyEvent { event ->
-                if (event.type != KeyEventType.KeyDown || activeTerminal == null) {
-                    return@onPreviewKeyEvent false
-                }
-                if (event.isCtrlPressed) {
-                    when (event.key) {
-                        Key.C -> {
-                            sendRawInput("\u0003")
-                            return@onPreviewKeyEvent true
-                        }
-                        Key.D -> {
-                            sendRawInput("\u0004")
-                            return@onPreviewKeyEvent true
-                        }
-                        Key.Z -> {
-                            sendRawInput("\u001a")
-                            return@onPreviewKeyEvent true
-                        }
-                        Key.L -> {
-                            sendRawInput("\u000c")
-                            return@onPreviewKeyEvent true
-                        }
-                        else -> {}
-                    }
-                }
-                when (event.key) {
-                    Key.DirectionUp -> {
-                        sendRawInput("\u001b[A")
-                        true
-                    }
-                    Key.DirectionDown -> {
-                        sendRawInput("\u001b[B")
-                        true
-                    }
-                    Key.DirectionRight -> {
-                        sendRawInput("\u001b[C")
-                        true
-                    }
-                    Key.DirectionLeft -> {
-                        sendRawInput("\u001b[D")
-                        true
-                    }
-                    Key.Escape -> {
-                        sendRawInput("\u001b")
-                        true
-                    }
-                    Key.Tab -> {
-                        sendRawInput("\t")
-                        true
-                    }
-                    else -> false
-                }
-            },
+            .imePadding(),
     ) {
-        // Thanh tiêu đề & Tab các phiên Terminal (Tối đa 4)
+        // ───────────────────────────── Thanh Tab Terminal + Thư mục + Cỡ chữ ─────────────────────────────
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
                 .background(PanelBg)
-                .padding(horizontal = 14.dp),
+                .padding(horizontal = 12.dp, vertical = 7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onToggleSidePanel != null) {
@@ -400,179 +1248,278 @@ fun TerminalScreen(
                 )
                 Spacer(Modifier.width(8.dp))
             }
-            // Project Chip
-            val projName = projectRoot.trimEnd('/').substringAfterLast('/').ifEmpty { projectRoot }
+
+            // Nút chuyển nhanh Dự án hoặc chọn thư mục mở Terminal
+            val activeFolderName = folderNameFromCwd(activeTerm?.cwd ?: effectiveProjectRoot)
             Row(
                 modifier = Modifier
-                    .height(36.dp)
-                    .widthIn(max = 200.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable { showProjectSwitcher = true }
+                    .height(32.dp)
+                    .surfaceCard(
+                        radius = 8.dp,
+                        bg = ClaudeAmber.copy(alpha = 0.14f),
+                        borderColor = ClaudeAmber.copy(alpha = 0.45f),
+                    )
+                    .clickable {
+                        if (projects.isNotEmpty()) {
+                            showProjectSwitcher = true
+                        } else {
+                            showFolderPicker = true
+                        }
+                    }
                     .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LineIcon(Ic.FOLDER, ClaudeAmber, size = 14.dp)
                 Spacer(Modifier.width(5.dp))
                 Text(
-                    text = projName,
+                    text = activeFolderName,
                     color = TextPrimary,
-                    fontSize = 12.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
+                    fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
+                    modifier = Modifier.widthIn(max = 120.dp),
                 )
                 Spacer(Modifier.width(4.dp))
-                LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 12.dp)
+                LineIcon(Ic.CHEVRON_DOWN, ClaudeAmber, size = 12.dp)
+            }
+
+            Spacer(Modifier.width(6.dp))
+
+            // Nút Duyệt thư mục tuỳ ý
+            Box(
+                modifier = Modifier
+                    .size(32.dp)
+                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .clickable { showFolderPicker = true },
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIcon(Ic.FOLDER_PLUS, TextSecondary, size = 14.dp)
             }
 
             Spacer(Modifier.width(8.dp))
 
-            // Danh sách Tab Terminal
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                terminals.forEachIndexed { index, term ->
-                    val selected = term.id == activeTerminal?.id
+                terminals.forEach { term ->
+                    val isSelected = term.id == activeTerm?.id
+                    val isConnected = TerminalSessionStore.streamConnectedByTerm[term.id] == true
+                    val isExited = !term.alive || term.state == "exited"
+                    val dotColor = when {
+                        isExited -> TextMuted
+                        isConnected -> StatusGreen
+                        else -> ClaudeAmber
+                    }
+                    val tabLabel = tabLabelsById[term.id] ?: folderNameFromCwd(term.cwd)
+
                     Row(
                         modifier = Modifier
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(if (selected) ElevatedSurface else CardSurface)
-                            .border(
-                                1.dp,
-                                if (selected) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                                RoundedCornerShape(9.dp),
+                            .height(32.dp)
+                            .surfaceCard(
+                                radius = 8.dp,
+                                bg = if (isSelected) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
+                                borderColor = if (isSelected) ClaudeAmber else Hairline,
                             )
-                            .clickable { activeTerminalId = term.id }
-                            .padding(start = 10.dp, end = 6.dp),
+                            .clickable {
+                                TerminalSessionStore.activeTerminalId = term.id
+                                TerminalSessionStore.attachStreamIfNeeded(daemonUrl, daemonToken, term)
+                            }
+                            .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        StatusDot(
-                            color = if (term.alive) StatusGreen else TextMuted,
-                            size = 6.dp,
-                        )
+                        StatusDot(dotColor, size = 6.dp)
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = "#${index + 1} ${term.title}",
-                            color = if (selected) TextPrimary else TextSecondary,
+                            text = tabLabel,
+                            color = if (isSelected) ClaudeAmber else TextPrimary,
                             fontSize = 12.sp,
+                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
                             fontFamily = FontFamily.Monospace,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                             maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
-                        Spacer(Modifier.width(6.dp))
+                        if (isExited) {
+                            Spacer(Modifier.width(5.dp))
+                            Box(
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(4.dp))
+                                    .background(DangerRed.copy(alpha = 0.16f))
+                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                            ) {
+                                Text(
+                                    text = "Đã thoát",
+                                    color = DangerRed,
+                                    fontSize = 9.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        }
+                        Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
-                                .size(24.dp)
+                                .size(18.dp)
                                 .clip(CircleShape)
-                                .clickable { closeTerminalTab(term) },
+                                .clickable {
+                                    TerminalSessionStore.closeTerminalTab(daemonUrl, daemonToken, term.id)
+                                },
                             contentAlignment = Alignment.Center,
                         ) {
-                            LineIcon(Ic.CLOSE, TextSecondary, size = 12.dp)
+                            LineIcon(Ic.CLOSE, TextMuted, size = 11.dp)
                         }
                     }
                 }
 
-                // Nút "+ Terminal" (tối đa 4)
-                val canAdd = terminals.count { it.alive } < MAX_TERMINALS && !spawning
+                // Nút + Tạo tab Terminal mới
                 Row(
                     modifier = Modifier
-                        .height(36.dp)
+                        .height(32.dp)
                         .surfaceCard(
-                            radius = 9.dp,
-                            bg = if (canAdd) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                            borderColor = if (canAdd) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
+                            radius = 8.dp,
+                            bg = CardSurface,
+                            borderColor = ClaudeAmber.copy(alpha = 0.45f),
                         )
-                        .clickable(enabled = canAdd) { spawnNewTerminal(projectRoot) }
+                        .clickable(enabled = !spawning) {
+                            val targetCwd = activeTerm?.cwd?.ifBlank { effectiveProjectRoot } ?: effectiveProjectRoot
+                            TerminalSessionStore.focusOrSpawnForCwd(
+                                daemonUrl = daemonUrl,
+                                daemonToken = daemonToken,
+                                cwd = targetCwd,
+                                forceNew = true,
+                            )
+                        }
                         .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (spawning) {
-                        SpinningRing(color = ClaudeAmber, size = 12.dp, stroke = 1.6.dp)
+                        SpinningRing(color = ClaudeAmber, size = 13.dp)
                     } else {
-                        LineIcon(Ic.PLUS, if (canAdd) ClaudeAmber else TextMuted, size = 13.dp)
+                        LineIcon(Ic.PLUS, ClaudeAmber, size = 14.dp)
                     }
                     Spacer(Modifier.width(4.dp))
                     Text(
-                        text = "Mới (${terminals.count { it.alive }}/$MAX_TERMINALS)",
-                        color = if (canAdd) ClaudeAmber else TextMuted,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        text = "Mới",
+                        color = ClaudeAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
                     )
                 }
             }
 
             Spacer(Modifier.width(8.dp))
 
-            // Điều chỉnh cỡ chữ (− / +)
+            // Điều chỉnh cỡ chữ A- / A+
             Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 Box(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { adjustFontSize(fontSizeSp - 1) },
+                        .surfaceCard(radius = 7.dp, bg = CardSurface)
+                        .clickable { updateFontSize(fontSizeSp - 1) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.MINUS, TextSecondary, size = 13.dp)
+                    Text("A-", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
                 Text(
                     text = "${fontSizeSp}sp",
-                    color = TextPrimary,
-                    fontSize = 11.5.sp,
+                    color = TextMuted,
+                    fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                    modifier = Modifier.padding(horizontal = 4.dp),
                 )
                 Box(
                     modifier = Modifier
                         .size(28.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable { adjustFontSize(fontSizeSp + 1) },
+                        .surfaceCard(radius = 7.dp, bg = CardSurface)
+                        .clickable { updateFontSize(fontSizeSp + 1) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.PLUS, TextSecondary, size = 13.dp)
+                    Text("A+", color = TextSecondary, fontSize = 11.sp, fontWeight = FontWeight.Bold)
                 }
             }
 
             Spacer(Modifier.width(6.dp))
+
+            // Nút mở nhanh Command Palette (Ctrl+K)
             Box(
                 modifier = Modifier
-                    .size(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
+                    .size(32.dp)
+                    .surfaceCard(radius = 8.dp, bg = CardSurface)
                     .clickable(onClick = onOpenCommandPalette),
                 contentAlignment = Alignment.Center,
             ) {
-                LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp)
+                LineIcon(Ic.SEARCH, TextSecondary, size = 14.dp)
             }
         }
+
         HDivider()
 
-        if (errorNotice != null) {
+        // Thanh thông báo lỗi kết nối kèm nút "Thử lại" (không tự động spawn khi lỗi)
+        if (fetchError != null) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
                     .background(DangerRed.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
+                    .padding(horizontal = 14.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 14.dp)
+                LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 15.dp)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = errorNotice.orEmpty(),
+                    text = fetchError,
                     color = DangerRed,
+                    fontSize = 12.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                Spacer(Modifier.width(10.dp))
+                Row(
+                    modifier = Modifier
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(ClaudeAmber)
+                        .clickable(enabled = !loadingTerminals) {
+                            TerminalSessionStore.retryFetchTerminals(
+                                daemonUrl = daemonUrl,
+                                daemonToken = daemonToken,
+                                defaultCwd = effectiveProjectRoot,
+                            )
+                        }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LineIcon(Ic.REFRESH, Color(0xFF0B0C0E), size = 12.dp, stroke = 2.1.dp)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Thử lại",
+                        color = Color(0xFF0B0C0E),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+            HDivider()
+        }
+
+        // Thanh thông báo nhanh
+        if (statusNotice != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(ClaudeAmber.copy(alpha = 0.12f))
+                    .padding(horizontal = 14.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = statusNotice,
+                    color = ClaudeAmber,
                     fontSize = 12.sp,
                     modifier = Modifier.weight(1f),
                 )
@@ -580,58 +1527,81 @@ fun TerminalScreen(
                     text = "Đóng",
                     color = TextSecondary,
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { errorNotice = null },
+                    modifier = Modifier.clickable { TerminalSessionStore.statusNotice = null },
                 )
             }
             HDivider()
         }
 
-        // Thanh phát hiện Dev Server cục bộ (vd: "Local: http://localhost:5173") để mở trực tiếp trong trang Xem trước
-        if (detectedPreviewTargets.isNotEmpty()) {
+        // Banner gợi ý mở tab Xem trước khi phát hiện URL localhost:<port> trong đầu ra Terminal
+        val activeDetectedPreview = activeTerm?.id?.let { TerminalSessionStore.detectedPreviewByTerm[it] }
+        val activeDismissedUrl = activeTerm?.id?.let { TerminalSessionStore.dismissedPreviewByTerm[it] }
+        if (activeTerm != null && activeDetectedPreview != null && activeDetectedPreview.displayUrl != activeDismissedUrl) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(CodexGreen.copy(alpha = 0.12f))
-                    .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .background(StatusGreen.copy(alpha = 0.14f))
+                    .padding(horizontal = 14.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LineIcon(Ic.EYE, CodexGreen, size = 15.dp)
-                Text(
-                    text = "Phát hiện Web Server:",
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
+                IconTile(
+                    d = Ic.GLOBE,
+                    color = StatusGreen,
+                    boxSize = 26.dp,
+                    radius = 7.dp,
+                    iconSize = 14.dp,
                 )
-                detectedPreviewTargets.forEach { target ->
-                    Row(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(ClaudeAmber)
-                            .clickable { onOpenPreview(target.port, target.path) }
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LineIcon(Ic.EYE, Color(0xFF0B0C0E), size = 12.dp, stroke = 2.1.dp)
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "Xem trước :${target.port}${if (target.path != "/") target.path else ""}",
-                            color = Color(0xFF0B0C0E),
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                        )
-                    }
+                Spacer(Modifier.width(8.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "Phát hiện máy chủ web: ${activeDetectedPreview.displayUrl}",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Row(
+                    modifier = Modifier
+                        .height(28.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(ClaudeAmber)
+                        .clickable {
+                            onOpenPreview(activeDetectedPreview.port, activeDetectedPreview.path)
+                        }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LineIcon(Ic.EXTERNAL_LINK, Color(0xFF0B0C0E), size = 12.dp, stroke = 2.dp)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Mở Xem trước",
+                        color = Color(0xFF0B0C0E),
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(CircleShape)
+                        .clickable {
+                            TerminalSessionStore.dismissedPreviewByTerm[activeTerm.id] =
+                                activeDetectedPreview.displayUrl
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LineIcon(Ic.CLOSE, TextSecondary, size = 12.dp)
                 }
             }
             HDivider()
         }
 
-        // Vùng hiển thị màn hình VT100 (hỗ trợ pinch-to-zoom cỡ chữ & cuộn ngược 5,000 dòng) + Bảng danh sách phiên bên trái
+        // ───────────────────────────── Thanh bên thu gọn + Khung hiển thị xterm.js WebView ─────────────────────────────
         Row(
             modifier = Modifier
                 .weight(1f)
@@ -648,58 +1618,58 @@ fun TerminalScreen(
                             .width(220.dp)
                             .fillMaxHeight()
                             .background(PanelBg)
+                            .verticalScroll(rememberScrollState())
                             .padding(10.dp),
                         verticalArrangement = Arrangement.spacedBy(8.dp),
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                        ) {
-                            Text(
-                                text = "PHIÊN TERMINAL",
-                                color = TextMuted,
-                                fontSize = 10.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.7.sp,
-                            )
-                            Text(
-                                text = "${terminals.count { it.alive }}/$MAX_TERMINALS",
-                                color = TextSecondary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        terminals.forEachIndexed { idx, term ->
-                            val selected = term.id == activeTerminal?.id
+                        Text(
+                            text = "PHIÊN TERMINAL (${terminals.size})",
+                            color = TextMuted,
+                            fontSize = 10.5.sp,
+                            fontWeight = FontWeight.Bold,
+                            letterSpacing = 0.6.sp,
+                        )
+                        terminals.forEach { term ->
+                            val isSelected = term.id == activeTerm?.id
+                            val isConnected = TerminalSessionStore.streamConnectedByTerm[term.id] == true
+                            val isExited = !term.alive || term.state == "exited"
+                            val dotColor = when {
+                                isExited -> TextMuted
+                                isConnected -> StatusGreen
+                                else -> ClaudeAmber
+                            }
+                            val tabLabel = tabLabelsById[term.id] ?: folderNameFromCwd(term.cwd)
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .surfaceCard(
-                                        radius = 8.dp,
-                                        bg = if (selected) ClaudeAmber.copy(alpha = 0.14f) else CardSurface,
-                                        borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                                        radius = 9.dp,
+                                        bg = if (isSelected) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
+                                        borderColor = if (isSelected) ClaudeAmber else Hairline,
                                     )
-                                    .clickable { activeTerminalId = term.id }
+                                    .clickable {
+                                        TerminalSessionStore.activeTerminalId = term.id
+                                        TerminalSessionStore.attachStreamIfNeeded(daemonUrl, daemonToken, term)
+                                    }
                                     .padding(horizontal = 10.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
-                                StatusDot(if (term.alive) StatusGreen else TextMuted, size = 7.dp)
+                                StatusDot(dotColor, size = 6.dp)
                                 Spacer(Modifier.width(7.dp))
                                 Column(Modifier.weight(1f)) {
                                     Text(
-                                        text = "#${idx + 1} ${term.title}",
-                                        color = if (selected) TextPrimary else TextSecondary,
+                                        text = tabLabel,
+                                        color = if (isSelected) ClaudeAmber else TextPrimary,
                                         fontSize = 12.sp,
+                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
                                         fontFamily = FontFamily.Monospace,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                     Text(
                                         text = term.cwd,
                                         color = TextMuted,
-                                        fontSize = 10.5.sp,
+                                        fontSize = 10.sp,
                                         fontFamily = FontFamily.Monospace,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
@@ -707,38 +1677,62 @@ fun TerminalScreen(
                                 }
                                 Box(
                                     modifier = Modifier
-                                        .size(22.dp)
+                                        .size(20.dp)
                                         .clip(CircleShape)
-                                        .clickable { closeTerminalTab(term) },
+                                        .clickable {
+                                            TerminalSessionStore.closeTerminalTab(daemonUrl, daemonToken, term.id)
+                                        },
                                     contentAlignment = Alignment.Center,
                                 ) {
                                     LineIcon(Ic.CLOSE, TextMuted, size = 11.dp)
                                 }
                             }
                         }
-                        val canSpawn = terminals.count { it.alive } < MAX_TERMINALS && !spawning
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(36.dp)
-                                .surfaceCard(
-                                    radius = 8.dp,
-                                    bg = if (canSpawn) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                                    borderColor = if (canSpawn) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                                )
-                                .clickable(enabled = canSpawn) { spawnNewTerminal(projectRoot) }
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.Center,
-                        ) {
-                            LineIcon(Ic.PLUS, if (canSpawn) ClaudeAmber else TextMuted, size = 13.dp)
-                            Spacer(Modifier.width(6.dp))
+
+                        if (projects.isNotEmpty()) {
+                            Spacer(Modifier.height(4.dp))
                             Text(
-                                text = "Mở phiên mới",
-                                color = if (canSpawn) ClaudeAmber else TextMuted,
-                                fontSize = 12.sp,
+                                text = "MỞ THEO DỰ ÁN",
+                                color = TextMuted,
+                                fontSize = 10.5.sp,
                                 fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.6.sp,
                             )
+                            projects.forEach { proj ->
+                                val isCurrentProj = normalizeTerminalCwd(proj.path) ==
+                                    normalizeTerminalCwd(activeTerm?.cwd ?: effectiveProjectRoot)
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .surfaceCard(
+                                            radius = 8.dp,
+                                            bg = if (isCurrentProj) ClaudeAmber.copy(alpha = 0.12f) else CardSurface,
+                                            borderColor = if (isCurrentProj) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
+                                        )
+                                        .clickable {
+                                            onSelectProjectPath(proj.path)
+                                            TerminalSessionStore.focusOrSpawnForCwd(
+                                                daemonUrl = daemonUrl,
+                                                daemonToken = daemonToken,
+                                                cwd = proj.path,
+                                                forceNew = false,
+                                            )
+                                        }
+                                        .padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    LineIcon(Ic.FOLDER, if (isCurrentProj) ClaudeAmber else TextSecondary, size = 14.dp)
+                                    Spacer(Modifier.width(7.dp))
+                                    Text(
+                                        text = proj.name,
+                                        color = TextPrimary,
+                                        fontSize = 12.sp,
+                                        fontWeight = if (isCurrentProj) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                            }
                         }
                     }
                     VDivider()
@@ -749,266 +1743,295 @@ fun TerminalScreen(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxHeight()
-                    .background(Color(0xFF090A0D))
-                .pointerInput(Unit) {
-                    var accumZoom = 1f
-                    detectTransformGestures { _, _, zoom, _ ->
-                        accumZoom *= zoom
-                        if (accumZoom > 1.18f) {
-                            accumZoom = 1f
-                            adjustFontSize(fontSizeSp + 1)
-                        } else if (accumZoom < 0.84f) {
-                            accumZoom = 1f
-                            adjustFontSize(fontSizeSp - 1)
+                    .background(CodeSurface),
+            ) {
+                AndroidView(
+                    factory = { ctx ->
+                        FrameLayout(ctx).apply {
+                            layoutParams = ViewGroup.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                            )
+                            setBackgroundColor(AndroidColor.parseColor(colorToCssHex(CodeSurface)))
+                            containerFrame = this
                         }
-                    }
-                },
-        ) {
-            if (activeTerminal == null) {
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                        IconTile(Ic.TERMINAL, ClaudeAmber, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-                        Spacer(Modifier.height(10.dp))
-                        Text(
-                            text = if (spawning) "Đang mở bash -l (user thanh)…" else "Chưa có phiên Terminal nào đang mở",
-                            color = TextSecondary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(10.dp))
-                        if (!spawning) {
-                            Box(
-                                modifier = Modifier
-                                    .height(38.dp)
-                                    .clip(RoundedCornerShape(10.dp))
-                                    .background(ClaudeAmber)
-                                    .clickable { spawnNewTerminal(projectRoot) }
-                                    .padding(horizontal = 16.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
+                    },
+                    update = { frame ->
+                        frame.setBackgroundColor(AndroidColor.parseColor(colorToCssHex(CodeSurface)))
+                        if (containerFrame !== frame) {
+                            containerFrame = frame
+                        }
+                    },
+                    modifier = Modifier.fillMaxSize(),
+                )
+
+                if (activeTerm == null) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(CodeSurface),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        if (loadingTerminals || spawning) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                SpinningRing(color = ClaudeAmber, size = 18.dp)
+                                Spacer(Modifier.width(10.dp))
                                 Text(
-                                    text = "Mở Terminal tại $projectRoot",
-                                    color = Color(0xFF0B0C0E),
-                                    fontSize = 13.sp,
-                                    fontWeight = FontWeight.Bold,
+                                    text = "Đang khởi tạo phiên Terminal (PTY)…",
+                                    color = TextSecondary,
+                                    fontSize = 14.sp,
                                 )
                             }
-                        }
-                    }
-                }
-            } else {
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(horizontal = 12.dp, vertical = 8.dp),
-                    contentPadding = PaddingValues(bottom = 12.dp),
-                ) {
-                    itemsIndexed(renderedLines, key = { idx, _ -> idx }) { _, lineAnnotated ->
-                        val lineTarget = remember(lineAnnotated.text) {
-                            extractPreviewTargetsFromTerminalLines(listOf(lineAnnotated.text)).firstOrNull()
-                        }
-                        if (lineTarget != null) {
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .clickable { onOpenPreview(lineTarget.port, lineTarget.path) }
-                                    .padding(vertical = 1.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                        } else if (fetchError != null) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(24.dp),
                             ) {
-                                Text(
-                                    text = lineAnnotated,
-                                    color = Color(0xFFE5E7EB),
-                                    fontSize = fontSizeSp.sp,
-                                    lineHeight = (fontSizeSp + 5).sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    modifier = Modifier.weight(1f, fill = false),
+                                IconTile(
+                                    d = Ic.SHIELD_ALERT,
+                                    color = DangerRed,
+                                    boxSize = 48.dp,
+                                    radius = 14.dp,
+                                    iconSize = 24.dp,
                                 )
-                                Spacer(Modifier.width(8.dp))
-                                Box(
+                                Spacer(Modifier.height(12.dp))
+                                Text(
+                                    text = "Không tải được danh sách Terminal",
+                                    color = TextPrimary,
+                                    fontSize = 15.sp,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                                Spacer(Modifier.height(6.dp))
+                                Text(
+                                    text = fetchError,
+                                    color = TextSecondary,
+                                    fontSize = 12.5.sp,
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                Row(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(CodexGreen.copy(alpha = 0.2f))
-                                        .border(1.dp, CodexGreen.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
-                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                        .height(38.dp)
+                                        .clip(RoundedCornerShape(10.dp))
+                                        .background(ClaudeAmber)
+                                        .clickable {
+                                            TerminalSessionStore.retryFetchTerminals(
+                                                daemonUrl = daemonUrl,
+                                                daemonToken = daemonToken,
+                                                defaultCwd = effectiveProjectRoot,
+                                            )
+                                        }
+                                        .padding(horizontal = 16.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
+                                    LineIcon(Ic.REFRESH, Color(0xFF0B0C0E), size = 15.dp, stroke = 2.1.dp)
+                                    Spacer(Modifier.width(8.dp))
                                     Text(
-                                        text = "Xem trước :${lineTarget.port} →",
-                                        color = CodexGreen,
-                                        fontSize = 10.5.sp,
-                                        fontFamily = FontFamily.Monospace,
+                                        text = "Thử lại kết nối",
+                                        color = Color(0xFF0B0C0E),
+                                        fontSize = 13.5.sp,
                                         fontWeight = FontWeight.Bold,
-                                        style = TextStyle(fontFeatureSettings = "tnum"),
                                     )
                                 }
                             }
                         } else {
-                            Text(
-                                text = lineAnnotated,
-                                color = Color(0xFFE5E7EB),
-                                fontSize = fontSizeSp.sp,
-                                lineHeight = (fontSizeSp + 5).sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
+                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                Text(
+                                    text = "Chưa có phiên Terminal nào đang mở",
+                                    color = TextSecondary,
+                                    fontSize = 14.sp,
+                                )
+                                Spacer(Modifier.height(10.dp))
+                                Row(
+                                    modifier = Modifier
+                                        .height(36.dp)
+                                        .clip(RoundedCornerShape(9.dp))
+                                        .background(ClaudeAmber)
+                                        .clickable {
+                                            TerminalSessionStore.focusOrSpawnForCwd(
+                                                daemonUrl = daemonUrl,
+                                                daemonToken = daemonToken,
+                                                cwd = effectiveProjectRoot,
+                                                forceNew = true,
+                                            )
+                                        }
+                                        .padding(horizontal = 14.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.1.dp)
+                                    Spacer(Modifier.width(6.dp))
+                                    Text(
+                                        text = "Mở Terminal mới",
+                                        color = Color(0xFF0B0C0E),
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.Bold,
+                                    )
+                                }
+                            }
                         }
+                    }
+                } else {
+                    val colsRows = TerminalSessionStore.lastColsRowsByTerm[activeTerm.id]
+                        ?: (activeTerm.cols to activeTerm.rows)
+                    // Góc dưới bên phải: hiển thị cwd + kích thước cột x dòng
+                    Row(
+                        modifier = Modifier
+                            .align(Alignment.BottomEnd)
+                            .padding(10.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(PanelBg.copy(alpha = 0.85f))
+                            .border(1.dp, Hairline, RoundedCornerShape(7.dp))
+                            .padding(horizontal = 9.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Text(
+                            text = "${activeTerm.cwd} · ${colsRows.first}×${colsRows.second}",
+                            color = TextMuted,
+                            fontSize = 10.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
                     }
                 }
             }
         }
-        }
 
         HDivider()
 
-        // Hàng phím phụ chuyên dụng (Extra Key Row: Esc, Tab, Ctrl sticky, Alt, ↑ ↓ ← →, |, ~, /, -)
-        TerminalExtraKeyRow(
-            ctrlSticky = ctrlSticky,
-            altSticky = altSticky,
-            onToggleCtrl = { ctrlSticky = !ctrlSticky },
-            onToggleAlt = { altSticky = !altSticky },
-            onSendKey = { seq -> sendRawInput(seq) },
-            onSendCharWithMods = { ch -> sendTextWithStickyModifiers(ch) },
-            onPasteFromClipboard = {
-                try {
-                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                    val text = cm?.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-                    if (text.isNotEmpty()) {
-                        sendRawInput(text)
-                    }
-                } catch (_: Exception) {
-                }
-            },
-            onClearScreen = {
-                activeTerminal?.let { emulators[it.id]?.clearAll() }
-                sendRawInput("\u000c")
-            },
-        )
-
-        HDivider()
-
-        // Thanh nhập lệnh trực tiếp (hỗ trợ cả gõ từng phím hoặc nhập dòng lệnh hoàn chỉnh với bàn phím ảo)
+        // ───────────────────────────── Thanh Phím Phụ (Extra Keys Row) ─────────────────────────────
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(PanelBg)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 7.dp),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = if (ctrlSticky) "CTRL+" else if (altSticky) "ALT+" else "thanh$",
-                color = if (ctrlSticky || altSticky) ClaudeAmber else StatusGreen,
-                fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(38.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = CodeSurface,
-                        borderColor = if (ctrlSticky || altSticky) ClaudeAmber else Hairline,
-                    )
-                    .padding(horizontal = 11.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (commandLineInput.isEmpty()) {
-                    Text(
-                        text = if (ctrlSticky) {
-                            "Nhập chữ cái để gửi tổ hợp Ctrl (vd: c → ^C, d → ^D)…"
-                        } else {
-                            "Nhập lệnh bash rồi nhấn Enter (hoặc dùng bàn phím cứng trực tiếp)…"
-                        },
-                        color = TextMuted,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                BasicTextField(
-                    value = commandLineInput,
-                    onValueChange = { updated ->
-                        // Nếu Ctrl hoặc Alt sticky đang bật và người dùng vừa gõ 1 ký tự -> gửi tổ hợp ngay
-                        if ((ctrlSticky || altSticky) && updated.length == commandLineInput.length + 1) {
-                            val typedChar = updated.last().toString()
-                            sendTextWithStickyModifiers(typedChar)
-                        } else {
-                            commandLineInput = updated
-                        }
-                    },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 13.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(
-                        onSend = {
-                            sendTextWithStickyModifiers(commandLineInput + "\r")
-                            commandLineInput = ""
-                        },
-                    ),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .onPreviewKeyEvent { ev ->
-                            if (ev.type == KeyEventType.KeyDown && commandLineInput.isEmpty()) {
-                                when (ev.key) {
-                                    Key.Backspace -> {
-                                        sendRawInput("\u007f")
-                                        true
-                                    }
-                                    Key.Enter, Key.NumPadEnter -> {
-                                        sendRawInput("\r")
-                                        true
-                                    }
-                                    else -> false
-                                }
-                            } else {
-                                false
-                            }
-                        },
-                )
+            val activeId = activeTerm?.id.orEmpty()
+
+            ExtraKeyButton("Esc") {
+                sendInputToTerminal(activeId, "\u001B")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("Tab") {
+                sendInputToTerminal(activeId, "\t")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("Ctrl", active = ctrlLocked) {
+                ctrlLocked = !ctrlLocked
+                focusActiveWebView()
+            }
+            ExtraKeyButton("Alt", active = altLocked) {
+                altLocked = !altLocked
+                focusActiveWebView()
             }
 
-            Spacer(Modifier.width(8.dp))
+            ExtraKeyButton("↑") {
+                sendInputToTerminal(activeId, "\u001B[A")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("↓") {
+                sendInputToTerminal(activeId, "\u001B[B")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("←") {
+                sendInputToTerminal(activeId, "\u001B[D")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("→") {
+                sendInputToTerminal(activeId, "\u001B[C")
+                focusActiveWebView()
+            }
 
-            // Nút Enter
-            Box(
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(ClaudeAmber)
-                    .clickable {
-                        sendTextWithStickyModifiers(commandLineInput + "\r")
-                        commandLineInput = ""
-                    }
-                    .padding(horizontal = 14.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Enter ↵",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 12.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
+            ExtraKeyButton("Home") {
+                sendInputToTerminal(activeId, "\u001B[H")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("End") {
+                sendInputToTerminal(activeId, "\u001B[F")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("PgUp") {
+                sendInputToTerminal(activeId, "\u001B[5~")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("PgDn") {
+                sendInputToTerminal(activeId, "\u001B[6~")
+                focusActiveWebView()
+            }
+
+            ExtraKeyButton("-") {
+                dispatchUserInputWithModifiers(activeId, "-")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("/") {
+                dispatchUserInputWithModifiers(activeId, "/")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("|") {
+                dispatchUserInputWithModifiers(activeId, "|")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("~") {
+                dispatchUserInputWithModifiers(activeId, "~")
+                focusActiveWebView()
+            }
+
+            ExtraKeyButton("^C", danger = true) {
+                ctrlLocked = false
+                sendInputToTerminal(activeId, "\u0003")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("^D") {
+                ctrlLocked = false
+                sendInputToTerminal(activeId, "\u0004")
+                focusActiveWebView()
+            }
+            ExtraKeyButton("Chép", accent = true) {
+                copyScreenText()
+            }
+            ExtraKeyButton("Dán", accent = true) {
+                pasteFromClipboard()
+                focusActiveWebView()
+            }
+            ExtraKeyButton("Xoá màn") {
+                clearActiveTerminalDisplay()
+                focusActiveWebView()
             }
         }
     }
 
+    // Hộp thoại xác nhận mở URL localhost trong tab Xem trước khi chạm link trong xterm
+    if (pendingPreviewConfirm != null) {
+        val target = pendingPreviewConfirm!!
+        ConfirmActionDialog(
+            title = "Mở trong Xem trước?",
+            message = "Bạn vừa chạm vào địa chỉ máy chủ cục bộ ${target.displayUrl}. Mở trực tiếp trong tab Xem trước của Turbo Android?",
+            confirmLabel = "Mở Xem trước",
+            isDanger = false,
+            onConfirm = {
+                pendingPreviewConfirm = null
+                onOpenPreview(target.port, target.path)
+            },
+            onDismiss = {
+                pendingPreviewConfirm = null
+            },
+        )
+    }
+
+    // Hộp thoại chuyển nhanh dự án để mở hoặc chuyển tới tab Terminal tương ứng
     if (showProjectSwitcher) {
         ProjectQuickSwitchDialog(
-            currentProjectPath = projectRoot,
+            currentProjectPath = activeTerm?.cwd ?: effectiveProjectRoot,
             projects = projects,
             onSelectProject = { path ->
                 showProjectSwitcher = false
                 onSelectProjectPath(path)
-                spawnNewTerminal(path)
+                TerminalSessionStore.focusOrSpawnForCwd(
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    cwd = path,
+                    forceNew = false,
+                )
             },
             onBrowseFolder = {
                 showProjectSwitcher = false
@@ -1018,17 +2041,23 @@ fun TerminalScreen(
         )
     }
 
+    // Hộp thoại duyệt thư mục tuỳ ý để mở hoặc chuyển tới tab Terminal tại đó
     if (showFolderPicker) {
         FolderPickerDialog(
             daemonUrl = daemonUrl,
             daemonToken = daemonToken,
-            initialPath = projectRoot,
-            title = "Chọn thư mục mở Terminal",
+            initialPath = activeTerm?.cwd ?: effectiveProjectRoot,
+            title = "Mở Terminal tại thư mục",
             confirmLabel = "Mở Terminal tại đây",
-            onSelectPath = { chosen ->
+            onSelectPath = { chosenPath ->
                 showFolderPicker = false
-                onSelectProjectPath(chosen)
-                spawnNewTerminal(chosen)
+                onSelectProjectPath(chosenPath)
+                TerminalSessionStore.focusOrSpawnForCwd(
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    cwd = chosenPath,
+                    forceNew = false,
+                )
             },
             onDismiss = { showFolderPicker = false },
         )
@@ -1036,610 +2065,48 @@ fun TerminalScreen(
 }
 
 @Composable
-private fun TerminalExtraKeyRow(
-    ctrlSticky: Boolean,
-    altSticky: Boolean,
-    onToggleCtrl: () -> Unit,
-    onToggleAlt: () -> Unit,
-    onSendKey: (String) -> Unit,
-    onSendCharWithMods: (String) -> Unit,
-    onPasteFromClipboard: () -> Unit,
-    onClearScreen: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(CardSurface)
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        ExtraKeyButton("Esc", onClick = { onSendKey("\u001b") })
-        ExtraKeyButton("Tab", onClick = { onSendKey("\t") })
-        ExtraKeyButton(
-            label = "Ctrl",
-            active = ctrlSticky,
-            onClick = onToggleCtrl,
-        )
-        ExtraKeyButton(
-            label = "Alt",
-            active = altSticky,
-            onClick = onToggleAlt,
-        )
-        ExtraKeyButton("↑", onClick = { onSendKey("\u001b[A") })
-        ExtraKeyButton("↓", onClick = { onSendKey("\u001b[B") })
-        ExtraKeyButton("←", onClick = { onSendKey("\u001b[D") })
-        ExtraKeyButton("→", onClick = { onSendKey("\u001b[C") })
-        ExtraKeyButton("|", onClick = { onSendCharWithMods("|") })
-        ExtraKeyButton("~", onClick = { onSendCharWithMods("~") })
-        ExtraKeyButton("/", onClick = { onSendCharWithMods("/") })
-        ExtraKeyButton("-", onClick = { onSendCharWithMods("-") })
-        ExtraKeyButton("^C", tint = DangerRed, onClick = { onSendKey("\u0003") })
-        ExtraKeyButton("^D", onClick = { onSendKey("\u0004") })
-        ExtraKeyButton("Dán", onClick = onPasteFromClipboard)
-        ExtraKeyButton("Xoá màn", onClick = onClearScreen)
-    }
-}
-
-@Composable
 private fun ExtraKeyButton(
     label: String,
     active: Boolean = false,
-    tint: Color = TextPrimary,
+    danger: Boolean = false,
+    accent: Boolean = false,
     onClick: () -> Unit,
 ) {
     val bg = when {
         active -> ClaudeAmber
-        else -> ElevatedSurface
+        danger -> DangerRed.copy(alpha = 0.14f)
+        accent -> ClaudeAmber.copy(alpha = 0.14f)
+        else -> CardSurface
+    }
+    val border = when {
+        active -> ClaudeAmber
+        danger -> DangerRed.copy(alpha = 0.4f)
+        accent -> ClaudeAmber.copy(alpha = 0.45f)
+        else -> Hairline
     }
     val fg = when {
         active -> Color(0xFF0B0C0E)
-        else -> tint
+        danger -> DangerRed
+        accent -> ClaudeAmber
+        else -> TextPrimary
     }
-    val border = if (active) ClaudeAmber else Hairline
 
     Box(
         modifier = Modifier
             .height(32.dp)
-            .widthIn(min = 38.dp)
             .clip(RoundedCornerShape(7.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(7.dp))
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 11.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text = label,
             color = fg,
             fontSize = 12.sp,
+            fontWeight = FontWeight.SemiBold,
             fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.Bold,
-            maxLines = 1,
         )
-    }
-}
-
-// ───────────────────────────── Bộ giải mã VT100 & ANSI SGR (16 + 256 màu) ─────────────────────────────
-
-private data class TermCell(
-    val ch: Char = ' ',
-    val fg: Color = Color.Unspecified,
-    val bg: Color = Color.Unspecified,
-    val bold: Boolean = false,
-    val italic: Boolean = false,
-    val underline: Boolean = false,
-)
-
-class Vt100Emulator(
-    cols: Int = 96,
-    rows: Int = 28,
-) {
-    var cols: Int = cols.coerceIn(20, 300)
-        private set
-    var rows: Int = rows.coerceIn(5, 150)
-        private set
-
-    var windowTitle: String = ""
-        private set
-
-    private val lines = ArrayList<ArrayList<TermCell>>(256)
-    private var screenTopLine: Int = 0
-    private var cursorRow: Int = 0
-    private var cursorCol: Int = 0
-
-    // Trạng thái SGR hiện tại
-    private var curFg: Color = Color.Unspecified
-    private var curBg: Color = Color.Unspecified
-    private var curBold: Boolean = false
-    private var curDim: Boolean = false
-    private var curItalic: Boolean = false
-    private var curUnderline: Boolean = false
-    private var curInverse: Boolean = false
-
-    // Máy trạng thái parser escape sequence
-    private var parseState: Int = STATE_NORMAL
-    private val escBuf = StringBuilder()
-
-    init {
-        lines.add(ArrayList())
-    }
-
-    @Synchronized
-    fun resize(newCols: Int, newRows: Int) {
-        cols = newCols.coerceIn(20, 300)
-        rows = newRows.coerceIn(5, 150)
-    }
-
-    @Synchronized
-    fun clearAll() {
-        lines.clear()
-        lines.add(ArrayList())
-        screenTopLine = 0
-        cursorRow = 0
-        cursorCol = 0
-    }
-
-    @Synchronized
-    fun feed(chunk: String) {
-        for (i in chunk.indices) {
-            val c = chunk[i]
-            when (parseState) {
-                STATE_NORMAL -> handleNormalChar(c)
-                STATE_ESC -> handleEscChar(c)
-                STATE_CSI -> handleCsiChar(c)
-                STATE_OSC -> handleOscChar(c)
-                STATE_OSC_ESC -> {
-                    if (c == '\\') {
-                        finishOsc()
-                    }
-                    parseState = STATE_NORMAL
-                }
-            }
-        }
-        trimScrollback()
-    }
-
-    private fun handleNormalChar(c: Char) {
-        when (c) {
-            '\u001b' -> {
-                parseState = STATE_ESC
-                escBuf.setLength(0)
-            }
-            '\r' -> {
-                cursorCol = 0
-            }
-            '\n' -> {
-                cursorRow++
-                val absIdx = screenTopLine + cursorRow
-                while (lines.size <= absIdx) {
-                    lines.add(ArrayList())
-                }
-                if (cursorRow >= rows) {
-                    screenTopLine = (lines.size - rows).coerceAtLeast(0)
-                    cursorRow = lines.lastIndex - screenTopLine
-                }
-            }
-            '\b', '\u007f' -> {
-                if (cursorCol > 0) cursorCol--
-            }
-            '\t' -> {
-                val nextTab = ((cursorCol / 8) + 1) * 8
-                while (cursorCol < nextTab) {
-                    putChar(' ')
-                }
-            }
-            '\u0007' -> {
-                // BEL: bỏ qua
-            }
-            else -> {
-                if (c >= ' ') {
-                    putChar(c)
-                }
-            }
-        }
-    }
-
-    private fun handleEscChar(c: Char) {
-        when (c) {
-            '[' -> {
-                parseState = STATE_CSI
-                escBuf.setLength(0)
-            }
-            ']' -> {
-                parseState = STATE_OSC
-                escBuf.setLength(0)
-            }
-            'c' -> {
-                // Full reset
-                resetSgr()
-                clearAll()
-                parseState = STATE_NORMAL
-            }
-            '(', ')' -> {
-                // Charset designation: bỏ qua ký tự kế
-                parseState = STATE_NORMAL
-            }
-            else -> {
-                parseState = STATE_NORMAL
-            }
-        }
-    }
-
-    private fun handleCsiChar(c: Char) {
-        if (c.code in 0x40..0x7E) {
-            val paramsStr = escBuf.toString()
-            parseState = STATE_NORMAL
-            executeCsi(paramsStr, c)
-        } else {
-            if (escBuf.length < 64) {
-                escBuf.append(c)
-            } else {
-                parseState = STATE_NORMAL
-            }
-        }
-    }
-
-    private fun handleOscChar(c: Char) {
-        when (c) {
-            '\u0007' -> {
-                finishOsc()
-                parseState = STATE_NORMAL
-            }
-            '\u001b' -> {
-                parseState = STATE_OSC_ESC
-            }
-            else -> {
-                if (escBuf.length < 256) {
-                    escBuf.append(c)
-                }
-            }
-        }
-    }
-
-    private fun finishOsc() {
-        val raw = escBuf.toString()
-        val semi = raw.indexOf(';')
-        if (semi > 0) {
-            val cmd = raw.substring(0, semi)
-            if (cmd == "0" || cmd == "2") {
-                val title = raw.substring(semi + 1).trim()
-                if (title.isNotEmpty()) {
-                    windowTitle = title.take(36)
-                }
-            }
-        }
-        escBuf.setLength(0)
-    }
-
-    private fun executeCsi(rawParams: String, finalChar: Char) {
-        val clean = rawParams.trimStart('?', '>', '!')
-        val parts = if (clean.isEmpty()) emptyList() else clean.split(';')
-        val nums = parts.map { it.toIntOrNull() ?: 0 }
-
-        when (finalChar) {
-            'm' -> applySgr(if (nums.isEmpty()) listOf(0) else nums)
-            'A' -> { // Cursor Up
-                val n = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                cursorRow = (cursorRow - n).coerceAtLeast(0)
-            }
-            'B' -> { // Cursor Down
-                val n = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                cursorRow = (cursorRow + n).coerceAtMost(rows - 1)
-                ensureCurrentLine()
-            }
-            'C' -> { // Cursor Forward (Right)
-                val n = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                cursorCol = (cursorCol + n).coerceAtMost(cols * 2)
-            }
-            'D' -> { // Cursor Back (Left)
-                val n = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                cursorCol = (cursorCol - n).coerceAtLeast(0)
-            }
-            'G', '`' -> { // Cursor Horizontal Absolute (1-based)
-                val col1 = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                cursorCol = col1 - 1
-            }
-            'd' -> { // Line Position Absolute (1-based)
-                val row1 = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                cursorRow = (row1 - 1).coerceIn(0, rows - 1)
-                ensureCurrentLine()
-            }
-            'H', 'f' -> { // Cursor Position (row;col 1-based)
-                val r = (nums.getOrNull(0) ?: 1).coerceAtLeast(1)
-                val c = (nums.getOrNull(1) ?: 1).coerceAtLeast(1)
-                cursorRow = (r - 1).coerceIn(0, rows - 1)
-                cursorCol = (c - 1).coerceAtLeast(0)
-                ensureCurrentLine()
-            }
-            'J' -> { // Erase in Display
-                val mode = nums.firstOrNull() ?: 0
-                when (mode) {
-                    2, 3 -> {
-                        // Clear screen
-                        for (r in screenTopLine until lines.size) {
-                            lines[r].clear()
-                        }
-                        cursorRow = 0
-                        cursorCol = 0
-                    }
-                    0 -> {
-                        // Clear from cursor to end of screen
-                        val line = ensureCurrentLine()
-                        if (cursorCol < line.size) {
-                            line.subList(cursorCol, line.size).clear()
-                        }
-                        val absIdx = screenTopLine + cursorRow
-                        for (r in (absIdx + 1) until lines.size) {
-                            lines[r].clear()
-                        }
-                    }
-                    1 -> {
-                        // Clear from start of screen to cursor
-                        val absIdx = screenTopLine + cursorRow
-                        for (r in screenTopLine until absIdx.coerceAtMost(lines.size)) {
-                            lines[r].clear()
-                        }
-                        val line = ensureCurrentLine()
-                        for (c in 0 until minOf(cursorCol + 1, line.size)) {
-                            line[c] = TermCell()
-                        }
-                    }
-                }
-            }
-            'K' -> { // Erase in Line
-                val mode = nums.firstOrNull() ?: 0
-                val line = ensureCurrentLine()
-                when (mode) {
-                    0 -> {
-                        if (cursorCol < line.size) {
-                            line.subList(cursorCol, line.size).clear()
-                        }
-                    }
-                    1 -> {
-                        for (c in 0 until minOf(cursorCol + 1, line.size)) {
-                            line[c] = TermCell()
-                        }
-                    }
-                    2 -> {
-                        line.clear()
-                    }
-                }
-            }
-            'P' -> { // Delete N characters
-                val n = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                val line = ensureCurrentLine()
-                if (cursorCol < line.size) {
-                    val end = minOf(line.size, cursorCol + n)
-                    line.subList(cursorCol, end).clear()
-                }
-            }
-            '@' -> { // Insert N blank characters
-                val n = (nums.firstOrNull() ?: 1).coerceAtLeast(1)
-                val line = ensureCurrentLine()
-                while (line.size < cursorCol) {
-                    line.add(TermCell())
-                }
-                for (k in 0 until n) {
-                    line.add(cursorCol, TermCell())
-                }
-            }
-        }
-    }
-
-    private fun resetSgr() {
-        curFg = Color.Unspecified
-        curBg = Color.Unspecified
-        curBold = false
-        curDim = false
-        curItalic = false
-        curUnderline = false
-        curInverse = false
-    }
-
-    private fun applySgr(codes: List<Int>) {
-        var i = 0
-        while (i < codes.size) {
-            when (val code = codes[i]) {
-                0 -> resetSgr()
-                1 -> curBold = true
-                2 -> curDim = true
-                3 -> curItalic = true
-                4 -> curUnderline = true
-                7 -> curInverse = true
-                22 -> {
-                    curBold = false
-                    curDim = false
-                }
-                23 -> curItalic = false
-                24 -> curUnderline = false
-                27 -> curInverse = false
-                in 30..37 -> curFg = ansi16Color(code - 30)
-                39 -> curFg = Color.Unspecified
-                in 40..47 -> curBg = ansi16Color(code - 40)
-                49 -> curBg = Color.Unspecified
-                in 90..97 -> curFg = ansi16Color(code - 90 + 8)
-                in 100..107 -> curBg = ansi16Color(code - 100 + 8)
-                38, 48 -> {
-                    val isFg = (code == 38)
-                    val mode = codes.getOrNull(i + 1) ?: 0
-                    if (mode == 5) {
-                        val colorIdx = codes.getOrNull(i + 2) ?: 0
-                        val c = ansi256Color(colorIdx)
-                        if (isFg) curFg = c else curBg = c
-                        i += 2
-                    } else if (mode == 2) {
-                        val r = (codes.getOrNull(i + 2) ?: 0).coerceIn(0, 255)
-                        val g = (codes.getOrNull(i + 3) ?: 0).coerceIn(0, 255)
-                        val b = (codes.getOrNull(i + 4) ?: 0).coerceIn(0, 255)
-                        val c = Color(r, g, b)
-                        if (isFg) curFg = c else curBg = c
-                        i += 4
-                    }
-                }
-            }
-            i++
-        }
-    }
-
-    private fun ensureCurrentLine(): ArrayList<TermCell> {
-        val absIdx = (screenTopLine + cursorRow).coerceAtLeast(0)
-        while (lines.size <= absIdx) {
-            lines.add(ArrayList())
-        }
-        return lines[absIdx]
-    }
-
-    private fun putChar(c: Char) {
-        val line = ensureCurrentLine()
-        while (line.size <= cursorCol) {
-            line.add(TermCell())
-        }
-        val effectiveFg = if (curInverse) {
-            if (curBg != Color.Unspecified) curBg else Color(0xFF090A0D)
-        } else {
-            if (curDim && curFg != Color.Unspecified) curFg.copy(alpha = 0.68f) else curFg
-        }
-        val effectiveBg = if (curInverse) {
-            if (curFg != Color.Unspecified) curFg else Color(0xFFE5E7EB)
-        } else {
-            curBg
-        }
-        line[cursorCol] = TermCell(
-            ch = c,
-            fg = effectiveFg,
-            bg = effectiveBg,
-            bold = curBold,
-            italic = curItalic,
-            underline = curUnderline,
-        )
-        cursorCol++
-    }
-
-    private fun trimScrollback() {
-        val excess = lines.size - MAX_SCROLLBACK_LINES
-        if (excess > 0) {
-            lines.subList(0, excess).clear()
-            screenTopLine = (screenTopLine - excess).coerceAtLeast(0)
-        }
-    }
-
-    @Synchronized
-    fun renderLines(): List<AnnotatedString> {
-        val cursorAbsLine = screenTopLine + cursorRow
-        val result = ArrayList<AnnotatedString>(lines.size)
-        for (lineIdx in lines.indices) {
-            val cells = lines[lineIdx]
-            val isCursorLine = (lineIdx == cursorAbsLine)
-            result.add(
-                buildAnnotatedString {
-                    var idx = 0
-                    while (idx < cells.size) {
-                        val cell = cells[idx]
-                        var runEnd = idx + 1
-                        while (
-                            runEnd < cells.size &&
-                            cells[runEnd].fg == cell.fg &&
-                            cells[runEnd].bg == cell.bg &&
-                            cells[runEnd].bold == cell.bold &&
-                            cells[runEnd].italic == cell.italic &&
-                            cells[runEnd].underline == cell.underline
-                        ) {
-                            runEnd++
-                        }
-                        val hasStyle = cell.fg != Color.Unspecified ||
-                            cell.bg != Color.Unspecified ||
-                            cell.bold ||
-                            cell.italic ||
-                            cell.underline
-                        val startOffset = length
-                        for (k in idx until runEnd) {
-                            append(cells[k].ch)
-                        }
-                        if (hasStyle) {
-                            addStyle(
-                                SpanStyle(
-                                    color = cell.fg,
-                                    background = cell.bg,
-                                    fontWeight = if (cell.bold) FontWeight.Bold else FontWeight.Normal,
-                                    fontStyle = if (cell.italic) FontStyle.Italic else FontStyle.Normal,
-                                    textDecoration = if (cell.underline) TextDecoration.Underline else TextDecoration.None,
-                                ),
-                                startOffset,
-                                length,
-                            )
-                        }
-                        idx = runEnd
-                    }
-                    if (isCursorLine) {
-                        if (cursorCol >= cells.size) {
-                            val pad = (cursorCol - cells.size).coerceAtMost(80)
-                            if (pad > 0) append(" ".repeat(pad))
-                            pushStyle(SpanStyle(color = Color(0xFFE57C48), fontWeight = FontWeight.Bold))
-                            append("▋")
-                            pop()
-                        } else if (cursorCol in 0 until length) {
-                            addStyle(
-                                SpanStyle(
-                                    background = Color(0xFFE57C48),
-                                    color = Color(0xFF090A0D),
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                cursorCol,
-                                cursorCol + 1,
-                            )
-                        }
-                    }
-                },
-            )
-        }
-        return result
-    }
-
-    companion object {
-        private const val STATE_NORMAL = 0
-        private const val STATE_ESC = 1
-        private const val STATE_CSI = 2
-        private const val STATE_OSC = 3
-        private const val STATE_OSC_ESC = 4
-
-        private val Ansi16Palette = arrayOf(
-            Color(0xFF1F242D), // 0 Black
-            Color(0xFFF87171), // 1 Red
-            Color(0xFF34D399), // 2 Green
-            Color(0xFFFBBF24), // 3 Yellow
-            Color(0xFF60A5FA), // 4 Blue
-            Color(0xFFC084FC), // 5 Magenta
-            Color(0xFF22D3EE), // 6 Cyan
-            Color(0xFFD1D5DB), // 7 White
-            Color(0xFF6B7280), // 8 Bright Black (Gray)
-            Color(0xFFEF4444), // 9 Bright Red
-            Color(0xFF10B981), // 10 Bright Green
-            Color(0xFFF59E0B), // 11 Bright Yellow
-            Color(0xFF3B82F6), // 12 Bright Blue
-            Color(0xFFA855F7), // 13 Bright Magenta
-            Color(0xFF06B6D4), // 14 Bright Cyan
-            Color(0xFFF9FAFB), // 15 Bright White
-        )
-
-        fun ansi16Color(index: Int): Color {
-            return Ansi16Palette[index.coerceIn(0, 15)]
-        }
-
-        fun ansi256Color(index: Int): Color {
-            val n = index.coerceIn(0, 255)
-            if (n < 16) return ansi16Color(n)
-            if (n in 16..231) {
-                val cube = n - 16
-                val rIdx = cube / 36
-                val gIdx = (cube % 36) / 6
-                val bIdx = cube % 6
-                val levels = intArrayOf(0, 95, 135, 175, 215, 255)
-                return Color(levels[rIdx], levels[gIdx], levels[bIdx])
-            }
-            val gray = 8 + (n - 232) * 10
-            return Color(gray, gray, gray)
-        }
     }
 }

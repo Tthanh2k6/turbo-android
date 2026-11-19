@@ -31,6 +31,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -193,6 +194,7 @@ fun JobSheet(
                     .widthIn(max = 660.dp)
                     .fillMaxWidth()
                     .surfaceCard(radius = 20.dp, bg = PanelBg)
+                    .verticalScroll(rememberScrollState())
                     .padding(20.dp),
             ) {
                 // Header

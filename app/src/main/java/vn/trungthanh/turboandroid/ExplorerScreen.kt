@@ -2002,6 +2002,7 @@ private fun FileContextMenuDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(7.dp),
         ) {
@@ -2267,6 +2268,7 @@ fun ProjectQuickSwitchDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

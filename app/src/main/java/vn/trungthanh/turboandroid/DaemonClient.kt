@@ -188,6 +188,8 @@ data class ApprovalItem(
     val inputFormatted: String,
     val summary: String,
     val risk: String,
+    val mode: String = "",
+    val sessionId: String = "",
 )
 
 // ───────────────────────────── v3 Data Models (Tệp, Git, Terminal, Mức dùng) ─────────────────────────────
@@ -287,6 +289,7 @@ data class TerminalSessionInfo(
     val createdAt: String = "",
     val title: String = "",
     val alive: Boolean = true,
+    val state: String = "running",
 )
 
 data class UsageLimitBar(
@@ -2533,7 +2536,9 @@ object DaemonApi {
                 val formatted = formatJsonInput(inputVal)
                 val summary = a.optString("summary").ifEmpty { buildFallbackSummary(tool, inputVal) }
                 val risk = a.optString("risk", "medium")
-                list.add(ApprovalItem(id, tool, formatted, summary, risk))
+                val mode = a.optString("mode", a.optString("permissionMode", "")).trim()
+                val sessionId = a.optString("sessionId", "").trim()
+                list.add(ApprovalItem(id, tool, formatted, summary, risk, mode, sessionId))
             }
             list
         }
@@ -3373,10 +3378,26 @@ object DaemonApi {
         val cols = obj.optInt("cols", 80).coerceAtLeast(20)
         val rows = obj.optInt("rows", 24).coerceAtLeast(5)
         val createdAt = obj.optString("createdAt", "")
-        val title = obj.optString("title", "").ifEmpty {
-            "bash · ${cwd.trimEnd('/').substringAfterLast('/').ifEmpty { "/" }}"
+        val folderLabel = cwd.trim().trimEnd('/').substringAfterLast('/').ifEmpty { "/" }
+        val rawTitle = obj.optString("title", "").trim()
+        val title = when {
+            rawTitle.isEmpty() || rawTitle.equals("bash", ignoreCase = true) || rawTitle.equals("sh", ignoreCase = true) || rawTitle.equals("zsh", ignoreCase = true) ->
+                folderLabel
+            rawTitle.startsWith("bash · ", ignoreCase = true) ->
+                rawTitle.removePrefix("bash · ").trim().ifEmpty { folderLabel }
+            else -> rawTitle
         }
-        val alive = !obj.optBoolean("exited", false) && !obj.optBoolean("closed", false) && obj.optBoolean("alive", true)
+        val rawState = obj.optString("state", obj.optString("status", "")).trim().lowercase()
+        val hasExitCode = obj.has("exitCode") && !obj.isNull("exitCode")
+        val isExited = rawState == "exited" ||
+            rawState == "closed" ||
+            rawState == "dead" ||
+            obj.optBoolean("exited", false) ||
+            obj.optBoolean("closed", false) ||
+            !obj.optBoolean("alive", true) ||
+            hasExitCode
+        val state = if (isExited) "exited" else rawState.ifEmpty { "running" }
+        val alive = !isExited
         return TerminalSessionInfo(
             id = id,
             cwd = cwd,
@@ -3385,10 +3406,15 @@ object DaemonApi {
             createdAt = createdAt,
             title = title,
             alive = alive,
+            state = state,
         )
     }
 
-    fun fetchTerminals(baseUrl: String, token: String): Result<List<TerminalSessionInfo>> {
+    fun fetchTerminals(
+        baseUrl: String,
+        token: String,
+        includeExited: Boolean = false,
+    ): Result<List<TerminalSessionInfo>> {
         return requestJson(baseUrl, "/api/terminals", token).mapCatching { raw ->
             val trimmed = raw.trim()
             val arr = when {
@@ -3399,7 +3425,10 @@ object DaemonApi {
             val list = mutableListOf<TerminalSessionInfo>()
             for (i in 0 until arr.length()) {
                 val t = arr.optJSONObject(i) ?: continue
-                parseTerminalObject(t)?.let { list.add(it) }
+                val info = parseTerminalObject(t) ?: continue
+                if (includeExited || (info.alive && info.state != "exited")) {
+                    list.add(info)
+                }
             }
             list
         }
@@ -5305,7 +5334,8 @@ class TerminalSseStream(
     private val terminalId: String,
     initialSinceSeq: Int = 0,
     private val onConnectionState: (connected: Boolean) -> Unit = {},
-    private val onOutput: (textChunk: String, seq: Int) -> Unit,
+    private val onOutput: (textChunk: String, seq: Int) -> Unit = { _, _ -> },
+    private val onOutputBase64: ((base64Chunk: String, seq: Int) -> Unit)? = null,
     private val onExited: (exitCode: Int?) -> Unit = {},
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -5433,16 +5463,15 @@ class TerminalSseStream(
         }
     }
 
-    private fun decodeBase64OrRaw(rawStr: String, encodingHint: String): String {
-        if (rawStr.isEmpty()) return ""
+    private fun extractChunkBytes(rawStr: String, encodingHint: String): ByteArray {
+        if (rawStr.isEmpty()) return ByteArray(0)
         if (encodingHint == "utf8" || encodingHint == "utf-8" || encodingHint == "raw" || encodingHint == "text") {
-            return rawStr
+            return rawStr.toByteArray(Charsets.UTF_8)
         }
         return try {
-            val bytes = Base64.decode(rawStr, Base64.DEFAULT)
-            String(bytes, Charsets.UTF_8)
+            Base64.decode(rawStr, Base64.DEFAULT)
         } catch (_: Exception) {
-            rawStr
+            rawStr.toByteArray(Charsets.UTF_8)
         }
     }
 
@@ -5458,24 +5487,27 @@ class TerminalSseStream(
                 val type = json.optString("type", eventName).lowercase()
                 val enc = json.optString("encoding", "base64").lowercase()
 
-                val chunkText = when {
+                val chunkBytes = when {
                     json.has("b64") && !json.isNull("b64") ->
-                        decodeBase64OrRaw(json.optString("b64", ""), "base64")
+                        extractChunkBytes(json.optString("b64", ""), "base64")
                     json.has("data") && !json.isNull("data") ->
-                        decodeBase64OrRaw(json.optString("data", ""), enc)
+                        extractChunkBytes(json.optString("data", ""), enc)
                     json.has("chunk") && !json.isNull("chunk") ->
-                        decodeBase64OrRaw(json.optString("chunk", ""), enc)
+                        extractChunkBytes(json.optString("chunk", ""), enc)
                     json.has("text") && !json.isNull("text") ->
-                        json.optString("text", "")
+                        json.optString("text", "").toByteArray(Charsets.UTF_8)
                     json.has("output") && !json.isNull("output") ->
-                        decodeBase64OrRaw(json.optString("output", ""), enc)
-                    else -> ""
+                        extractChunkBytes(json.optString("output", ""), enc)
+                    else -> ByteArray(0)
                 }
 
-                if (chunkText.isNotEmpty()) {
+                if (chunkBytes.isNotEmpty()) {
                     val deliveredSeq = if (seq > 0) seq else lastSeq
+                    val b64Chunk = Base64.encodeToString(chunkBytes, Base64.NO_WRAP)
+                    val chunkText = String(chunkBytes, Charsets.UTF_8)
                     mainHandler.post {
                         if (!cancelled) {
+                            onOutputBase64?.invoke(b64Chunk, deliveredSeq)
                             onOutput(chunkText, deliveredSeq)
                         }
                     }
@@ -5497,11 +5529,15 @@ class TerminalSseStream(
         }
 
         // Trường hợp server trả về chuỗi base64 trực tiếp trong data:
-        val decoded = decodeBase64OrRaw(payload, "base64")
-        if (decoded.isNotEmpty()) {
+        val rawBytes = extractChunkBytes(payload, "base64")
+        if (rawBytes.isNotEmpty()) {
+            val b64Chunk = Base64.encodeToString(rawBytes, Base64.NO_WRAP)
+            val decoded = String(rawBytes, Charsets.UTF_8)
+            val deliveredSeq = lastSeq
             mainHandler.post {
                 if (!cancelled) {
-                    onOutput(decoded, lastSeq)
+                    onOutputBase64?.invoke(b64Chunk, deliveredSeq)
+                    onOutput(decoded, deliveredSeq)
                 }
             }
         }

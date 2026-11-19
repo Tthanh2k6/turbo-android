@@ -57,6 +57,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -480,25 +481,26 @@ fun GitScreen(
                 },
             )
             stream.start()
+            try {
+                val truncatedDiff = rawDiff.take(6000)
+                val prompt = "Viết duy nhất 1 dòng git commit message ngắn gọn (Conventional Commits tiếng Việt hoặc tiếng Anh, không giải thích, không đặt trong dấu ngoặc kép hay markdown) cho các thay đổi sau ($fileListSummary):\n$truncatedDiff"
 
-            val truncatedDiff = rawDiff.take(6000)
-            val prompt = "Viết duy nhất 1 dòng git commit message ngắn gọn (Conventional Commits tiếng Việt hoặc tiếng Anh, không giải thích, không đặt trong dấu ngoặc kép hay markdown) cho các thay đổi sau ($fileListSummary):\n$truncatedDiff"
-
-            val sendRes = withContext(Dispatchers.IO) {
-                DaemonApi.sendMessage(daemonUrl, daemonToken, createdId, prompt)
-            }
-
-            if (sendRes.isSuccess) {
-                var waitedMs = 0L
-                while (!finished && waitedMs < 18_000L) {
-                    delay(400L)
-                    waitedMs += 400L
+                val sendRes = withContext(Dispatchers.IO) {
+                    DaemonApi.sendMessage(daemonUrl, daemonToken, createdId, prompt)
                 }
-            }
 
-            stream.stop()
-            withContext(Dispatchers.IO) {
-                DaemonApi.deleteSession(daemonUrl, daemonToken, createdId)
+                if (sendRes.isSuccess) {
+                    var waitedMs = 0L
+                    while (!finished && waitedMs < 18_000L) {
+                        delay(400L)
+                        waitedMs += 400L
+                    }
+                }
+            } finally {
+                stream.stop()
+                withContext(NonCancellable + Dispatchers.IO) {
+                    DaemonApi.deleteSession(daemonUrl, daemonToken, createdId)
+                }
             }
 
             val reply = collectedReply.get()

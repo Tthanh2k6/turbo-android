@@ -2341,12 +2341,27 @@ fun ApprovalBottomSheet(
     approval: ApprovalItem,
     totalPending: Int,
     submitting: Boolean,
+    fallbackMode: String = "auto",
+    onSwitchToBypass: () -> Unit = {},
     onDecision: (decision: String) -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isHighRisk = approval.risk.equals("high", ignoreCase = true)
     val riskColor = if (isHighRisk) DangerRed else StatusAmber
     val riskLabel = if (isHighRisk) "RỦI RO CAO" else "RỦI RO TRUNG BÌNH"
+
+    val effectiveModeId = approval.mode.trim().ifEmpty { fallbackMode.trim() }.ifEmpty { "auto" }.lowercase()
+    val modeSpec = permissionModeSpecFor(effectiveModeId)
+    val modeTint = if (modeSpec.isBypass) DangerRed else ClaudeAmber
+    val modeReasonText = when (effectiveModeId) {
+        "auto" -> "Chế độ Tự động chỉ tự duyệt đọc/sửa tệp; lệnh bash hoặc thao tác có rủi ro vẫn hỏi xác nhận."
+        "manual", "ask" -> "Chế độ Hỏi từng bước yêu cầu xác nhận trước mọi thao tác sửa tệp và chạy lệnh."
+        "accept-edits" -> "Chế độ Tự sửa tệp tự động sửa tệp trong thư mục phiên; lệnh shell có tác dụng phụ vẫn hỏi xác nhận."
+        "plan" -> "Chế độ Lập kế hoạch chỉ cho phép đọc/phân tích; mọi thao tác thực thi đều hỏi xác nhận."
+        "bypass" -> "Yêu cầu này được gửi trước khi phiên chuyển sang chế độ Bỏ qua hỏi."
+        else -> "Thao tác có rủi ro nên daemon yêu cầu bạn xác nhận trước khi thực thi."
+    }
+    var showBypassConfirm by remember { mutableStateOf(false) }
 
     ModalBottomSheet(
         onDismissRequest = {
@@ -2360,6 +2375,7 @@ fun ApprovalBottomSheet(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
+                .verticalScroll(rememberScrollState())
                 .padding(horizontal = 22.dp)
                 .padding(bottom = 24.dp),
         ) {
@@ -2408,7 +2424,58 @@ fun ApprovalBottomSheet(
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
+            Spacer(Modifier.height(12.dp))
+
+            // Giải thích chế độ quyền hiện tại và liên kết chuyển nhanh sang Bỏ qua hỏi cho phiên này
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .surfaceCard(
+                        radius = 11.dp,
+                        bg = modeTint.copy(alpha = 0.08f),
+                        borderColor = modeTint.copy(alpha = 0.35f),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(modeTint, size = 6.dp)
+                    Spacer(Modifier.width(7.dp))
+                    Text(
+                        text = "Đang ở chế độ: ${modeSpec.label}",
+                        color = modeTint,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = modeReasonText,
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+                if (effectiveModeId != "bypass") {
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(6.dp))
+                            .clickable(enabled = !submitting) { showBypassConfirm = true }
+                            .padding(vertical = 2.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LineIcon(Ic.SHIELD_ALERT, ClaudeAmber, size = 13.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Chuyển sang Bỏ qua hỏi cho phiên này",
+                            color = ClaudeAmber,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(12.dp))
 
             Column(
                 modifier = Modifier
@@ -2521,10 +2588,22 @@ fun ApprovalBottomSheet(
             }
         }
     }
+
+    if (showBypassConfirm) {
+        BypassConfirmDialog(
+            onConfirm = {
+                showBypassConfirm = false
+                onSwitchToBypass()
+            },
+            onDismiss = {
+                showBypassConfirm = false
+            },
+        )
+    }
 }
 
 
-/** 24_310 -> "24k", 1_000_000 -> "1M" for the context meter. */
+// 24_310 -> "24k", 1_000_000 -> "1M" for the context meter.
 internal fun compactTokens(n: Long): String = when {
     n >= 1_000_000 -> (if (n % 1_000_000 == 0L) "${n / 1_000_000}" else String.format("%.1f", n / 1_000_000.0)) + "M"
     n >= 1_000 -> "${n / 1_000}k"

@@ -176,11 +176,12 @@ fun PreviewScreen(
         activePath = cleanPath
         portInput = cleanPort.toString()
         pathInput = cleanPath
-        lastErrorMsg = if (cleanPort in BlockedPreviewPorts) {
-            "Cổng :$cleanPort thuộc hệ thống daemon/CDP (8765, 9222, 9224) nên bị chặn bởi quy tắc bảo mật."
-        } else {
-            null
+        if (cleanPort in BlockedPreviewPorts) {
+            lastErrorMsg = "Cổng :$cleanPort thuộc hệ thống daemon/CDP (8765, 9222, 9224) nên bị chặn bởi quy tắc bảo mật."
+            webViewInstance?.stopLoading()
+            return
         }
+        lastErrorMsg = null
         val targetUrl = buildTargetUrl(cleanPort, cleanPath, viaProxy)
         val wv = webViewInstance ?: return
         val headers = if (viaProxy && daemonToken.isNotBlank()) {
@@ -259,8 +260,10 @@ fun PreviewScreen(
         onDispose {
             try {
                 webViewInstance?.stopLoading()
+                webViewInstance?.destroy()
             } catch (_: Exception) {
             }
+            webViewInstance = null
         }
     }
 

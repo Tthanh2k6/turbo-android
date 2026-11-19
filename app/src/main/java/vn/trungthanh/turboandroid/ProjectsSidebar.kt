@@ -853,6 +853,7 @@ private fun ProjectActionDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .surfaceCard(radius = 16.dp, bg = PanelBg)
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
@@ -922,6 +923,7 @@ internal fun SessionActionDialog(
             modifier = Modifier
                 .fillMaxWidth()
                 .surfaceCard(radius = 16.dp, bg = PanelBg)
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {

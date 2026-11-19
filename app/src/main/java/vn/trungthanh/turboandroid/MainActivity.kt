@@ -172,6 +172,25 @@ class MainActivity : ComponentActivity() {
             "settings" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "settings", defaultCollapsed = false),
         )
 
+        if (savedInstanceState != null) {
+            savedInstanceState.getString("state_current_screen")?.takeIf { it.isNotBlank() }?.let {
+                currentScreen = it
+            }
+            savedInstanceState.getString("state_settings_tab")?.takeIf { it.isNotBlank() }?.let {
+                selectedSettingsTab = it
+            }
+            savedInstanceState.getString("state_active_session_id")?.takeIf { it.isNotBlank() }?.let {
+                activeSessionId = it
+            }
+            val savedPort = savedInstanceState.getInt("state_preview_port", -1)
+            if (savedPort in 1..65535) {
+                previewPort = savedPort
+            }
+            savedInstanceState.getString("state_preview_path")?.takeIf { it.isNotBlank() }?.let {
+                previewPath = it
+            }
+        }
+
         handleNotificationIntent(intent)
         requestPostNotificationsPermissionOnFirstUse()
 
@@ -379,13 +398,14 @@ class MainActivity : ComponentActivity() {
                                             daemonUrl = daemonUrl,
                                             daemonToken = daemonToken,
                                             selectedProjectPath = selectedProjectPath,
+                                            projectRoot = selectedProjectPath,
                                             projects = projects,
                                             sidePanelCollapsed = isSidePanelCollapsed("terminal"),
                                             onToggleSidePanel = { toggleSidePanelForScreen("terminal") },
                                             pendingTerminalCwd = pendingTerminalCwd,
                                             onConsumePendingTerminalCwd = { pendingTerminalCwd = null },
-                                            onSelectProjectPath = { path -> switchSharedProject(path) },
-                                            onOpenPreview = { port, path -> openPreviewAt(port, path) },
+                                            onSelectProjectPath = { path: String -> switchSharedProject(path) },
+                                            onOpenPreview = { port: Int, path: String -> openPreviewAt(port, path) },
                                             onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
@@ -698,10 +718,20 @@ class MainActivity : ComponentActivity() {
                 // Hộp thoại phê duyệt công cụ
                 val currentApproval = pendingApprovals.firstOrNull()
                 if (currentApproval != null) {
+                    val approvalSession = sessions.find {
+                        it.id == currentApproval.sessionId.ifEmpty { activeSessionId.orEmpty() }
+                    }
+                    val fallbackApprovalMode = approvalSession?.permissionMode
+                        ?.takeIf { it.isNotBlank() }
+                        ?: daemonSettings.permissionMode.ifBlank { "auto" }
                     ApprovalBottomSheet(
                         approval = currentApproval,
                         totalPending = pendingApprovals.size,
                         submitting = submittingApproval,
+                        fallbackMode = fallbackApprovalMode,
+                        onSwitchToBypass = {
+                            switchSessionToBypassFromApproval(currentApproval)
+                        },
                         onDecision = { decision ->
                             submitApprovalDecision(currentApproval.approvalId, decision)
                         },
@@ -764,6 +794,15 @@ class MainActivity : ComponentActivity() {
         isActivityResumed = false
         AgentNotificationCenter.setOnScreenSession(null)
         super.onPause()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString("state_current_screen", currentScreen)
+        outState.putString("state_settings_tab", selectedSettingsTab)
+        outState.putString("state_active_session_id", activeSessionId)
+        outState.putInt("state_preview_port", previewPort)
+        outState.putString("state_preview_path", previewPath)
     }
 
     override fun onDestroy() {
@@ -834,6 +873,21 @@ class MainActivity : ComponentActivity() {
             }
 
             "approval", "approval_request" -> {
+                val approvalId = json.optString("approvalId").ifEmpty { json.optString("id") }.trim()
+                val mode = json.optString("mode", json.optString("permissionMode", "")).trim()
+                val reqSessionId = json.optString("sessionId", "").trim()
+                if (approvalId.isNotEmpty() && (mode.isNotEmpty() || reqSessionId.isNotEmpty())) {
+                    pendingApprovals = pendingApprovals.map { existing ->
+                        if (existing.approvalId == approvalId) {
+                            existing.copy(
+                                mode = mode.ifEmpty { existing.mode },
+                                sessionId = reqSessionId.ifEmpty { existing.sessionId },
+                            )
+                        } else {
+                            existing
+                        }
+                    }
+                }
                 syncPendingApprovals()
             }
 
@@ -922,6 +976,40 @@ class MainActivity : ComponentActivity() {
             currentScreen = dest
             setSidePanelCollapsed(destGroup, false)
         }
+    }
+
+    private fun switchSessionToBypassFromApproval(approval: ApprovalItem) {
+        val targetSessionId = approval.sessionId.trim().ifEmpty { activeSessionId.orEmpty() }
+        if (targetSessionId.isNotEmpty()) {
+            updateSessionInLocalLists(targetSessionId) { it.copy(permissionMode = "bypass") }
+            val url = daemonUrl
+            val token = daemonToken
+            ioScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    DaemonApi.updateSession(
+                        baseUrl = url,
+                        token = token,
+                        sessionId = targetSessionId,
+                        permissionMode = "bypass",
+                        clearPermissionMode = false,
+                    )
+                }
+                res.onFailure { err ->
+                    appendLocalError("Không đổi được chế độ quyền của phiên: ${err.message}")
+                    refreshProjectsAndSessions()
+                }
+            }
+        } else {
+            applySessionPermissionMode("bypass")
+        }
+        pendingApprovals = pendingApprovals.map {
+            if (it.approvalId == approval.approvalId || (targetSessionId.isNotEmpty() && it.sessionId == targetSessionId)) {
+                it.copy(mode = "bypass")
+            } else {
+                it
+            }
+        }
+        submitApprovalDecision(approval.approvalId, "allow")
     }
 
     private fun applySessionPermissionMode(modeOrNull: String?) {
@@ -1584,7 +1672,18 @@ class MainActivity : ComponentActivity() {
                 DaemonApi.fetchApprovals(url, token)
             }
             res.onSuccess { list ->
-                pendingApprovals = list
+                val existingById = pendingApprovals.associateBy { it.approvalId }
+                pendingApprovals = list.map { fetched ->
+                    val prev = existingById[fetched.approvalId]
+                    if (prev != null) {
+                        fetched.copy(
+                            mode = fetched.mode.ifEmpty { prev.mode },
+                            sessionId = fetched.sessionId.ifEmpty { prev.sessionId },
+                        )
+                    } else {
+                        fetched
+                    }
+                }
             }
         }
     }
@@ -2232,6 +2331,8 @@ class MainActivity : ComponentActivity() {
                     DaemonApi.buildFallbackSummary(tool, inputVal)
                 }
                 val risk = json.optString("risk", "medium")
+                val mode = json.optString("mode", json.optString("permissionMode", "")).trim()
+                val reqSessionId = json.optString("sessionId", sessionId).trim()
                 if (approvalId.isNotEmpty() && pendingApprovals.none { it.approvalId == approvalId }) {
                     pendingApprovals = pendingApprovals + ApprovalItem(
                         approvalId = approvalId,
@@ -2239,6 +2340,8 @@ class MainActivity : ComponentActivity() {
                         inputFormatted = formatted,
                         summary = summary,
                         risk = risk,
+                        mode = mode,
+                        sessionId = reqSessionId,
                     )
                 }
             }

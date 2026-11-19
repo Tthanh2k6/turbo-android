@@ -97,11 +97,13 @@ fun UsageScreen(
     fun loadUsageData(range: String = selectedRange) {
         loading = true
         errorNotice = null
-        localSystemFallback = readLocalAndroidSystemStats(context)
         scope.launch {
-            val res = withContext(Dispatchers.IO) {
-                DaemonApi.fetchUsage(daemonUrl, daemonToken, range = range)
+            val (localStats, res) = withContext(Dispatchers.IO) {
+                val stats = readLocalAndroidSystemStats(context)
+                val remote = DaemonApi.fetchUsage(daemonUrl, daemonToken, range = range)
+                stats to remote
             }
+            localSystemFallback = localStats
             loading = false
             res.onSuccess { data ->
                 usageResp = data

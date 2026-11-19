@@ -31,6 +31,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Slider
@@ -168,7 +169,10 @@ data class PermissionModeSpec(
     val description: String,
     val icon: String,
     val isBypass: Boolean = false,
-)
+) {
+    val tint: Color
+        get() = if (isBypass) DangerRed else ClaudeAmber
+}
 
 val PermissionModeSpecs = listOf(
     PermissionModeSpec(
@@ -320,6 +324,7 @@ fun PermissionModeMenuDialog(
                 .widthIn(max = 520.dp)
                 .fillMaxWidth()
                 .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .verticalScroll(rememberScrollState())
                 .padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
