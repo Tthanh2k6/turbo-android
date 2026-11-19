@@ -6,6 +6,17 @@ import crypto from 'node:crypto';
 
 export const fail = (message, status = 400) => Object.assign(new Error(message), { status });
 export const TEXT_LIMIT = 2 * 1024 * 1024;
+// Files the app can show in its own viewers (images, PDF, Office documents).
+export const RAW_TYPES = {
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif',
+  '.bmp': 'image/bmp', '.svg': 'image/svg+xml', '.ico': 'image/x-icon', '.heic': 'image/heic',
+  '.pdf': 'application/pdf',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.odt': 'application/vnd.oasis.opendocument.text', '.ods': 'application/vnd.oasis.opendocument.spreadsheet',
+  '.csv': 'text/csv', '.tsv': 'text/tab-separated-values'
+};
 export function relativePath(value = '', allowRoot = true) {
   if (typeof value !== 'string' || value.length > 4096 || /[\0\r\n\\:]/.test(value) || path.isAbsolute(value) || path.win32.isAbsolute(value) || value.split('/').includes('..')) throw fail('Expected a project-relative path without traversal');
   const parts = value.split('/').filter(p => p && p !== '.');
@@ -82,9 +93,9 @@ export async function fileOperation(request) {
   if (request.action === 'content' || request.action === 'raw') {
     const { stat, bytes } = await readRegular(target, request.action === 'raw' ? 32 * 1024 * 1024 : TEXT_LIMIT);
     if (request.action === 'raw') {
-      if (!bytes) throw fail('Image exceeds 32 MB', 413);
-      const mime = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.webp': 'image/webp', '.gif': 'image/gif', '.svg': 'image/svg+xml' }[path.extname(rel).toLowerCase()];
-      if (!mime) throw fail('Unsupported image type', 415);
+      if (!bytes) throw fail('File exceeds 32 MB', 413);
+      const mime = RAW_TYPES[path.extname(rel).toLowerCase()];
+      if (!mime) throw fail('Unsupported file type for the viewer', 415);
       return { mime, data: bytes.toString('base64') };
     }
     const text = utf8(bytes);

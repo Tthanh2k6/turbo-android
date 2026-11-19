@@ -110,6 +110,15 @@ class MainActivity : ComponentActivity() {
     private var isActivityResumed by mutableStateOf(false)
     private var pendingNotificationSessionId by mutableStateOf<String?>(null)
 
+    // ───────────────────────────── v5 UI State (Hàng đợi, Thay đổi tệp, Xem trước Web) ─────────────────────────────
+    private var sessionQueueState by mutableStateOf(SessionQueueState())
+    private var queueBusy by mutableStateOf(false)
+    private var previewPort by mutableIntStateOf(5173)
+    private var previewPath by mutableStateOf("/")
+    private var pendingPreviewTarget by mutableStateOf<Pair<Int, String>?>(null)
+    private var fileChangeReloadTick by mutableIntStateOf(0)
+    private var currentTurnHasFileChanges by mutableStateOf(false)
+
     private val postNotificationsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ ->
@@ -283,6 +292,7 @@ class MainActivity : ComponentActivity() {
                                             pendingTerminalCwd = pendingTerminalCwd,
                                             onConsumePendingTerminalCwd = { pendingTerminalCwd = null },
                                             onSelectProjectPath = { path -> switchSharedProject(path) },
+                                            onOpenPreview = { port, path -> openPreviewAt(port, path) },
                                             onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
@@ -292,10 +302,22 @@ class MainActivity : ComponentActivity() {
                                             sessionTitle = sessions.find { it.id == activeSessionId }?.title ?: "",
                                             sessionAgent = sessions.find { it.id == activeSessionId }?.agent ?: "",
                                             sessionTurns = timeline.filterIsInstance<TimelineItem.TurnResult>(),
+                                            onOpenPreview = { port, path -> openPreviewAt(port, path) },
                                             onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
-                                        "settings", "agents", "mcp", "skills", "plugins", "github" -> {
+                                        "preview" -> PreviewScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            initialPort = previewPort,
+                                            initialPath = previewPath,
+                                            pendingPreviewTarget = pendingPreviewTarget,
+                                            onConsumePendingPreviewTarget = { pendingPreviewTarget = null },
+                                            fileChangeReloadTick = fileChangeReloadTick,
+                                            onOpenCommandPalette = { showCommandPalette = true },
+                                        )
+
+                                        "settings", "agents", "mcp", "skills", "plugins", "github", "schedules" -> {
                                             val effectiveTab = if (screen != "settings") screen else selectedSettingsTab
                                             SettingsHubScreen(
                                                 selectedTabId = effectiveTab,
@@ -317,6 +339,14 @@ class MainActivity : ComponentActivity() {
                                                 themeSettings = themeSettings,
                                                 daemonSettings = daemonSettings,
                                                 jobRefreshCounter = jobRefreshCounter,
+                                                selectedProjectPath = selectedProjectPath,
+                                                activeSessionId = activeSessionId,
+                                                sessions = sessions,
+                                                projects = projects,
+                                                onOpenSession = { targetSessionId ->
+                                                    openSessionByIdFromSchedule(targetSessionId)
+                                                },
+                                                onBackToChat = { currentScreen = "chat" },
                                                 onRefreshAgents = { refreshAgentsDetail() },
                                                 onAgentsUpdated = { updated -> agentDetails = updated },
                                                 onSelectDefaultAgent = { agId -> selectDefaultAgent(agId) },
@@ -438,6 +468,31 @@ class MainActivity : ComponentActivity() {
                                             onChangeModelFromSlash = { agId, newModel ->
                                                 applySlashModelSelection(agId, newModel)
                                             },
+                                            queueState = sessionQueueState,
+                                            queueBusy = queueBusy,
+                                            onEnqueueMessage = { text, attachments ->
+                                                enqueueUserMessage(text, attachments)
+                                            },
+                                            onToggleQueuePause = { paused ->
+                                                toggleActiveSessionQueuePause(paused)
+                                            },
+                                            onReorderQueue = { orderedIds ->
+                                                reorderActiveSessionQueue(orderedIds)
+                                            },
+                                            onRemoveQueueItem = { itemId ->
+                                                removeActiveSessionQueueItem(itemId)
+                                            },
+                                            onChangeReverted = { changeId ->
+                                                markChangeRevertedInTimeline(changeId)
+                                            },
+                                            onOpenFileInExplorer = { filePath ->
+                                                pendingOpenFilePath = filePath
+                                                currentScreen = "files"
+                                            },
+                                            onOpenSchedules = {
+                                                selectedSettingsTab = "schedules"
+                                                currentScreen = "settings"
+                                            },
                                         )
                                     }
                                 }
@@ -490,6 +545,9 @@ class MainActivity : ComponentActivity() {
                                 cwd = selectedProjectPath,
                                 agentId = selectedAgent,
                             )
+                        },
+                        onOpenPreview = { port, path ->
+                            openPreviewAt(port, path)
                         },
                         onDismiss = { showCommandPalette = false },
                     )
@@ -906,6 +964,7 @@ class MainActivity : ComponentActivity() {
                 if (forceReconnectSse || sseStream == null) {
                     connectSseForSession(currentId, resetTimeline = false)
                 }
+                refreshActiveSessionQueue(currentId)
             }
             allSessions.isNotEmpty() -> {
                 val first = allSessions.first()
@@ -939,12 +998,206 @@ class MainActivity : ComponentActivity() {
             selectedProjectPath = cwd
             DaemonConfig.saveSelectedProjectPath(this, cwd)
         }
-        if (activeSessionId == sessionId && sseStream != null) return
+        if (activeSessionId == sessionId && sseStream != null) {
+            refreshActiveSessionQueue(sessionId)
+            return
+        }
         activeSessionId = sessionId
         val matched = sessions.find { it.id == sessionId }
         sessionState = matched?.state ?: "idle"
         sessionStatusDetail = ""
+        sessionQueueState = SessionQueueState()
+        currentTurnHasFileChanges = false
         connectSseForSession(sessionId, resetTimeline = true)
+        refreshActiveSessionQueue(sessionId)
+    }
+
+    private fun openPreviewAt(port: Int, path: String = "/") {
+        val cleanPort = port.coerceIn(1, 65535)
+        val cleanPath = path.trim().ifEmpty { "/" }.let { if (it.startsWith("/")) it else "/$it" }
+        previewPort = cleanPort
+        previewPath = cleanPath
+        pendingPreviewTarget = cleanPort to cleanPath
+        currentScreen = "preview"
+    }
+
+    private fun openSessionByIdFromSchedule(targetSessionId: String) {
+        val cleanId = targetSessionId.trim()
+        if (cleanId.isEmpty()) return
+        val existing = sessions.find { it.id == cleanId }
+        if (existing != null) {
+            currentScreen = "chat"
+            selectSession(existing.id, existing.cwd)
+        } else {
+            pendingNotificationSessionId = cleanId
+            currentScreen = "chat"
+            refreshProjectsAndSessions(forceReconnectSse = true)
+        }
+    }
+
+    // ───────────────────────────── v5: Quản lý Hàng đợi (Session Queue) & Hoàn tác tệp ─────────────────────────────
+
+    private fun refreshActiveSessionQueue(sessionId: String? = activeSessionId) {
+        val sid = sessionId?.trim().orEmpty()
+        if (sid.isEmpty()) {
+            sessionQueueState = SessionQueueState()
+            return
+        }
+        val url = daemonUrl
+        val token = daemonToken
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.fetchSessionQueue(url, token, sid)
+            }
+            if (sid == activeSessionId) {
+                res.onSuccess { st ->
+                    sessionQueueState = st
+                }
+            }
+        }
+    }
+
+    private fun enqueueUserMessage(
+        text: String,
+        pendingAttachments: List<PendingAttachment> = emptyList(),
+    ) {
+        val currentId = activeSessionId
+        if (currentId == null) {
+            createNewSessionAndSwitch(
+                cwd = selectedProjectPath,
+                agentId = selectedAgent,
+            ) { createdId ->
+                enqueueToSession(createdId, text, pendingAttachments)
+            }
+        } else {
+            enqueueToSession(currentId, text, pendingAttachments)
+        }
+    }
+
+    private fun enqueueToSession(
+        sessionId: String,
+        text: String,
+        pendingAttachments: List<PendingAttachment>,
+    ) {
+        val url = daemonUrl
+        val token = daemonToken
+        queueBusy = true
+        ioScope.launch {
+            val uploadedPaths = mutableListOf<String>()
+            for (att in pendingAttachments) {
+                val existingPath = att.uploadedPath?.trim().orEmpty()
+                if (existingPath.isNotEmpty()) {
+                    uploadedPaths.add(existingPath)
+                } else if (att.dataBase64.isNotEmpty()) {
+                    val uploadRes = withContext(Dispatchers.IO) {
+                        DaemonApi.uploadAttachment(
+                            baseUrl = url,
+                            token = token,
+                            sessionId = sessionId,
+                            name = att.name,
+                            mime = att.mime,
+                            dataBase64 = att.dataBase64,
+                        )
+                    }
+                    val uploaded = uploadRes.getOrElse { err ->
+                        queueBusy = false
+                        appendLocalError("Tải tệp đính kèm \"${att.name}\" vào hàng đợi thất bại: ${err.message}")
+                        return@launch
+                    }
+                    uploadedPaths.add(uploaded.path)
+                }
+            }
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.enqueueSessionPrompt(url, token, sessionId, text, uploadedPaths)
+            }
+            queueBusy = false
+            res.onSuccess { updatedQueue ->
+                if (sessionId == activeSessionId) {
+                    sessionQueueState = updatedQueue
+                }
+            }.onFailure { err ->
+                appendLocalError("Không thêm được vào hàng đợi: ${err.message}")
+            }
+        }
+    }
+
+    private fun toggleActiveSessionQueuePause(paused: Boolean) {
+        val sid = activeSessionId ?: return
+        val url = daemonUrl
+        val token = daemonToken
+        sessionQueueState = sessionQueueState.copy(paused = paused)
+        queueBusy = true
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.setSessionQueuePaused(url, token, sid, paused)
+            }
+            queueBusy = false
+            res.onSuccess { st ->
+                if (sid == activeSessionId) sessionQueueState = st
+            }.onFailure {
+                refreshActiveSessionQueue(sid)
+            }
+        }
+    }
+
+    private fun reorderActiveSessionQueue(orderedIds: List<String>) {
+        val sid = activeSessionId ?: return
+        val url = daemonUrl
+        val token = daemonToken
+        val reorderedLocal = orderedIds.mapNotNull { id ->
+            sessionQueueState.items.find { it.id == id }
+        }
+        if (reorderedLocal.size == sessionQueueState.items.size) {
+            sessionQueueState = sessionQueueState.copy(items = reorderedLocal)
+        }
+        queueBusy = true
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.reorderSessionQueue(url, token, sid, orderedIds)
+            }
+            queueBusy = false
+            res.onSuccess { st ->
+                if (sid == activeSessionId) sessionQueueState = st
+            }.onFailure {
+                refreshActiveSessionQueue(sid)
+            }
+        }
+    }
+
+    private fun removeActiveSessionQueueItem(itemId: String) {
+        val sid = activeSessionId ?: return
+        val url = daemonUrl
+        val token = daemonToken
+        sessionQueueState = sessionQueueState.copy(
+            items = sessionQueueState.items.filterNot { it.id == itemId },
+        )
+        queueBusy = true
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.deleteSessionQueueItem(url, token, sid, itemId)
+            }
+            queueBusy = false
+            res.onSuccess { st ->
+                if (sid == activeSessionId) sessionQueueState = st
+            }.onFailure {
+                refreshActiveSessionQueue(sid)
+            }
+        }
+    }
+
+    private fun markChangeRevertedInTimeline(changeId: String) {
+        timeline = timeline.map { item ->
+            if (item is TimelineItem.TurnFileChanges) {
+                item.copy(
+                    changes = item.changes.map { ch ->
+                        if (ch.changeId == changeId) ch.copy(reverted = true) else ch
+                    },
+                )
+            } else {
+                item
+            }
+        }
+        fileChangeReloadTick++
     }
 
     private fun connectSseForSession(sessionId: String, resetTimeline: Boolean) {
@@ -1427,6 +1680,7 @@ class MainActivity : ComponentActivity() {
 
         when (type) {
             "user_text" -> {
+                currentTurnHasFileChanges = false
                 val text = json.optString("text", "")
                 updateSessionTitleIfNeeded(sessionId, text)
                 val sseAttachments = parseSseUserAttachments(json)
@@ -1456,6 +1710,56 @@ class MainActivity : ComponentActivity() {
                 } else {
                     timeline + realItem
                 }
+                refreshActiveSessionQueue(sessionId)
+            }
+
+            "file_change" -> {
+                val parsedChange = DaemonApi.parseSseFileChangeEvent(json, seq, ts)
+                if (parsedChange != null) {
+                    currentTurnHasFileChanges = true
+                    val list = timeline.toMutableList()
+                    val lastBoundaryIdx = list.indexOfLast {
+                        it is TimelineItem.UserMessage || it is TimelineItem.TurnResult
+                    }
+                    val existingCardIdx = (lastBoundaryIdx + 1..list.lastIndex).firstOrNull { idx ->
+                        list[idx] is TimelineItem.TurnFileChanges
+                    } ?: -1
+
+                    if (existingCardIdx >= 0) {
+                        val existingCard = list.removeAt(existingCardIdx) as TimelineItem.TurnFileChanges
+                        val updatedChanges = existingCard.changes.toMutableList()
+                        val matchIdx = updatedChanges.indexOfFirst { it.changeId == parsedChange.changeId }
+                        if (matchIdx >= 0) {
+                            updatedChanges[matchIdx] = parsedChange
+                        } else {
+                            updatedChanges.add(parsedChange)
+                        }
+                        list.add(
+                            existingCard.copy(
+                                seq = maxOf(existingCard.seq, seq),
+                                ts = ts.ifEmpty { existingCard.ts },
+                                changes = updatedChanges,
+                            ),
+                        )
+                    } else {
+                        list.add(
+                            TimelineItem.TurnFileChanges(
+                                id = "fchg-$seq-${parsedChange.changeId}",
+                                seq = seq,
+                                ts = ts,
+                                changes = listOf(parsedChange),
+                            ),
+                        )
+                    }
+                    timeline = list
+                }
+            }
+
+            "queue", "queue_updated" -> {
+                sessionQueueState = DaemonApi.parseQueueStateFromJson(
+                    raw = json.toString(),
+                    fallbackPaused = sessionQueueState.paused,
+                )
             }
 
             "assistant_text" -> {
@@ -1510,6 +1814,9 @@ class MainActivity : ComponentActivity() {
             "tool_use" -> {
                 val toolUseId = json.optString("toolUseId").ifEmpty { "tu-$seq" }
                 val tool = json.optString("tool", "tool")
+                if (tool in setOf("Edit", "Write", "MultiEdit", "NotebookEdit", "fileChange", "edit_file", "write_file")) {
+                    currentTurnHasFileChanges = true
+                }
                 val inputVal = json.opt("input")
                 val formatted = DaemonApi.formatJsonInput(inputVal)
                 val summary = json.optString("summary").ifEmpty {
@@ -1623,6 +1930,11 @@ class MainActivity : ComponentActivity() {
                             else -> it
                         }
                     }
+                    if (currentTurnHasFileChanges) {
+                        currentTurnHasFileChanges = false
+                        fileChangeReloadTick++
+                    }
+                    refreshActiveSessionQueue(sessionId)
                 }
             }
 
@@ -1652,6 +1964,11 @@ class MainActivity : ComponentActivity() {
                     contextTokens = contextTokens,
                     contextWindow = contextWindow,
                 )
+                if (currentTurnHasFileChanges) {
+                    currentTurnHasFileChanges = false
+                    fileChangeReloadTick++
+                }
+                refreshActiveSessionQueue(sessionId)
                 refreshScreenThumbnail(fullRes = false)
             }
 

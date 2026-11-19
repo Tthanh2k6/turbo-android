@@ -84,6 +84,7 @@ fun TerminalScreen(
     pendingTerminalCwd: String? = null,
     onConsumePendingTerminalCwd: () -> Unit = {},
     onSelectProjectPath: (String) -> Unit,
+    onOpenPreview: (port: Int, path: String) -> Unit = { _, _ -> },
     onOpenCommandPalette: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -305,6 +306,9 @@ fun TerminalScreen(
     val activeEmulator = activeTerminal?.let { emulators[it.id] }
     val renderedLines = remember(activeTerminal?.id, activeTick) {
         activeEmulator?.renderLines() ?: emptyList()
+    }
+    val detectedPreviewTargets = remember(activeTerminal?.id, activeTick, renderedLines.size) {
+        extractPreviewTargetsFromTerminalLines(renderedLines.takeLast(250).map { it.text })
     }
 
     LaunchedEffect(activeTerminal?.id, renderedLines.size, activeTick) {
@@ -564,6 +568,50 @@ fun TerminalScreen(
             HDivider()
         }
 
+        // Thanh phát hiện Dev Server cục bộ (vd: "Local: http://localhost:5173") để mở trực tiếp trong trang Xem trước
+        if (detectedPreviewTargets.isNotEmpty()) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .background(CodexGreen.copy(alpha = 0.12f))
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 6.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LineIcon(Ic.EYE, CodexGreen, size = 15.dp)
+                Text(
+                    text = "Phát hiện Web Server:",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                detectedPreviewTargets.forEach { target ->
+                    Row(
+                        modifier = Modifier
+                            .height(28.dp)
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(ClaudeAmber)
+                            .clickable { onOpenPreview(target.port, target.path) }
+                            .padding(horizontal = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LineIcon(Ic.EYE, Color(0xFF0B0C0E), size = 12.dp, stroke = 2.1.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = "Xem trước :${target.port}${if (target.path != "/") target.path else ""}",
+                            color = Color(0xFF0B0C0E),
+                            fontSize = 11.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.Bold,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                        )
+                    }
+                }
+            }
+            HDivider()
+        }
+
         // Vùng hiển thị màn hình VT100 (hỗ trợ pinch-to-zoom cỡ chữ & cuộn ngược 5,000 dòng)
         Box(
             modifier = Modifier
@@ -625,13 +673,53 @@ fun TerminalScreen(
                     contentPadding = PaddingValues(bottom = 12.dp),
                 ) {
                     itemsIndexed(renderedLines, key = { idx, _ -> idx }) { _, lineAnnotated ->
-                        Text(
-                            text = lineAnnotated,
-                            color = Color(0xFFE5E7EB),
-                            fontSize = fontSizeSp.sp,
-                            lineHeight = (fontSizeSp + 5).sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
+                        val lineTarget = remember(lineAnnotated.text) {
+                            extractPreviewTargetsFromTerminalLines(listOf(lineAnnotated.text)).firstOrNull()
+                        }
+                        if (lineTarget != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(5.dp))
+                                    .clickable { onOpenPreview(lineTarget.port, lineTarget.path) }
+                                    .padding(vertical = 1.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text(
+                                    text = lineAnnotated,
+                                    color = Color(0xFFE5E7EB),
+                                    fontSize = fontSizeSp.sp,
+                                    lineHeight = (fontSizeSp + 5).sp,
+                                    fontFamily = FontFamily.Monospace,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(8.dp))
+                                Box(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(5.dp))
+                                        .background(CodexGreen.copy(alpha = 0.2f))
+                                        .border(1.dp, CodexGreen.copy(alpha = 0.5f), RoundedCornerShape(5.dp))
+                                        .padding(horizontal = 7.dp, vertical = 2.dp),
+                                ) {
+                                    Text(
+                                        text = "Xem trước :${lineTarget.port} →",
+                                        color = CodexGreen,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = FontWeight.Bold,
+                                        style = TextStyle(fontFeatureSettings = "tnum"),
+                                    )
+                                }
+                            }
+                        } else {
+                            Text(
+                                text = lineAnnotated,
+                                color = Color(0xFFE5E7EB),
+                                fontSize = fontSizeSp.sp,
+                                lineHeight = (fontSizeSp + 5).sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                     }
                 }
             }

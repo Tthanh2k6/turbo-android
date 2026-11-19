@@ -1,3 +1,4 @@
+import { normalizeClaudeResultCosts } from './adapters/claude.mjs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { execFile } from 'node:child_process';
@@ -155,6 +156,7 @@ export async function turboUsage(sessionsDir, range, now) {
     const meta = rows.find(row => row._meta);
     if (!['claude', 'codex', 'agy', 'opencode'].includes(meta?.agent)) continue;
     if (!grouped.has(meta.agent)) grouped.set(meta.agent, []);
+    if (meta.agent === 'claude') normalizeClaudeResultCosts(rows);
     for (const row of rows) if (row.type === 'result') grouped.get(meta.agent).push({ date: row.ts, model: meta.model, tokens: row, cost: row.costUsd, turns: row.numTurns ?? 1 });
   }
   return [...grouped].map(([agent, events]) => usageCard(`turbo-android:${agent}`, 'turbo-android session JSONL', events, range, now, 'Daemon records only; overlaps vendor totals. UTC days.'));

@@ -127,11 +127,22 @@ fun ChatWorkspaceScreen(
     onOpenTerminalAtProject: (String) -> Unit = {},
     onOpenCommandPalette: () -> Unit = {},
     onChangeModelFromSlash: ((agentId: String, model: String) -> Unit)? = null,
+    // v5: Hàng đợi (Queue), Thay đổi tệp (FileChangesCard), Lịch chạy (Schedules)
+    queueState: SessionQueueState = SessionQueueState(),
+    queueBusy: Boolean = false,
+    onEnqueueMessage: (text: String, attachments: List<PendingAttachment>) -> Unit = { _, _ -> },
+    onToggleQueuePause: (Boolean) -> Unit = {},
+    onReorderQueue: (List<String>) -> Unit = {},
+    onRemoveQueueItem: (String) -> Unit = {},
+    onChangeReverted: (changeId: String) -> Unit = {},
+    onOpenFileInExplorer: (filePath: String) -> Unit = {},
+    onOpenSchedules: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
     var draftText by rememberSaveable { mutableStateOf("") }
+    var queueModeEnabled by rememberSaveable { mutableStateOf(false) }
     var showDrawer by rememberSaveable { mutableStateOf(false) }
     var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
@@ -325,6 +336,7 @@ fun ChatWorkspaceScreen(
                     agents = agents,
                     onToggleDrawer = { showDrawer = !showDrawer },
                     onOpenNewSessionDialog = { showNewSessionDialog = true },
+                    onOpenSchedules = onOpenSchedules,
                     onOpenSettings = onOpenSettings,
                     onOpenCommandPalette = onOpenCommandPalette,
                 )
@@ -371,6 +383,7 @@ fun ChatWorkspaceScreen(
                             items(timeline, key = { it.id }) { item ->
                                 TimelineRow(
                                     item = item,
+                                    activeSessionId = activeSessionId.orEmpty(),
                                     activeAgentId = activeSessionAgentId,
                                     daemonUrl = daemonUrl,
                                     daemonToken = daemonToken,
@@ -379,6 +392,8 @@ fun ChatWorkspaceScreen(
                                     onLongPressMessage = { target ->
                                         actionTargetItem = target
                                     },
+                                    onChangeReverted = onChangeReverted,
+                                    onOpenFileInExplorer = onOpenFileInExplorer,
                                 )
                             }
                         }
@@ -526,6 +541,25 @@ fun ChatWorkspaceScreen(
                     )
                 }
 
+                // v5: Thanh hàng đợi tin nhắn (Queue Strip) nằm phía trên ô nhập
+                if (queueState.items.isNotEmpty() || queueState.paused || queueModeEnabled) {
+                    HDivider()
+                    QueueStrip(
+                        queueState = queueState,
+                        sessionState = sessionState,
+                        queueModeEnabled = queueModeEnabled,
+                        busy = queueBusy,
+                        onToggleQueueMode = { queueModeEnabled = it },
+                        onTogglePause = onToggleQueuePause,
+                        onReorder = onReorderQueue,
+                        onRemoveItem = onRemoveQueueItem,
+                        onEditItemInComposer = { qItem ->
+                            draftText = qItem.text
+                            onRemoveQueueItem(qItem.id)
+                        },
+                    )
+                }
+
                 HDivider()
                 MessageComposerBar(
                     text = draftText,
@@ -538,6 +572,9 @@ fun ChatWorkspaceScreen(
                     hasAttachments = pendingAttachments.isNotEmpty(),
                     uploadingAttachments = pendingAttachments.any { it.uploading },
                     attachmentMenuExpanded = showAttachmentPickerMenu,
+                    queueModeEnabled = queueModeEnabled,
+                    queuedCount = queueState.items.size,
+                    onToggleQueueMode = { queueModeEnabled = !queueModeEnabled },
                     onToggleAttachmentMenu = { showAttachmentPickerMenu = !showAttachmentPickerMenu },
                     onCameraShortcut = { cameraLauncher.launch(null) },
                     onInsertAtSymbol = {
@@ -561,7 +598,21 @@ fun ChatWorkspaceScreen(
                             draftText = ""
                             pendingAttachments.clear()
                             showAttachmentPickerMenu = false
-                            onSendMessage(clean, snapshotAttachments)
+                            if (queueModeEnabled) {
+                                onEnqueueMessage(clean, snapshotAttachments)
+                            } else {
+                                onSendMessage(clean, snapshotAttachments)
+                            }
+                        }
+                    },
+                    onEnqueue = {
+                        val clean = draftText.trim()
+                        if ((clean.isNotEmpty() || pendingAttachments.isNotEmpty()) && pendingAttachments.none { it.uploading }) {
+                            val snapshotAttachments = pendingAttachments.toList()
+                            draftText = ""
+                            pendingAttachments.clear()
+                            showAttachmentPickerMenu = false
+                            onEnqueueMessage(clean, snapshotAttachments)
                         }
                     },
                 )
@@ -786,6 +837,7 @@ private fun ChatTopBar(
     agents: List<AgentInfo>,
     onToggleDrawer: () -> Unit,
     onOpenNewSessionDialog: () -> Unit,
+    onOpenSchedules: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenCommandPalette: () -> Unit = {},
 ) {
@@ -887,6 +939,19 @@ private fun ChatTopBar(
         }
 
         Spacer(Modifier.width(10.dp))
+
+        // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                .clickable(onClick = onOpenSchedules),
+            contentAlignment = Alignment.Center,
+        ) {
+            LineIcon(Ic.CLOCK, ClaudeAmber, size = 16.dp)
+        }
+
+        Spacer(Modifier.width(6.dp))
 
         Box(
             modifier = Modifier
@@ -1107,12 +1172,15 @@ private fun EmptyChatCockpit(
 @Composable
 private fun TimelineRow(
     item: TimelineItem,
+    activeSessionId: String,
     activeAgentId: String,
     daemonUrl: String,
     daemonToken: String,
     sessionCwd: String,
     isLastUserMessage: Boolean,
     onLongPressMessage: (TimelineItem) -> Unit,
+    onChangeReverted: (changeId: String) -> Unit = {},
+    onOpenFileInExplorer: (filePath: String) -> Unit = {},
 ) {
     when (item) {
         is TimelineItem.UserMessage -> UserBubble(
@@ -1130,6 +1198,15 @@ private fun TimelineRow(
         )
         is TimelineItem.ToolStep -> ToolStepRow(item)
         is TimelineItem.ApprovalNotice -> ApprovalNoticeRow(item)
+        is TimelineItem.TurnFileChanges -> FileChangesCard(
+            item = item,
+            sessionId = activeSessionId,
+            sessionCwd = sessionCwd,
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            onChangeReverted = onChangeReverted,
+            onOpenFileInExplorer = onOpenFileInExplorer,
+        )
         is TimelineItem.TurnResult -> Unit // thống kê lượt nằm ở tab Thống kê
         is TimelineItem.ErrorNotice -> ErrorNoticeRow(item)
     }
@@ -1720,6 +1797,7 @@ private fun FloatingStopButton(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MessageComposerBar(
     text: String,
@@ -1729,11 +1807,15 @@ private fun MessageComposerBar(
     hasAttachments: Boolean = false,
     uploadingAttachments: Boolean = false,
     attachmentMenuExpanded: Boolean = false,
+    queueModeEnabled: Boolean = false,
+    queuedCount: Int = 0,
+    onToggleQueueMode: () -> Unit = {},
     onToggleAttachmentMenu: () -> Unit = {},
     onCameraShortcut: () -> Unit = {},
     onInsertAtSymbol: () -> Unit = {},
     onInsertSlashSymbol: () -> Unit = {},
     onSend: () -> Unit,
+    onEnqueue: () -> Unit = onSend,
 ) {
     val canSend = (text.trim().isNotEmpty() || hasAttachments) && !uploadingAttachments
     val agentVis = agentVisualFor(activeAgentId)
@@ -1803,10 +1885,10 @@ private fun MessageComposerBar(
             ) {
                 if (text.isEmpty()) {
                     Text(
-                        text = if (sessionState == "running") {
-                            "Nhập tin nhắn tiếp theo cho ${agentVis.displayName} (gõ @ chèn tệp, / lệnh)…"
-                        } else {
-                            "Nhập yêu cầu cho ${agentVis.displayName} (gõ @ chèn tệp, / mở menu lệnh)…"
+                        text = when {
+                            queueModeEnabled -> "Nhập yêu cầu để thêm vào hàng đợi cho ${agentVis.displayName}…"
+                            sessionState == "running" -> "Nhập tin nhắn tiếp theo (nhấn giữ nút Gửi để xếp hàng)…"
+                            else -> "Nhập yêu cầu cho ${agentVis.displayName} (gõ @ chèn tệp, / lệnh, giữ Gửi để xếp hàng)…"
                         },
                         color = TextMuted,
                         fontSize = 14.sp,
@@ -1869,19 +1951,62 @@ private fun MessageComposerBar(
             }
         }
 
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(6.dp))
 
+        // Nút bật/tắt nhanh chế độ "Xếp hàng"
+        Box(
+            modifier = Modifier
+                .height(46.dp)
+                .surfaceCard(
+                    radius = 12.dp,
+                    bg = if (queueModeEnabled || queuedCount > 0) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
+                    borderColor = if (queueModeEnabled) ClaudeAmber else Hairline,
+                )
+                .clickable(onClick = onToggleQueueMode)
+                .padding(horizontal = 9.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                LineIcon(
+                    d = Ic.SORT,
+                    color = if (queueModeEnabled || queuedCount > 0) ClaudeAmber else TextSecondary,
+                    size = 14.dp,
+                )
+                Text(
+                    text = if (queuedCount > 0) "Hàng ($queuedCount)" else "Xếp hàng",
+                    color = if (queueModeEnabled || queuedCount > 0) ClaudeAmber else TextMuted,
+                    fontSize = 9.5.sp,
+                    fontWeight = if (queueModeEnabled) FontWeight.Bold else FontWeight.Medium,
+                    maxLines = 1,
+                )
+            }
+        }
+
+        Spacer(Modifier.width(6.dp))
+
+        // Nút Gửi: Chạm = gửi (hoặc xếp hàng nếu bật chế độ Xếp hàng), Nhấn giữ (Long-press) = thêm vào hàng đợi
         Box(
             modifier = Modifier
                 .size(46.dp)
                 .clip(CardShape)
                 .background(if (canSend) ClaudeAmber else CardSurface)
                 .border(1.dp, if (canSend) ClaudeAmber else Hairline, CardShape)
-                .clickable(enabled = canSend, onClick = onSend),
+                .combinedClickable(
+                    enabled = canSend,
+                    onClick = onSend,
+                    onLongClick = onEnqueue,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             if (uploadingAttachments) {
                 SpinningRing(color = ClaudeAmber, size = 18.dp, stroke = 2.dp)
+            } else if (queueModeEnabled) {
+                LineIcon(
+                    d = Ic.PLUS,
+                    color = if (canSend) Color(0xFF0B0C0E) else TextMuted,
+                    size = 19.dp,
+                    stroke = 2.3.dp,
+                )
             } else {
                 LineIcon(
                     d = Ic.SEND,

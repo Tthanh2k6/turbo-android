@@ -299,6 +299,7 @@ val AppPrimaryDestinations = listOf(
     NavDestination("git", "Git", Ic.GIT_BRANCH),
     NavDestination("terminal", "Terminal", Ic.TERMINAL),
     NavDestination("usage", "Thống kê", Ic.CHART),
+    NavDestination("preview", "Xem trước", Ic.EYE),
 )
 
 val AppSettingsDestination = NavDestination("settings", "Cài đặt", Ic.SETTINGS)
@@ -312,6 +313,7 @@ private val SettingsScreenIds = setOf(
     "skills",
     "plugins",
     "github",
+    "schedules",
 )
 
 @Composable

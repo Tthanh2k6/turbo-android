@@ -70,6 +70,7 @@ fun UsageScreen(
     sessionTitle: String = "",
     sessionAgent: String = "",
     sessionTurns: List<TimelineItem.TurnResult> = emptyList(),
+    onOpenPreview: (port: Int, path: String) -> Unit = { _, _ -> },
     onOpenCommandPalette: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -367,6 +368,7 @@ fun UsageScreen(
                     ports = ports,
                     customPortInput = customPortInput,
                     onCustomPortChange = { customPortInput = it.filter { ch -> ch.isDigit() }.take(5) },
+                    onPreviewPortInApp = { port -> onOpenPreview(port, "/") },
                     onOpenPort = { port -> openLocalPortInBrowser(port) },
                 )
             }
@@ -925,6 +927,7 @@ private fun PortPreviewPanelCard(
     ports: List<ListeningPortItem>,
     customPortInput: String,
     onCustomPortChange: (String) -> Unit,
+    onPreviewPortInApp: (Int) -> Unit,
     onOpenPort: (Int) -> Unit,
 ) {
     Column(
@@ -942,13 +945,13 @@ private fun PortPreviewPanelCard(
             Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "Xem trước Cổng Cục bộ (Port Preview · http://127.0.0.1:<port>)",
+                    text = "Xem trước Cổng Cục bộ (Port Preview · /api/preview/:port/*)",
                     color = TextPrimary,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Danh sách cổng TCP đang lắng nghe bởi user thanh (ss -ltnp) — tiện lợi cho npm run dev",
+                    text = "Danh sách cổng TCP đang lắng nghe bởi user thanh (ss -ltnp) — chạm Xem trước để mở ngay trong ứng dụng",
                     color = TextMuted,
                     fontSize = 11.5.sp,
                 )
@@ -963,7 +966,7 @@ private fun PortPreviewPanelCard(
                     .padding(horizontal = 12.dp, vertical = 10.dp),
             ) {
                 Text(
-                    text = "Hiện không có cổng TCP nào của user thanh đang mở (hoặc bạn có thể nhập số cổng bên dưới để mở trực tiếp trên trình duyệt).",
+                    text = "Hiện không có cổng TCP nào của user thanh đang mở (hoặc bạn có thể nhập số cổng bên dưới để mở trong Xem trước Web).",
                     color = TextSecondary,
                     fontSize = 12.sp,
                 )
@@ -975,6 +978,7 @@ private fun PortPreviewPanelCard(
                         modifier = Modifier
                             .fillMaxWidth()
                             .surfaceCard(radius = 10.dp, bg = CodeSurface)
+                            .clickable { onPreviewPortInApp(item.port) }
                             .padding(horizontal = 12.dp, vertical = 9.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -1021,17 +1025,35 @@ private fun PortPreviewPanelCard(
                                 .height(32.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(ClaudeAmber)
-                                .clickable { onOpenPort(item.port) }
-                                .padding(horizontal = 12.dp),
+                                .clickable { onPreviewPortInApp(item.port) }
+                                .padding(horizontal = 11.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
-                            LineIcon(Ic.EXTERNAL_LINK, Color(0xFF0B0C0E), size = 13.dp, stroke = 2.1.dp)
+                            LineIcon(Ic.EYE, Color(0xFF0B0C0E), size = 13.dp, stroke = 2.1.dp)
                             Spacer(Modifier.width(5.dp))
                             Text(
-                                text = "Mở",
+                                text = "Xem trước",
                                 color = Color(0xFF0B0C0E),
                                 fontSize = 12.sp,
                                 fontWeight = FontWeight.Bold,
+                            )
+                        }
+                        Spacer(Modifier.width(6.dp))
+                        Row(
+                            modifier = Modifier
+                                .height(32.dp)
+                                .surfaceCard(radius = 8.dp, bg = CardSurface)
+                                .clickable { onOpenPort(item.port) }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LineIcon(Ic.EXTERNAL_LINK, TextSecondary, size = 13.dp)
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                text = "Trình duyệt",
+                                color = TextSecondary,
+                                fontSize = 11.5.sp,
+                                fontWeight = FontWeight.SemiBold,
                             )
                         }
                     }
@@ -1076,7 +1098,7 @@ private fun PortPreviewPanelCard(
                     ),
                     keyboardActions = KeyboardActions(
                         onGo = {
-                            customPortInput.toIntOrNull()?.let(onOpenPort)
+                            customPortInput.toIntOrNull()?.let(onPreviewPortInApp)
                         },
                     ),
                     modifier = Modifier.weight(1f),
@@ -1088,20 +1110,40 @@ private fun PortPreviewPanelCard(
                 modifier = Modifier
                     .height(38.dp)
                     .clip(RoundedCornerShape(9.dp))
+                    .background(if (canOpenCustom) ClaudeAmber else CardSurface)
+                    .clickable(enabled = canOpenCustom) {
+                        parsedCustomPort?.let(onPreviewPortInApp)
+                    }
+                    .padding(horizontal = 13.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LineIcon(Ic.EYE, if (canOpenCustom) Color(0xFF0B0C0E) else TextMuted, size = 14.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Xem trước",
+                    color = if (canOpenCustom) Color(0xFF0B0C0E) else TextMuted,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            Row(
+                modifier = Modifier
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(9.dp))
                     .background(if (canOpenCustom) ElevatedSurface else CardSurface)
                     .border(1.dp, if (canOpenCustom) ClaudeAmber.copy(alpha = 0.5f) else Hairline, RoundedCornerShape(9.dp))
                     .clickable(enabled = canOpenCustom) {
                         parsedCustomPort?.let(onOpenPort)
                     }
-                    .padding(horizontal = 13.dp),
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LineIcon(Ic.EXTERNAL_LINK, if (canOpenCustom) ClaudeAmber else TextMuted, size = 14.dp)
-                Spacer(Modifier.width(6.dp))
+                LineIcon(Ic.EXTERNAL_LINK, if (canOpenCustom) ClaudeAmber else TextMuted, size = 13.dp)
+                Spacer(Modifier.width(5.dp))
                 Text(
-                    text = "Mở cổng này",
+                    text = "Trình duyệt",
                     color = if (canOpenCustom) ClaudeAmber else TextMuted,
-                    fontSize = 12.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }

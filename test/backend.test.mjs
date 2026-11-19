@@ -268,7 +268,7 @@ test('policy decisions: auto-allow, ask, cwd checks, Bash prefix list, and full 
     'curl https://example.com'
   ];
   for (const cmd of askBash) {
-    const res = evaluatePolicy('Bash', { command: cmd });
+    const res = evaluatePolicy('Bash', { command: cmd }, { mode: 'manual' });
     assert.equal(res.decision, 'ask', `Expected Bash command "${cmd}" to ask`);
   }
 
@@ -287,7 +287,7 @@ test('policy decisions: auto-allow, ask, cwd checks, Bash prefix list, and full 
   );
   assert.equal(
     evaluatePolicy('Write', { file_path: '/etc/hosts' }, { cwd: '/home/thanh' }).decision,
-    'ask'
+    'deny'
   );
   assert.equal(
     evaluatePolicy(
@@ -295,7 +295,7 @@ test('policy decisions: auto-allow, ask, cwd checks, Bash prefix list, and full 
       { notebook_path: '/home/thanh/../root/nb.ipynb' },
       { cwd: '/home/thanh' }
     ).decision,
-    'ask'
+    'deny'
   );
 
   // 5. Hard-deny command patterns (never asked)
@@ -507,6 +507,7 @@ test('stream-json line -> normalized event mapping and control protocol response
     {
       type: 'result',
       costUsd: 0.0145,
+        costCumulative: 0.0145,
       durationMs: 4210,
       numTurns: 3,
       inputTokens: 1500,

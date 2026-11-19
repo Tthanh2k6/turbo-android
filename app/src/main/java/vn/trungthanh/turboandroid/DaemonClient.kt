@@ -429,6 +429,76 @@ data class GitHubCreatePrResponse(
     val url: String = "",
 )
 
+// ───────────────────────────── v5 Data Models (Thay đổi tệp, Hàng đợi, Lịch chạy) ─────────────────────────────
+
+data class AgentFileChangeItem(
+    val changeId: String,
+    val path: String,
+    val diff: String,
+    val added: Int,
+    val removed: Int,
+    val tool: String = "",
+    val ts: String = "",
+    val reverted: Boolean = false,
+)
+
+data class RevertFileChangeResult(
+    val ok: Boolean,
+    val conflict409: Boolean = false,
+    val currentDiff: String = "",
+    val message: String = "",
+)
+
+data class QueuedPromptItem(
+    val id: String,
+    val text: String,
+    val attachments: List<String> = emptyList(),
+    val createdAt: String = "",
+)
+
+data class SessionQueueState(
+    val items: List<QueuedPromptItem> = emptyList(),
+    val paused: Boolean = false,
+)
+
+data class ScheduleNewSessionSpec(
+    val agent: String = "claude",
+    val cwd: String = "/home/thanh",
+    val model: String = "",
+)
+
+data class ScheduleLimitGate(
+    val agent: String,
+    val percent: Int,
+)
+
+data class ScheduleLastRunInfo(
+    val ranAt: String = "",
+    val status: String = "", // "ok" | "running" | "skipped" | "error"
+    val summary: String = "",
+    val sessionId: String = "",
+)
+
+data class ScheduleItem(
+    val id: String,
+    val text: String,
+    val enabled: Boolean = true,
+    val at: String = "",
+    val cron: String = "",
+    val sessionId: String = "",
+    val newSession: ScheduleNewSessionSpec? = null,
+    val onlyIfLimitBelow: ScheduleLimitGate? = null,
+    val lastRun: ScheduleLastRunInfo? = null,
+    val createdAt: String = "",
+)
+
+data class ScheduleRunNowResult(
+    val ok: Boolean,
+    val sessionId: String = "",
+    val schedule: ScheduleItem? = null,
+    val message: String = "",
+)
+
 sealed class TimelineItem {
     abstract val id: String
     abstract val seq: Int
@@ -472,6 +542,13 @@ sealed class TimelineItem {
         val summary: String,
         val decision: String,
         val by: String,
+    ) : TimelineItem()
+
+    data class TurnFileChanges(
+        override val id: String,
+        override val seq: Int,
+        override val ts: String,
+        val changes: List<AgentFileChangeItem>,
     ) : TimelineItem()
 
     data class TurnResult(
@@ -3586,6 +3663,672 @@ object DaemonApi {
             readTimeoutMs = 30000,
         ).map { raw ->
             parseJobResponse(raw, fallbackKind = "github:pr:checkout").getOrNull()
+        }
+    }
+
+    // ───────────────────────────── v5: 7. Thay đổi tệp trong Chat & Hoàn tác (Snapshot Revert) ─────────────────────────────
+
+    fun parseSseFileChangeEvent(json: JSONObject, seq: Int, ts: String): AgentFileChangeItem? {
+        val rawPath = json.optString("path")
+            .ifEmpty { json.optString("file") }
+            .ifEmpty { json.optString("filePath") }
+            .trim()
+        if (rawPath.isEmpty()) return null
+        val changeId = json.optString("changeId")
+            .ifEmpty { json.optString("change_id") }
+            .ifEmpty { json.optString("id") }
+            .ifEmpty { "chg-$seq-${rawPath.hashCode()}" }
+            .trim()
+        val diff = json.optString("diff")
+            .ifEmpty { json.optString("patch") }
+            .ifEmpty { json.optString("unifiedDiff") }
+        var added = json.optInt("added", json.optInt("additions", json.optInt("linesAdded", -1)))
+        var removed = json.optInt("removed", json.optInt("deletions", json.optInt("linesRemoved", -1)))
+        if ((added < 0 || removed < 0) && diff.isNotBlank()) {
+            var a = 0
+            var r = 0
+            var inHunk = false
+            for (line in diff.lines()) {
+                when {
+                    line.startsWith("@@") -> inHunk = true
+                    inHunk && line.startsWith("+") && !line.startsWith("+++") -> a++
+                    inHunk && line.startsWith("-") && !line.startsWith("---") -> r++
+                }
+            }
+            if (added < 0) added = a
+            if (removed < 0) removed = r
+        }
+        val tool = json.optString("tool", "").ifEmpty { json.optString("kind", "Edit") }
+        val reverted = json.optBoolean("reverted", false)
+        return AgentFileChangeItem(
+            changeId = changeId,
+            path = rawPath,
+            diff = diff,
+            added = added.coerceAtLeast(0),
+            removed = removed.coerceAtLeast(0),
+            tool = tool,
+            ts = ts,
+            reverted = reverted,
+        )
+    }
+
+    fun revertFileChange(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        changeId: String,
+    ): Result<RevertFileChangeResult> {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encSession = URLEncoder.encode(sessionId.trim(), "UTF-8")
+            val encChange = URLEncoder.encode(changeId.trim(), "UTF-8")
+            conn = openConnection(
+                baseUrl = baseUrl,
+                path = "/api/sessions/$encSession/changes/$encChange/revert",
+                token = token,
+                method = "POST",
+                readTimeoutMs = 20000,
+            )
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            conn.outputStream.use { it.write("{}".toByteArray(Charsets.UTF_8)) }
+
+            val code = conn.responseCode
+            val raw = readBody(conn)
+            when {
+                code == 409 -> {
+                    var currentDiff = ""
+                    var msg = "Tệp đã bị thay đổi sau lượt sửa này (HTTP 409)"
+                    val trimmed = raw.trim()
+                    if (trimmed.startsWith("{")) {
+                        try {
+                            val obj = JSONObject(trimmed)
+                            for (k in listOf("diff", "currentDiff", "patch", "current", "unifiedDiff")) {
+                                if (obj.has(k) && !obj.isNull(k)) {
+                                    currentDiff = obj.optString(k, "")
+                                    if (currentDiff.isNotEmpty()) break
+                                }
+                            }
+                            val err = obj.optString("error").ifEmpty { obj.optString("message") }
+                            if (err.isNotBlank()) msg = err
+                        } catch (_: Exception) {
+                        }
+                    } else if (trimmed.isNotEmpty()) {
+                        currentDiff = extractDiffString(trimmed)
+                    }
+                    Result.success(
+                        RevertFileChangeResult(
+                            ok = false,
+                            conflict409 = true,
+                            currentDiff = currentDiff,
+                            message = msg,
+                        ),
+                    )
+                }
+                code in 200..299 -> {
+                    Result.success(
+                        RevertFileChangeResult(
+                            ok = true,
+                            conflict409 = false,
+                        ),
+                    )
+                }
+                else -> {
+                    Result.failure(IllegalStateException(extractErrorMessage(code, raw)))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    // ───────────────────────────── v5: 8A. Hàng đợi tin nhắn theo phiên (Session Queue) ─────────────────────────────
+
+    private fun parseQueuedItemObject(obj: JSONObject, fallbackIdx: Int): QueuedPromptItem? {
+        val id = obj.optString("id")
+            .ifEmpty { obj.optString("itemId") }
+            .ifEmpty { obj.optString("queueId") }
+            .ifEmpty { "q-$fallbackIdx" }
+            .trim()
+        val text = obj.optString("text")
+            .ifEmpty { obj.optString("prompt") }
+            .ifEmpty { obj.optString("message") }
+        val attachments = mutableListOf<String>()
+        val attArr = obj.optJSONArray("attachments")
+        if (attArr != null) {
+            for (i in 0 until attArr.length()) {
+                when (val a = attArr.opt(i)) {
+                    is String -> if (a.isNotBlank()) attachments.add(a.trim())
+                    is JSONObject -> {
+                        val p = a.optString("path").ifEmpty { a.optString("file") }.ifEmpty { a.optString("name") }.trim()
+                        if (p.isNotEmpty()) attachments.add(p)
+                    }
+                }
+            }
+        }
+        if (text.isEmpty() && attachments.isEmpty()) return null
+        val createdAt = obj.optString("createdAt")
+            .ifEmpty { obj.optString("addedAt") }
+            .ifEmpty { obj.optString("ts") }
+        return QueuedPromptItem(
+            id = id,
+            text = text,
+            attachments = attachments,
+            createdAt = createdAt,
+        )
+    }
+
+    fun parseQueueStateFromJson(raw: String, fallbackPaused: Boolean = false): SessionQueueState {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return SessionQueueState(emptyList(), fallbackPaused)
+        var paused = fallbackPaused
+        val items = mutableListOf<QueuedPromptItem>()
+
+        fun parseItemsArray(arr: JSONArray?) {
+            if (arr == null) return
+            for (i in 0 until arr.length()) {
+                when (val entry = arr.opt(i)) {
+                    is JSONObject -> parseQueuedItemObject(entry, i)?.let { items.add(it) }
+                    is String -> if (entry.isNotBlank()) {
+                        items.add(QueuedPromptItem(id = "q-$i", text = entry))
+                    }
+                }
+            }
+        }
+
+        when {
+            trimmed.startsWith("[") -> {
+                parseItemsArray(JSONArray(trimmed))
+            }
+            trimmed.startsWith("{") -> {
+                val root = JSONObject(trimmed)
+                val queueSubObj = root.optJSONObject("queue")
+                paused = when {
+                    root.has("paused") -> root.optBoolean("paused", fallbackPaused)
+                    queueSubObj != null && queueSubObj.has("paused") -> queueSubObj.optBoolean("paused", fallbackPaused)
+                    root.optString("state").equals("paused", ignoreCase = true) -> true
+                    else -> fallbackPaused
+                }
+                val arr = root.optJSONArray("items")
+                    ?: root.optJSONArray("queue")
+                    ?: queueSubObj?.optJSONArray("items")
+                    ?: root.optJSONArray("prompts")
+                    ?: root.optJSONArray("messages")
+                if (arr != null) {
+                    parseItemsArray(arr)
+                } else {
+                    val singleObj = root.optJSONObject("item") ?: root
+                    parseQueuedItemObject(singleObj, 0)?.let { items.add(it) }
+                }
+            }
+        }
+        return SessionQueueState(items = items, paused = paused)
+    }
+
+    fun fetchSessionQueue(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+    ): Result<SessionQueueState> {
+        val encId = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        return requestJson(baseUrl, "/api/sessions/$encId/queue", token).mapCatching { raw ->
+            parseQueueStateFromJson(raw)
+        }
+    }
+
+    fun enqueueSessionPrompt(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        text: String,
+        attachments: List<String> = emptyList(),
+    ): Result<SessionQueueState> {
+        val encId = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val body = JSONObject().put("text", text)
+        if (attachments.isNotEmpty()) {
+            val arr = JSONArray()
+            attachments.forEach { p ->
+                val clean = p.trim()
+                if (clean.isNotEmpty()) arr.put(clean)
+            }
+            body.put("attachments", arr)
+        }
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encId/queue",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+        ).mapCatching { raw ->
+            val parsed = parseQueueStateFromJson(raw)
+            if (parsed.items.isNotEmpty()) {
+                parsed
+            } else {
+                fetchSessionQueue(baseUrl, token, sessionId).getOrDefault(parsed)
+            }
+        }
+    }
+
+    fun deleteSessionQueueItem(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        itemId: String,
+    ): Result<SessionQueueState> {
+        val encSession = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val encItem = URLEncoder.encode(itemId.trim(), "UTF-8")
+        val r1 = requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSession/queue/$encItem",
+            token = token,
+            method = "DELETE",
+        )
+        val finalRes = if (r1.isSuccess) {
+            r1
+        } else {
+            requestJson(
+                baseUrl = baseUrl,
+                path = "/api/sessions/$encSession/queue?itemId=$encItem&id=$encItem",
+                token = token,
+                method = "DELETE",
+            )
+        }
+        return finalRes.mapCatching { raw ->
+            fetchSessionQueue(baseUrl, token, sessionId).getOrElse {
+                parseQueueStateFromJson(raw)
+            }
+        }
+    }
+
+    fun reorderSessionQueue(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        orderedIds: List<String>,
+    ): Result<SessionQueueState> {
+        val encSession = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val arr = JSONArray()
+        orderedIds.forEach { if (it.isNotBlank()) arr.put(it.trim()) }
+        val body = JSONObject().put("order", arr)
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSession/queue",
+            token = token,
+            method = "PATCH",
+            bodyObj = body,
+        ).mapCatching { raw ->
+            val parsed = parseQueueStateFromJson(raw)
+            if (parsed.items.isNotEmpty()) {
+                parsed
+            } else {
+                fetchSessionQueue(baseUrl, token, sessionId).getOrDefault(parsed)
+            }
+        }
+    }
+
+    fun setSessionQueuePaused(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        paused: Boolean,
+    ): Result<SessionQueueState> {
+        val encSession = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val patchBody = JSONObject().put("paused", paused)
+        val r1 = requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSession/queue",
+            token = token,
+            method = "PATCH",
+            bodyObj = patchBody,
+        )
+        if (r1.isSuccess) {
+            return r1.mapCatching { raw ->
+                fetchSessionQueue(baseUrl, token, sessionId).getOrElse {
+                    parseQueueStateFromJson(raw, fallbackPaused = paused)
+                }
+            }
+        }
+        val subAction = if (paused) "pause" else "resume"
+        val r2 = requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSession/queue/$subAction",
+            token = token,
+            method = "POST",
+            bodyObj = patchBody,
+        )
+        return r2.mapCatching { raw ->
+            fetchSessionQueue(baseUrl, token, sessionId).getOrElse {
+                parseQueueStateFromJson(raw, fallbackPaused = paused)
+            }
+        }
+    }
+
+    // ───────────────────────────── v5: 8B. Lịch chạy tự động (Schedules) ─────────────────────────────
+
+    private fun parseScheduleObject(obj: JSONObject, fallbackIdx: Int = 0): ScheduleItem? {
+        val id = obj.optString("id")
+            .ifEmpty { obj.optString("scheduleId") }
+            .ifEmpty { "sched-$fallbackIdx" }
+            .trim()
+        val text = obj.optString("text")
+            .ifEmpty { obj.optString("prompt") }
+            .ifEmpty { obj.optString("message") }
+            .trim()
+        if (id.isEmpty() && text.isEmpty()) return null
+
+        val enabled = obj.optBoolean("enabled", true)
+        val at = obj.optString("at", "").trim()
+        val cron = obj.optString("cron", "").trim()
+        val sessionId = obj.optString("sessionId", "").trim()
+
+        val nsObj = obj.optJSONObject("newSession")
+        val newSession = when {
+            nsObj != null -> ScheduleNewSessionSpec(
+                agent = nsObj.optString("agent", "claude").ifEmpty { "claude" },
+                cwd = nsObj.optString("cwd", "/home/thanh").ifEmpty { "/home/thanh" },
+                model = nsObj.optString("model", ""),
+            )
+            sessionId.isEmpty() && (obj.has("agent") || obj.has("cwd")) -> ScheduleNewSessionSpec(
+                agent = obj.optString("agent", "claude").ifEmpty { "claude" },
+                cwd = obj.optString("cwd", "/home/thanh").ifEmpty { "/home/thanh" },
+                model = obj.optString("model", ""),
+            )
+            else -> null
+        }
+
+        val limitObj = obj.optJSONObject("onlyIfLimitBelow") ?: obj.optJSONObject("limitBelow")
+        val limitGate = if (limitObj != null) {
+            val ag = limitObj.optString("agent", newSession?.agent ?: "claude").ifEmpty { "claude" }
+            val pct = limitObj.optInt("percent", limitObj.optInt("maxPercent", limitObj.optInt("threshold", 0)))
+            if (pct > 0) ScheduleLimitGate(agent = ag, percent = pct.coerceIn(1, 100)) else null
+        } else {
+            null
+        }
+
+        val lastRunNode = obj.opt("lastRun") ?: obj.opt("lastResult")
+        val lastRun: ScheduleLastRunInfo? = when (lastRunNode) {
+            is JSONObject -> {
+                val ranAt = lastRunNode.optString("at")
+                    .ifEmpty { lastRunNode.optString("ranAt") }
+                    .ifEmpty { lastRunNode.optString("ts") }
+                    .ifEmpty { lastRunNode.optString("time") }
+                    .ifEmpty { obj.optString("lastRunAt", "") }
+                val rawStatus = lastRunNode.optString("status")
+                    .ifEmpty { lastRunNode.optString("state") }
+                    .ifEmpty { lastRunNode.optString("result") }
+                    .ifEmpty {
+                        when {
+                            lastRunNode.optBoolean("skipped", false) -> "skipped"
+                            lastRunNode.has("ok") -> if (lastRunNode.optBoolean("ok", true)) "ok" else "error"
+                            lastRunNode.has("error") && !lastRunNode.isNull("error") -> "error"
+                            else -> ""
+                        }
+                    }
+                val summary = lastRunNode.optString("reason")
+                    .ifEmpty { lastRunNode.optString("message") }
+                    .ifEmpty { lastRunNode.optString("error") }
+                    .ifEmpty { lastRunNode.optString("summary") }
+                    .ifEmpty { obj.optString("lastReason", obj.optString("lastError", "")) }
+                val runSessId = lastRunNode.optString("sessionId")
+                    .ifEmpty { obj.optString("lastSessionId", sessionId) }
+                if (ranAt.isNotEmpty() || rawStatus.isNotEmpty() || summary.isNotEmpty() || runSessId.isNotEmpty()) {
+                    ScheduleLastRunInfo(
+                        ranAt = ranAt,
+                        status = rawStatus,
+                        summary = summary,
+                        sessionId = runSessId,
+                    )
+                } else {
+                    null
+                }
+            }
+            is String -> {
+                val str = lastRunNode.trim()
+                val ranAt = obj.optString("lastRunAt", if (str.contains("T") || str.startsWith("20")) str else "")
+                val statusStr = obj.optString("lastStatus", obj.optString("lastResult", if (ranAt != str) str else "ok"))
+                val summary = obj.optString("lastReason")
+                    .ifEmpty { obj.optString("skipReason") }
+                    .ifEmpty { obj.optString("lastError") }
+                    .ifEmpty { if (ranAt != str && statusStr != str) str else "" }
+                val runSessId = obj.optString("lastSessionId").ifEmpty { sessionId }
+                if (str.isNotEmpty() || ranAt.isNotEmpty() || summary.isNotEmpty()) {
+                    ScheduleLastRunInfo(
+                        ranAt = ranAt,
+                        status = statusStr,
+                        summary = summary,
+                        sessionId = runSessId,
+                    )
+                } else {
+                    null
+                }
+            }
+            else -> {
+                val ranAt = obj.optString("lastRunAt", "")
+                val statusStr = obj.optString("lastStatus", "")
+                val summary = obj.optString("lastReason", obj.optString("skipReason", obj.optString("lastError", "")))
+                val runSessId = obj.optString("lastSessionId", "")
+                if (ranAt.isNotEmpty() || statusStr.isNotEmpty() || summary.isNotEmpty() || runSessId.isNotEmpty()) {
+                    ScheduleLastRunInfo(
+                        ranAt = ranAt,
+                        status = statusStr.ifEmpty { "ok" },
+                        summary = summary,
+                        sessionId = runSessId.ifEmpty { sessionId },
+                    )
+                } else {
+                    null
+                }
+            }
+        }
+
+        return ScheduleItem(
+            id = id,
+            text = text,
+            enabled = enabled,
+            at = at,
+            cron = cron,
+            sessionId = sessionId,
+            newSession = newSession,
+            onlyIfLimitBelow = limitGate,
+            lastRun = lastRun,
+            createdAt = obj.optString("createdAt", ""),
+        )
+    }
+
+    fun fetchSchedules(baseUrl: String, token: String): Result<List<ScheduleItem>> {
+        return requestJson(baseUrl, "/api/schedules", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    obj.optJSONArray("schedules")
+                        ?: obj.optJSONArray("items")
+                        ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            val list = mutableListOf<ScheduleItem>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                parseScheduleObject(item, i)?.let { list.add(it) }
+            }
+            list
+        }
+    }
+
+    fun createSchedule(
+        baseUrl: String,
+        token: String,
+        text: String,
+        at: String? = null,
+        cron: String? = null,
+        enabled: Boolean = true,
+        sessionId: String? = null,
+        newSession: ScheduleNewSessionSpec? = null,
+        onlyIfLimitBelow: ScheduleLimitGate? = null,
+    ): Result<ScheduleItem> {
+        val body = JSONObject()
+            .put("text", text.trim())
+            .put("enabled", enabled)
+        if (!at.isNullOrBlank()) {
+            body.put("at", at.trim())
+        }
+        if (!cron.isNullOrBlank()) {
+            body.put("cron", cron.trim())
+        }
+        if (!sessionId.isNullOrBlank()) {
+            body.put("sessionId", sessionId.trim())
+        } else if (newSession != null) {
+            val nsObj = JSONObject()
+                .put("agent", newSession.agent.trim().ifEmpty { "claude" })
+                .put("cwd", newSession.cwd.trim().ifEmpty { "/home/thanh" })
+            if (newSession.model.isNotBlank()) {
+                nsObj.put("model", newSession.model.trim())
+            }
+            body.put("newSession", nsObj)
+        }
+        if (onlyIfLimitBelow != null && onlyIfLimitBelow.percent > 0) {
+            body.put(
+                "onlyIfLimitBelow",
+                JSONObject()
+                    .put("agent", onlyIfLimitBelow.agent.trim().ifEmpty { "claude" })
+                    .put("percent", onlyIfLimitBelow.percent.coerceIn(1, 100)),
+            )
+        }
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/schedules",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+        ).mapCatching { raw ->
+            val root = JSONObject(raw.ifBlank { "{}" })
+            val obj = root.optJSONObject("schedule") ?: root
+            parseScheduleObject(obj, 0) ?: ScheduleItem(
+                id = obj.optString("id", "sched-${System.currentTimeMillis()}"),
+                text = text.trim(),
+                enabled = enabled,
+                at = at.orEmpty(),
+                cron = cron.orEmpty(),
+                sessionId = sessionId.orEmpty(),
+                newSession = newSession,
+                onlyIfLimitBelow = onlyIfLimitBelow,
+            )
+        }
+    }
+
+    fun updateSchedule(
+        baseUrl: String,
+        token: String,
+        scheduleId: String,
+        text: String? = null,
+        at: String? = null,
+        cron: String? = null,
+        enabled: Boolean? = null,
+        sessionId: String? = null,
+        newSession: ScheduleNewSessionSpec? = null,
+        onlyIfLimitBelow: ScheduleLimitGate? = null,
+        clearLimitGate: Boolean = false,
+    ): Result<ScheduleItem> {
+        val encId = URLEncoder.encode(scheduleId.trim(), "UTF-8")
+        val body = JSONObject()
+        if (text != null) body.put("text", text.trim())
+        if (enabled != null) body.put("enabled", enabled)
+        if (at != null) {
+            if (at.isBlank()) body.put("at", JSONObject.NULL) else body.put("at", at.trim())
+        }
+        if (cron != null) {
+            if (cron.isBlank()) body.put("cron", JSONObject.NULL) else body.put("cron", cron.trim())
+        }
+        if (sessionId != null) {
+            if (sessionId.isBlank()) body.put("sessionId", JSONObject.NULL) else body.put("sessionId", sessionId.trim())
+        }
+        if (newSession != null) {
+            val nsObj = JSONObject()
+                .put("agent", newSession.agent.trim().ifEmpty { "claude" })
+                .put("cwd", newSession.cwd.trim().ifEmpty { "/home/thanh" })
+            if (newSession.model.isNotBlank()) {
+                nsObj.put("model", newSession.model.trim())
+            }
+            body.put("newSession", nsObj)
+        }
+        if (clearLimitGate) {
+            body.put("onlyIfLimitBelow", JSONObject.NULL)
+        } else if (onlyIfLimitBelow != null && onlyIfLimitBelow.percent > 0) {
+            body.put(
+                "onlyIfLimitBelow",
+                JSONObject()
+                    .put("agent", onlyIfLimitBelow.agent.trim().ifEmpty { "claude" })
+                    .put("percent", onlyIfLimitBelow.percent.coerceIn(1, 100)),
+            )
+        }
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/schedules/$encId",
+            token = token,
+            method = "PATCH",
+            bodyObj = body,
+        ).mapCatching { raw ->
+            val root = JSONObject(raw.ifBlank { "{}" })
+            val obj = root.optJSONObject("schedule") ?: root
+            parseScheduleObject(obj, 0) ?: ScheduleItem(
+                id = scheduleId,
+                text = text.orEmpty(),
+                enabled = enabled ?: true,
+                at = at.orEmpty(),
+                cron = cron.orEmpty(),
+                sessionId = sessionId.orEmpty(),
+                newSession = newSession,
+                onlyIfLimitBelow = onlyIfLimitBelow,
+            )
+        }
+    }
+
+    fun deleteSchedule(
+        baseUrl: String,
+        token: String,
+        scheduleId: String,
+    ): Result<Unit> {
+        val encId = URLEncoder.encode(scheduleId.trim(), "UTF-8")
+        val r1 = requestJson(baseUrl, "/api/schedules/$encId", token, method = "DELETE")
+        if (r1.isSuccess) return r1.map { }
+        return requestJson(baseUrl, "/api/schedules?id=$encId", token, method = "DELETE").map { }
+    }
+
+    fun runScheduleNow(
+        baseUrl: String,
+        token: String,
+        scheduleId: String,
+    ): Result<ScheduleRunNowResult> {
+        val encId = URLEncoder.encode(scheduleId.trim(), "UTF-8")
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/schedules/$encId/run",
+            token = token,
+            method = "POST",
+            bodyObj = JSONObject(),
+            readTimeoutMs = 30000,
+        ).mapCatching { raw ->
+            val root = JSONObject(raw.ifBlank { "{}" })
+            val ok = root.optBoolean("ok", true)
+            val schedObj = root.optJSONObject("schedule")
+            val parsedSched = schedObj?.let { parseScheduleObject(it) }
+            val sessionId = root.optString("sessionId")
+                .ifEmpty { root.optJSONObject("lastRun")?.optString("sessionId").orEmpty() }
+                .ifEmpty { root.optJSONObject("result")?.optString("sessionId").orEmpty() }
+                .ifEmpty { parsedSched?.lastRun?.sessionId.orEmpty() }
+                .ifEmpty { parsedSched?.sessionId.orEmpty() }
+            val msg = root.optString("message")
+                .ifEmpty { root.optString("reason") }
+                .ifEmpty { root.optJSONObject("lastRun")?.optString("reason").orEmpty() }
+            ScheduleRunNowResult(
+                ok = ok,
+                sessionId = sessionId,
+                schedule = parsedSched,
+                message = msg,
+            )
         }
     }
 }

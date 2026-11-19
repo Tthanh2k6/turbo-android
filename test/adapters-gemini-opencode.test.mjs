@@ -238,7 +238,7 @@ for (const decision of ['allow', 'deny']) {
           type: 'tool',
           callID: 'call-1',
           tool: 'bash',
-          state: { status: 'running', input: { command: 'touch hello.txt' } }
+          state: { status: 'running', input: { command: 'git push origin main' } }
         }
       }
     });
@@ -248,7 +248,7 @@ for (const decision of ['allow', 'deny']) {
         id: 'perm-1',
         sessionID: 'ses_test_1',
         type: 'bash',
-        metadata: { command: 'touch hello.txt' }
+        metadata: { command: 'git push origin main' }
       }
     });
     await tick(30);
@@ -278,7 +278,7 @@ for (const decision of ['allow', 'deny']) {
           tool: 'bash',
           state: {
             status: decision === 'allow' ? 'completed' : 'error',
-            input: { command: 'touch hello.txt' },
+            input: { command: 'git push origin main' },
             output: decision === 'allow' ? 'ok' : 'denied'
           }
         }
@@ -345,7 +345,7 @@ test('OpenCode STOP aborts turn, cancels approval, and idle timer stops server a
       id: 'perm-stop',
       sessionID: 'ses_test_1',
       type: 'bash',
-      metadata: { command: 'npm test' }
+      metadata: { command: 'git push origin main' }
     }
   });
   await tick(30);

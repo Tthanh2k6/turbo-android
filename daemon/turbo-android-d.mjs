@@ -2,6 +2,8 @@
 import { createV2, sessionSummary } from './v2.mjs';
 import { createV3 } from './v3.mjs';
 import { createV4 } from './v4.mjs';
+import { createV5 } from './v5.mjs';
+import { normalizeClaudeResultCosts } from './adapters/claude.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
@@ -198,6 +200,7 @@ export function createDaemon(options = {}) {
           }
         }
 
+        if (session.agent === 'claude') session.claudeCostCumulative = normalizeClaudeResultCosts(session.events);
         sessions.set(id, session);
       }
     } catch (err) {
@@ -231,6 +234,7 @@ export function createDaemon(options = {}) {
       session.state = event.state;
     }
     v4?.notify(session, event);
+    v5?.notify(session, event);
 
     const sseChunk = formatSseEvent(event);
     for (const res of session.subscribers) {
@@ -396,8 +400,85 @@ export function createDaemon(options = {}) {
   const v3 = createV3({ options, v2, sessionsDir, readBody: readJsonBody, sendJson, auditLog });
   const v4 = createV4({ options, v2, sessions, readBody: readJsonBody, sendJson });
 
+  async function startSessionTurn(session, text) {
+    if (session.agent === 'gemini') {
+      const msg = 'Gemini CLI đã ngừng cho tài khoản cá nhân, hãy mở phiên mới với Antigravity';
+      emitEvent(session, { type: 'error', message: msg });
+      throw Object.assign(new Error(msg), { status: 400 });
+    }
+    if (!adapters[session.agent]) {
+      throw Object.assign(new Error('Unsupported agent'), { status: 400 });
+    }
+    if (session.agent !== 'claude' && ['running', 'stopping'].includes(session.state)) {
+      throw Object.assign(new Error(`${session.agent} is busy; stop or wait for the current turn`), { status: 409 });
+    }
+    if (session.preparing) {
+      throw Object.assign(new Error('Session is preparing a turn'), { status: 409 });
+    }
+    session.preparing = true;
+    const epoch = session.turnEpoch || 0;
+    try { await v2.prepareSession(); } finally { session.preparing = false; }
+    if (session.deleted) {
+      throw Object.assign(new Error('Session was deleted'), { status: 404 });
+    }
+    if ((session.turnEpoch || 0) !== epoch) {
+      throw Object.assign(new Error('Turn was stopped during preparation'), { status: 409 });
+    }
+
+    if (session.title === 'Phiên mới') {
+      session.title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 60).join('');
+      saveSessionMeta(session);
+    }
+
+    const userEv = emitEvent(session, {
+      type: 'user_text',
+      text
+    });
+
+    const runningDetail = {
+      claude: 'Đang chạy Claude Code...',
+      codex: 'Đang chạy Codex...',
+      agy: 'Đang chạy Antigravity...',
+      opencode: 'Đang chạy OpenCode...'
+    }[session.agent] || `Đang chạy ${session.agent}...`;
+
+    emitEvent(session, {
+      type: 'status',
+      state: 'running',
+      detail: runningDetail
+    });
+
+    try {
+      Promise.resolve(adapters[session.agent].send(session, text)).catch(err => {
+        emitEvent(session, { type: 'error', message: err.message });
+        emitEvent(session, { type: 'status', state: 'error' });
+      });
+    } catch (err) {
+      emitEvent(session, { type: 'error', message: err.message });
+      emitEvent(session, { type: 'status', state: 'error' });
+    }
+    return userEv;
+  }
+
+  const v5 = createV5({
+    options,
+    v2,
+    v4,
+    sessions,
+    sessionsDir,
+    readBody: readJsonBody,
+    sendJson,
+    auditLog,
+    emitEvent,
+    saveSessionMeta,
+    startSessionTurn
+  });
+
   const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
+    beforeFileEdit: v5.beforeFileEdit, afterFileEdit: v5.afterFileEdit,
+    beforeCodexFileChange: v5.beforeCodexFileChange, afterCodexFileChange: v5.afterCodexFileChange,
+    flushSessionEdits: v5.flushSessionEdits,
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)),
     adapterConfig: v2.adapterConfig,
     opencodeTurnTimeoutMs: options.opencodeTurnTimeoutMs,
@@ -409,7 +490,19 @@ export function createDaemon(options = {}) {
     opencode: createOpenCodeAdapter(adapterContext)
   };
 
+  const attachedUpgradeServers = new WeakSet();
+  function handleUpgrade(req, socket, head) {
+    return v5.handleUpgrade(req, socket, head, { appToken, mcpToken });
+  }
+
   async function handleRequest(req, res) {
+    const srv = req.socket?.server;
+    if (srv && !attachedUpgradeServers.has(srv)) {
+      attachedUpgradeServers.add(srv);
+      if (!srv.listeners('upgrade').includes(handleUpgrade)) {
+        srv.on('upgrade', handleUpgrade);
+      }
+    }
     const authHeader = String(req.headers.authorization || '');
     const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = url.pathname;
@@ -432,6 +525,7 @@ export function createDaemon(options = {}) {
       if (await v2.handle(req, res, url)) return;
       if (await v3.handle(req, res, url)) return;
       if (await v4.handle(req, res, url)) return;
+      if (await v5.handle(req, res, url)) return;
 
       if (method === 'GET' && pathname === '/api/audit/verify') {
         sendJson(res, 200, auditLog.verifyAuditChain());
@@ -501,57 +595,7 @@ export function createDaemon(options = {}) {
           return;
         }
 
-        if (session.agent === 'gemini') {
-          const msg = 'Gemini CLI đã ngừng cho tài khoản cá nhân, hãy mở phiên mới với Antigravity';
-          emitEvent(session, { type: 'error', message: msg });
-          sendJson(res, 400, { error: msg });
-          return;
-        }
-        if (!adapters[session.agent]) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
-        if (session.agent !== 'claude' && ['running', 'stopping'].includes(session.state)) {
-          sendJson(res, 409, { error: `${session.agent} is busy; stop or wait for the current turn` }); return;
-        }
-
-        if (session.preparing) { sendJson(res, 409, { error: 'Session is preparing a turn' }); return; }
-        session.preparing = true;
-        const epoch = session.turnEpoch || 0;
-        try { await v2.prepareSession(); } finally { session.preparing = false; }
-        if (session.deleted) { sendJson(res, 404, { error: 'Session was deleted' }); return; }
-        if ((session.turnEpoch || 0) !== epoch) { sendJson(res, 409, { error: 'Turn was stopped during preparation' }); return; }
-
-        if (session.title === 'Phiên mới') {
-          session.title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 60).join('');
-          saveSessionMeta(session);
-        }
-
-        const userEv = emitEvent(session, {
-          type: 'user_text',
-          text
-        });
-
-        const runningDetail = {
-          claude: 'Đang chạy Claude Code...',
-          codex: 'Đang chạy Codex...',
-          agy: 'Đang chạy Antigravity...',
-          opencode: 'Đang chạy OpenCode...'
-        }[session.agent] || `Đang chạy ${session.agent}...`;
-
-        emitEvent(session, {
-          type: 'status',
-          state: 'running',
-          detail: runningDetail
-        });
-
-        try {
-          Promise.resolve(adapters[session.agent].send(session, text)).catch(err => {
-            emitEvent(session, { type: 'error', message: err.message });
-            emitEvent(session, { type: 'status', state: 'error' });
-          });
-        } catch (err) {
-          emitEvent(session, { type: 'error', message: err.message });
-          emitEvent(session, { type: 'status', state: 'error' });
-        }
-
+        const userEv = await startSessionTurn(session, text);
         sendJson(res, 202, { ok: true, seq: userEv.seq });
         return;
       }
@@ -754,9 +798,12 @@ export function createDaemon(options = {}) {
     sessions,
     pendingApprovals,
     handleRequest,
+    handleUpgrade,
     emitEvent,
     loadSessionsFromDisk,
-    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); }
+    v5,
+    tickSchedules: (now) => v5.tick(now),
+    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); v5.shutdown(); }
   };
 }
 
@@ -767,6 +814,7 @@ export function startDaemonServer(options = {}) {
   const server = http.createServer((req, res) => {
     daemon.handleRequest(req, res);
   });
+  server.on('upgrade', daemon.handleUpgrade);
   server.on('close', () => daemon.shutdown());
 
   return new Promise((resolve, reject) => {

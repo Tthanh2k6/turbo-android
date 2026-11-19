@@ -9,6 +9,42 @@ function contextOf(obj) {
   return used > 0 && windows.length ? { contextTokens: used, contextWindow: Math.max(...windows) } : {};
 }
 
+// Context in use right now = the prompt of the latest API call (input + cache read + cache write).
+// result.usage adds up every call of the turn, so it overstates the context many times over.
+export function contextFromAssistant(obj) {
+  const u = obj?.message?.usage;
+  if (!u) return undefined;
+  const used = Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0);
+  return used > 0 ? used : undefined;
+}
+
+// Claude Code's total_cost_usd is the running total of the whole conversation (a resumed
+// conversation carries the cost it had on the laptop). Turn it into the cost of this turn.
+// Returns null when the turn's share cannot be known (first turn seen of an imported conversation).
+export function turnCostFrom(cumulative, previous) {
+  const cum = Number(cumulative);
+  if (!Number.isFinite(cum) || cum < 0) return null;
+  if (Number.isFinite(previous) && previous >= 0) return cum >= previous ? Math.round((cum - previous) * 1e6) / 1e6 : cum;
+  return cum < 5 ? cum : null;
+}
+
+// Older records stored the running total as costUsd. Rewrite them in place to per-turn costs.
+export function normalizeClaudeResultCosts(rows) {
+  let previous;
+  for (const row of rows) {
+    if (row?.type !== 'result') continue;
+    if (row.costCumulative === undefined) {
+      const cum = Number(row.costUsd);
+      if (!Number.isFinite(cum)) continue;
+      row.costCumulative = cum;
+      row.costUsd = turnCostFrom(cum, previous);
+      if (row.contextWindow && row.contextTokens > row.contextWindow) delete row.contextTokens;
+    }
+    previous = Number(row.costCumulative);
+  }
+  return previous;
+}
+
 export function extractToolResultInfo(block) {
   const toolUseId = String(block.tool_use_id || block.toolUseId || '');
   const ok = !block.is_error;
@@ -115,6 +151,7 @@ export function mapClaudeStreamLine(lineOrObj) {
     }
 
     case 'assistant': {
+      const contextNow = contextFromAssistant(obj);
       const content = obj.message?.content;
       if (typeof content === 'string' && content) {
         events.push({
@@ -145,7 +182,7 @@ export function mapClaudeStreamLine(lineOrObj) {
           }
         }
       }
-      return { events, claudeSessionId };
+      return { events, claudeSessionId, contextNow };
     }
 
     case 'user': {
@@ -165,6 +202,7 @@ export function mapClaudeStreamLine(lineOrObj) {
       events.push({
         type: 'result',
         costUsd: Number(obj.total_cost_usd ?? obj.cost_usd ?? obj.costUsd ?? 0),
+        costCumulative: Number(obj.total_cost_usd ?? obj.cost_usd ?? obj.costUsd ?? 0),
         durationMs: Number(obj.duration_ms ?? obj.durationMs ?? 0),
         numTurns: Number(obj.num_turns ?? obj.numTurns ?? 1),
         inputTokens: Number(usage.input_tokens ?? obj.inputTokens ?? 0),
@@ -299,6 +337,7 @@ export function createClaudeAdapter(ctx) {
     const policy = evaluatePolicy(toolName, input, { cwd: session.cwd });
 
     if (policy.decision === 'allow') {
+      await ctx.beforeFileEdit?.(session, { tool: toolName, input });
       markRecentlyApproved(session.id, toolName, input);
       writeToClaudeStdin(
         session,
@@ -328,6 +367,7 @@ export function createClaudeAdapter(ctx) {
     });
 
     if (resolution.decision === 'allow') {
+      await ctx.beforeFileEdit?.(session, { tool: toolName, input });
       writeToClaudeStdin(
         session,
         buildControlResponse(requestId, 'allow', { updatedInput: input })
@@ -381,6 +421,7 @@ export function createClaudeAdapter(ctx) {
     const spawnedAt = Date.now();
     let stderrBuf = '';
     const nativeTools = new Map();
+    let pendingFileChange = null;
 
     const rl = readline.createInterface({
       input: child.stdout,
@@ -390,6 +431,18 @@ export function createClaudeAdapter(ctx) {
     rl.on('line', (line) => {
       const mapped = mapClaudeStreamLine(line);
       if (mapped.empty) return;
+      if (mapped.contextNow) session.claudeContextNow = mapped.contextNow;
+      for (const ev of mapped.events || []) {
+        if (ev.type !== 'result') continue;
+        if (session.claudeCostCumulative === undefined) {
+          session.claudeCostCumulative = normalizeClaudeResultCosts((session.events || []).filter(e => e.type === 'result').map(e => ({ ...e })));
+        }
+        ev.costUsd = turnCostFrom(ev.costCumulative, session.claudeCostCumulative);
+        session.claudeCostCumulative = ev.costCumulative;
+        if (session.claudeContextNow) ev.contextTokens = session.claudeContextNow;
+        else delete ev.contextTokens;
+        session.claudeContextNow = undefined;
+      }
 
       if (mapped.claudeSessionId && mapped.claudeSessionId !== session.claudeSessionId) {
         session.claudeSessionId = mapped.claudeSessionId;
@@ -406,33 +459,52 @@ export function createClaudeAdapter(ctx) {
         return;
       }
 
-      for (const ev of mapped.events) {
-        // A turn the owner stopped ends with is_error=true from Claude Code; that is not an error to show.
-        if (ev.type === 'error' && session.state === 'stopping') continue;
-        if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
-          nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
-        } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {
-          auditLog.append({ type: 'tool_executed', session: session.id,
-            ...nativeTools.get(ev.toolUseId), decision: ev.ok ? 'allow' : 'error', by: 'agent' });
-          nativeTools.delete(ev.toolUseId);
+      const emitMappedEvents = () => {
+        for (const ev of mapped.events) {
+          // A turn the owner stopped ends with is_error=true from Claude Code; that is not an error to show.
+          if (ev.type === 'error' && session.state === 'stopping') continue;
+          if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
+            nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
+          } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {
+            auditLog.append({ type: 'tool_executed', session: session.id,
+              ...nativeTools.get(ev.toolUseId), decision: ev.ok ? 'allow' : 'error', by: 'agent' });
+            nativeTools.delete(ev.toolUseId);
+          }
+          emitEvent(session, ev);
+          if (ev.type === 'tool_use') {
+            ctx.beforeFileEdit?.(session, ev);
+          } else if (ev.type === 'tool_result') {
+            const fc = ctx.afterFileEdit?.(session, ev);
+            if (fc) {
+              pendingFileChange = fc;
+              fc.finally(() => {
+                if (pendingFileChange === fc) pendingFileChange = null;
+              });
+            }
+          }
         }
-        emitEvent(session, ev);
-      }
 
-      if (mapped.controlRequest) {
-        handleControlRequest(session, mapped.controlRequest).catch((err) => {
-          process.stderr.write(
-            `[turbo-android-d] control_request error: ${err?.stack || err}\n`
-          );
-        });
-      }
+        if (mapped.controlRequest) {
+          handleControlRequest(session, mapped.controlRequest).catch((err) => {
+            process.stderr.write(
+              `[turbo-android-d] control_request error: ${err?.stack || err}\n`
+            );
+          });
+        }
 
-      if (mapped.isResult) {
-        emitEvent(session, {
-          type: 'status',
-          state: 'idle',
-          detail: 'Hoàn tất'
-        });
+        if (mapped.isResult) {
+          emitEvent(session, {
+            type: 'status',
+            state: 'idle',
+            detail: 'Hoàn tất'
+          });
+        }
+      };
+
+      if (mapped.isResult && pendingFileChange) {
+        pendingFileChange.finally(emitMappedEvents);
+      } else {
+        emitMappedEvents();
       }
     });
 

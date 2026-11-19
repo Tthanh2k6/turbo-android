@@ -384,3 +384,18 @@ Quota available`;
   assert.equal(limits[1].resetsAt, new Date(now + 96 * 60000).toISOString());
   assert.equal(limits[2].resetsAt, null);
 });
+
+test('Claude running total becomes per-turn cost; live context comes from the last API call', async () => {
+  const { turnCostFrom, normalizeClaudeResultCosts, mapClaudeStreamLine } = await import('../daemon/adapters/claude.mjs');
+  assert.equal(turnCostFrom(358.738, 358.428), 0.31);
+  assert.equal(turnCostFrom(0.4, undefined), 0.4);
+  assert.equal(turnCostFrom(356.04, undefined), null);
+  assert.equal(turnCostFrom(0.2, 3), 0.2);
+  const rows = [{ type: 'result', costUsd: 356.042, contextTokens: 2130000, contextWindow: 1000000 }, { type: 'user_text' }, { type: 'result', costUsd: 357.68 }];
+  assert.equal(normalizeClaudeResultCosts(rows), 357.68);
+  assert.equal(rows[0].costUsd, null);
+  assert.equal(rows[0].contextTokens, undefined);
+  assert.equal(rows[2].costUsd, 1.638);
+  const mapped = mapClaudeStreamLine(JSON.stringify({ type: 'assistant', message: { content: [{ type: 'text', text: 'hi' }], usage: { input_tokens: 6, cache_read_input_tokens: 210000, cache_creation_input_tokens: 1500, output_tokens: 400 } } }));
+  assert.equal(mapped.contextNow, 211506);
+});

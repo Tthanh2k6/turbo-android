@@ -81,6 +81,7 @@ fun CommandPalette(
     onRunGitFetch: () -> Unit,
     onOpenTerminalAtProject: (cwd: String) -> Unit,
     onCreateNewChatSession: () -> Unit,
+    onOpenPreview: (port: Int, path: String) -> Unit = { port, _ -> onNavigateScreen("preview") },
     onDismiss: () -> Unit,
 ) {
     val focusRequester = remember { FocusRequester() }
@@ -233,8 +234,56 @@ fun CommandPalette(
                     onNavigateScreen("usage")
                 },
             ),
+            PaletteEntry(
+                id = "cmd-open-preview",
+                category = "command",
+                categoryBadge = "XEM TRƯỚC",
+                title = "Đi tới Xem trước Web (Live Preview)",
+                subtitle = "xem trước · Android WebView /api/preview/:port/* · 390/820/Full",
+                icon = Ic.EYE,
+                tint = CodexGreen,
+                action = {
+                    onDismiss()
+                    onNavigateScreen("preview")
+                },
+            ),
+            PaletteEntry(
+                id = "cmd-open-schedules",
+                category = "command",
+                categoryBadge = "LỊCH CHẠY",
+                title = "Đi tới Lịch chạy tự động (Schedules)",
+                subtitle = "lịch chạy · Hẹn giờ, Mỗi đêm 02:00, Khi hạn mức reset",
+                icon = Ic.CLOCK,
+                tint = ClaudeAmber,
+                action = {
+                    onDismiss()
+                    onJumpToSettingsSection("schedules")
+                },
+            ),
         )
         list.addAll(commands)
+
+        val portDigits = Regex("""(?:localhost:|127\.0\.0\.1:|:|^)(\d{2,5})(?:/([^\s]*))?""").find(q)
+        val parsedPort = portDigits?.groupValues?.getOrNull(1)?.toIntOrNull()
+        if (parsedPort != null && parsedPort in 1..65535 && parsedPort !in setOf(8765, 9222, 9224)) {
+            val subPath = "/" + portDigits.groupValues.getOrNull(2).orEmpty().trimStart('/')
+            list.add(
+                0,
+                PaletteEntry(
+                    id = "cmd-preview-port-$parsedPort",
+                    category = "command",
+                    categoryBadge = "XEM TRƯỚC",
+                    title = "Xem trước cổng :$parsedPort$subPath trong ứng dụng",
+                    subtitle = "/api/preview/$parsedPort$subPath · Mở trang Xem trước Web",
+                    icon = Ic.EYE,
+                    tint = CodexGreen,
+                    action = {
+                        onDismiss()
+                        onOpenPreview(parsedPort, subPath)
+                    },
+                ),
+            )
+        }
 
         // 2. Tệp trong dự án (Files)
         fileHits.forEach { hit ->

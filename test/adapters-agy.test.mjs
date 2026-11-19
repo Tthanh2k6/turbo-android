@@ -167,7 +167,7 @@ rl.on('line', async (raw) => {
         toolCallId: 'call_cmd_1',
         name: 'run_command',
         kind: 'execute',
-        args: { CommandLine: 'touch hello.txt' }
+        args: { CommandLine: 'git push origin main' }
       });
       const allowed = perm?.outcome?.optionId === 'opt_allow_once' || perm?.outcome?.optionId === 'opt_allow_always';
       send({
@@ -179,7 +179,7 @@ rl.on('line', async (raw) => {
             toolCallId: 'call_cmd_1',
             name: 'run_command',
             kind: 'execute',
-            args: { CommandLine: 'touch hello.txt' },
+            args: { CommandLine: 'git push origin main' },
             status: 'in_progress'
           }
         }
@@ -193,7 +193,7 @@ rl.on('line', async (raw) => {
             toolCallId: 'call_cmd_1',
             name: 'run_command',
             kind: 'execute',
-            args: { CommandLine: 'touch hello.txt' },
+            args: { CommandLine: 'git push origin main' },
             status: allowed ? 'completed' : 'failed',
             content: [{ type: 'text', text: allowed ? 'cmd ok' : 'cmd rejected' }]
           }
@@ -552,7 +552,7 @@ for (const decision of ['allow', 'deny']) {
 
     const approval = f.s.events.find((e) => e.type === 'approval_request');
     assert.equal(approval.tool, 'Bash');
-    assert.equal(approval.input.command, 'touch hello.txt');
+    assert.equal(approval.input.command, 'git push origin main');
 
     const apprRes = await f.request(`/api/approvals/${approval.approvalId}`, { decision });
     assert.equal(apprRes.status, 200);

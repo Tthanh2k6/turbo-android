@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnAsThanh, stopProcess, THANH_HOME, findBinaryInPath } from './adapters/base.mjs';
 import { getCachedAgyModels } from './adapters/agy.mjs';
+import { PERMISSION_MODES } from './agent-policy.mjs';
 import { createJobs } from './jobs.mjs';
 import { userFileOperation } from './user-files.mjs';
 import { AGENT_IDS, BUILTIN_ANDROID, validateServer, mergedServers, writeAdapterConfig, testMcpServer } from './mcp-registry.mjs';
@@ -41,7 +42,8 @@ function writeJson(file, value) {
   fs.renameSync(temp, file);
 }
 export function sessionSummary(s) {
-  return { id: s.id, agent: s.agent, title: s.title, cwd: s.cwd, model: s.model || '', state: s.state,
+  return { id: s.id, agent: s.agent, title: s.title, cwd: s.cwd, model: s.model || '',
+    permissionMode: s.permissionMode ?? null, state: s.state,
     pinned: Boolean(s.pinned), createdAt: s.createdAt, updatedAt: s.updatedAt || s.createdAt, messageCount: s.messageCount || 0 };
 }
 export const sortSessions = (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
@@ -62,7 +64,28 @@ export function createV2(ctx) {
     { path: path.join(home, '.gemini/antigravity-cli/plugins'), agent: 'agy', readOnly: true },
     { path: path.join(home, '.turbo-android/skills'), agent: 'all' }
   ];
-  let settings = { approvalLevel: 'easy', browserEnabled: false, defaultAgent: 'claude', defaultCwd: home, notifyOnDone: true, ...readJson(settingsPath, {}) };
+  const rawSettings = readJson(settingsPath, {});
+  const initialPermissionMode = PERMISSION_MODES.includes(rawSettings.permissionMode)
+    ? rawSettings.permissionMode
+    : rawSettings.approvalLevel === 'strict'
+      ? 'manual'
+      : 'auto';
+  const initialApprovalLevel = ['easy', 'strict'].includes(rawSettings.approvalLevel)
+    ? rawSettings.approvalLevel
+    : initialPermissionMode === 'manual'
+      ? 'strict'
+      : 'easy';
+  let settings = {
+    approvalLevel: 'easy',
+    permissionMode: 'auto',
+    browserEnabled: false,
+    defaultAgent: 'claude',
+    defaultCwd: home,
+    notifyOnDone: true,
+    ...rawSettings,
+    approvalLevel: initialApprovalLevel,
+    permissionMode: initialPermissionMode
+  };
   let projects = readJson(projectsPath, {});
   let agentSettings = readJson(agentPath, {});
   let agentsCache, agentsUntil = 0;
@@ -186,8 +209,15 @@ export function createV2(ctx) {
         for (const key of Object.keys(body)) {
           if (!Object.hasOwn(next, key)) throw bad(`Unknown setting ${key}`);
           if (['browserEnabled', 'notifyOnDone'].includes(key)) next[key] = boolean(body[key], key);
-          else if (key === 'approvalLevel') { if (!['easy', 'strict'].includes(body[key])) throw bad('Invalid approvalLevel'); next[key] = body[key]; }
-          else if (key === 'defaultAgent') { if (!AGENT_IDS.includes(body[key])) throw bad('Invalid defaultAgent'); next[key] = body[key]; }
+          else if (key === 'permissionMode') {
+            if (!PERMISSION_MODES.includes(body[key])) throw bad('Invalid permissionMode');
+            next.permissionMode = body[key];
+            if (!Object.hasOwn(body, 'approvalLevel')) next.approvalLevel = body[key] === 'manual' ? 'strict' : 'easy';
+          } else if (key === 'approvalLevel') {
+            if (!['easy', 'strict'].includes(body[key])) throw bad('Invalid approvalLevel');
+            next.approvalLevel = body[key];
+            if (!Object.hasOwn(body, 'permissionMode')) next.permissionMode = body[key] === 'strict' ? 'manual' : 'auto';
+          } else if (key === 'defaultAgent') { if (!AGENT_IDS.includes(body[key])) throw bad('Invalid defaultAgent'); next[key] = body[key]; }
           else if (key === 'defaultCwd') next[key] = await checkDirectory(body[key]);
         }
         writeJson(settingsPath, next); settings = next; return reply(settings);
@@ -224,7 +254,17 @@ export function createV2(ctx) {
         const body = await readBody(req);
         const title = body.title === undefined ? s.title : string(body.title, 'title', 200);
         const pinned = body.pinned === undefined ? Boolean(s.pinned) : boolean(body.pinned, 'pinned');
-        Object.assign(s, { title, pinned, updatedAt: new Date().toISOString() });
+        let permissionMode = s.permissionMode ?? null;
+        if (Object.hasOwn(body, 'permissionMode')) {
+          if (body.permissionMode === null || body.permissionMode === '' || body.permissionMode === 'default') {
+            permissionMode = null;
+          } else if (PERMISSION_MODES.includes(body.permissionMode)) {
+            permissionMode = body.permissionMode;
+          } else {
+            throw bad('Invalid permissionMode');
+          }
+        }
+        Object.assign(s, { title, pinned, permissionMode, updatedAt: new Date().toISOString() });
         ctx.saveSessionMeta(s); return reply(sessionSummary(s));
       }
       ctx.stopSession(s);

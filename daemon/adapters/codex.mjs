@@ -120,13 +120,17 @@ export function createCodexAdapter(ctx) {
   function complete(s, st, usage = {}, error) {
     if (st.finished || st.stopped) return;
     st.finished = true; st.busy = false;
-    emit(s, { type: 'result', costUsd: 0, durationMs: Date.now() - st.startedAt, numTurns: 1,
-      inputTokens: usage.inputTokens ?? usage.input_tokens ?? 0,
-      outputTokens: usage.outputTokens ?? usage.output_tokens ?? 0,
-      cachedInputTokens: usage.cachedInputTokens ?? usage.cached_input_tokens ?? 0 });
-    if (error) fail(s, st, error);
-    else emit(s, { type: 'status', state: 'idle', detail: 'Hoàn tất' });
-    ctx.cancelSessionApprovals(s.id, 'Lượt Codex đã kết thúc');
+    const finish = () => {
+      emit(s, { type: 'result', costUsd: 0, durationMs: Date.now() - st.startedAt, numTurns: 1,
+        inputTokens: usage.inputTokens ?? usage.input_tokens ?? 0,
+        outputTokens: usage.outputTokens ?? usage.output_tokens ?? 0,
+        cachedInputTokens: usage.cachedInputTokens ?? usage.cached_input_tokens ?? 0 });
+      if (error) fail(s, st, error);
+      else emit(s, { type: 'status', state: 'idle', detail: 'Hoàn tất' });
+      ctx.cancelSessionApprovals(s.id, 'Lượt Codex đã kết thúc');
+    };
+    if (st.pendingFileChange) st.pendingFileChange.finally(finish);
+    else finish();
   }
   function line(s, st, raw) {
     if (st.stopped || st.closed) return;
@@ -158,9 +162,22 @@ export function createCodexAdapter(ctx) {
     if (['item/started', 'item/completed', 'item.started', 'item.completed'].includes(method) && p.item) {
       st.items.set(p.item.id, p.item);
       const done = method.endsWith('completed');
+      const isFileChange = ['fileChange', 'file_change'].includes(p.item.type);
       for (const ev of mapCodexItem(p.item, done)) {
         emit(s, ev);
-        if (ev.type === 'tool_result' && !toolInfo(p.item)?.tool.startsWith('mcp__android__')) ctx.auditLog.append({ type: 'tool_executed', session: s.id, tool: toolInfo(p.item)?.tool, decision: ev.ok ? 'allow' : 'error', by: 'agent' });
+        if (ev.type === 'tool_use' && isFileChange) {
+          ctx.beforeCodexFileChange?.(s, p.item);
+        }
+        if (ev.type === 'tool_result') {
+          if (!toolInfo(p.item)?.tool.startsWith('mcp__android__')) ctx.auditLog.append({ type: 'tool_executed', session: s.id, tool: toolInfo(p.item)?.tool, decision: ev.ok ? 'allow' : 'error', by: 'agent' });
+          if (isFileChange && ev.ok) {
+            const fc = ctx.afterCodexFileChange?.(s, p.item, ev.ok);
+            if (fc) {
+              st.pendingFileChange = fc;
+              fc.finally(() => { if (st.pendingFileChange === fc) st.pendingFileChange = null; });
+            }
+          }
+        }
       }
     }
     if (method === 'turn/completed') complete(s, st, st.usage, p.turn?.error || (p.turn?.status === 'failed' ? { message: 'Lượt Codex thất bại' } : null));

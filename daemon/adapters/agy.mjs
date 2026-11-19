@@ -248,6 +248,7 @@ export function createAgyAdapter(ctx) {
     const rawTc = { ...(st.toolCalls.get(p.toolCall?.toolCallId) || {}), ...(p.toolCall || {}) };
     if (rawTc.toolCallId) st.toolCalls.set(rawTc.toolCallId, rawTc);
     const info = normalizeAgyToolCall(rawTc);
+    ctx.beforeFileEdit?.(s, { toolUseId: String(rawTc.toolCallId || ''), tool: info.tool, input: info.input });
     const policy = evaluatePolicy(info.tool, info.input, { cwd: s.cwd });
 
     if (policy.decision === 'allow') {
@@ -339,6 +340,7 @@ export function createAgyAdapter(ctx) {
           input: info.input,
           summary: summarizeToolUse(info.tool, info.input)
         });
+        ctx.beforeFileEdit?.(s, { toolUseId: id, tool: info.tool, input: info.input });
       }
       return;
     }
@@ -357,6 +359,7 @@ export function createAgyAdapter(ctx) {
           input: info.input,
           summary: summarizeToolUse(info.tool, info.input)
         });
+        ctx.beforeFileEdit?.(s, { toolUseId: id, tool: info.tool, input: info.input });
       }
       const status = String(u.status || 'completed').toLowerCase();
       if (status === 'in_progress' || status === 'pending') return;
@@ -366,6 +369,10 @@ export function createAgyAdapter(ctx) {
       const ok = !u.error && !['failed', 'error', 'cancelled', 'rejected', 'declined'].includes(status);
       const { text, hasImage } = extractToolUpdateOutput(merged);
       emit(s, { type: 'tool_result', toolUseId: id, ok, text, hasImage });
+      if (ok) {
+        const fc = ctx.afterFileEdit?.(s, { toolUseId: id, ok });
+        if (fc) st.pendingFileChange = fc;
+      }
       if (!info.tool.startsWith('mcp__android__')) {
         ctx.auditLog.append({
           type: 'tool_executed',
@@ -600,6 +607,7 @@ export function createAgyAdapter(ctx) {
         sessionId: s.vendorSessionIds.agy,
         prompt
       }, 0);
+      if (st.pendingFileChange) await st.pendingFileChange;
       if (st.stopped || st.failed) return;
 
       st.finished = true;
