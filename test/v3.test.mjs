@@ -361,3 +361,26 @@ test('Claude rate_limit_event windows become usage limits with percent and reset
   assert.equal(result.events[0].contextTokens, 156);
   assert.equal(result.events[0].contextWindow, 1000000);
 });
+
+test('agy /usage screen text becomes per-group 5h and weekly limits', async () => {
+  const { agyLimitsFrom } = await import('../daemon/v3-usage.mjs');
+  const now = Date.parse('2026-11-19T05:00:00Z');
+  const screen = `Models & Quota
+  Account: someone
+GEMINI MODELS
+  Models within this group: Gemini 4 Neon
+  Weekly Limit Remaining
+[████░░] 85.97%
+Refreshes in 138h 52m
+  Five Hour Limit Remaining
+[████░░] 82.01%
+Refreshes in 1h 36m
+CLAUDE AND GPT MODELS
+  Models within this group: Claude Opus 5.5
+[██████] 100.00%
+Quota available`;
+  const limits = agyLimitsFrom(screen, now);
+  assert.deepEqual(limits.map(l => [l.label, l.usedPercent]), [['Gemini · 7 ngày', 14.03], ['Gemini · 5 giờ', 17.99], ['Claude + GPT · hạn mức', 0]]);
+  assert.equal(limits[1].resetsAt, new Date(now + 96 * 60000).toISOString());
+  assert.equal(limits[2].resetsAt, null);
+});

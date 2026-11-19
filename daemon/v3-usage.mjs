@@ -156,3 +156,35 @@ export async function turboUsage(sessionsDir, range, now) {
   }
   return [...grouped].map(([agent, events]) => usageCard(`turbo-android:${agent}`, 'turbo-android session JSONL', events, range, now, 'Daemon records only; overlaps vendor totals. UTC days.'));
 }
+
+// Text of agy's interactive "/usage" screen (ANSI already stripped) -> limits in the app's shape.
+// Groups ("GEMINI MODELS", "CLAUDE AND GPT MODELS") each have "Weekly Limit Remaining" and
+// "Five Hour Limit Remaining" bars ("[███░░] 85.97%" + "Refreshes in 138h 52m"), or a single bar
+// with "Quota available" when nothing is used yet.
+export function agyLimitsFrom(text = '', now = Date.now()) {
+  const lines = String(text).split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+  const limits = []; let group = '', windowLabel = '', pending = null;
+  const groupName = g => /GEMINI/i.test(g) ? 'Gemini' : /CLAUDE|GPT/i.test(g) ? 'Claude + GPT' : g;
+  const flush = () => { if (pending) { limits.push(pending); pending = null; } };
+  for (const line of lines) {
+    if (/^[A-Z][A-Z +&]+MODELS$/.test(line)) { flush(); group = groupName(line); windowLabel = ''; continue; }
+    if (/Weekly Limit Remaining/i.test(line)) { flush(); windowLabel = '7 ngày'; continue; }
+    if (/Five Hour Limit Remaining/i.test(line)) { flush(); windowLabel = '5 giờ'; continue; }
+    const bar = line.match(/\]\s*([\d.]+)%/);
+    if (bar && group) {
+      flush();
+      const remaining = Number(bar[1]);
+      if (!Number.isFinite(remaining)) continue;
+      pending = { label: `${group} · ${windowLabel || 'hạn mức'}`, usedPercent: Math.round((100 - remaining) * 100) / 100, resetsAt: null };
+      continue;
+    }
+    const ref = line.match(/Refreshes in\s+(?:(\d+)h)?\s*(?:(\d+)m)?/i);
+    if (ref && pending) {
+      const ms = ((Number(ref[1] || 0) * 60) + Number(ref[2] || 0)) * 60000;
+      pending.resetsAt = new Date(now + ms).toISOString();
+      flush();
+    }
+  }
+  flush();
+  return limits;
+}

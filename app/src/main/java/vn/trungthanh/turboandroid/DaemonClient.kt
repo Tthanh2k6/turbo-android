@@ -2754,7 +2754,9 @@ object DaemonApi {
         val ramUsed = when {
             sys.has("ramUsedBytes") -> sys.optLong("ramUsedBytes", 0L)
             sys.has("memUsed") -> sys.optLong("memUsed", 0L)
-            ramObj != null -> ramObj.optLong("usedBytes", ramObj.optLong("used", 0L))
+            ramObj != null && (ramObj.has("usedBytes") || ramObj.has("used")) -> ramObj.optLong("usedBytes", ramObj.optLong("used", 0L))
+            // Daemon sends {totalBytes, availableBytes}
+            ramObj != null && ramObj.has("availableBytes") -> (ramObj.optLong("totalBytes", 0L) - ramObj.optLong("availableBytes", 0L)).coerceAtLeast(0L)
             else -> 0L
         }
         val ramTotal = when {
@@ -2766,8 +2768,9 @@ object DaemonApi {
 
         fun parseMount(node: JSONObject?, defaultMount: String): StorageMountStat? {
             if (node == null) return null
-            val used = node.optLong("usedBytes", node.optLong("used", 0L))
             val total = node.optLong("totalBytes", node.optLong("total", node.optLong("size", 0L)))
+            val used = if (node.has("usedBytes") || node.has("used")) node.optLong("usedBytes", node.optLong("used", 0L))
+                else if (node.has("availableBytes")) (total - node.optLong("availableBytes", 0L)).coerceAtLeast(0L) else 0L
             if (total <= 0L && used <= 0L) return null
             val pct = if (node.has("usedPercent")) {
                 node.optDouble("usedPercent", 0.0)

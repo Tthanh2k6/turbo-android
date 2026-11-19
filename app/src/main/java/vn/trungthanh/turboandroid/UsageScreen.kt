@@ -118,7 +118,8 @@ fun UsageScreen(
     }
 
     val agentCards = remember(usageResp) {
-        val fromServer = usageResp?.agents.orEmpty()
+        // turbo-android:* cards only repeat the vendor totals; the open-session panel covers them.
+        val fromServer = usageResp?.agents.orEmpty().filterNot { it.id.startsWith("turbo-android") }
         if (fromServer.isNotEmpty()) {
             fromServer
         } else {

@@ -4,7 +4,7 @@ import { spawnAsThanh, stopProcess, THANH_HOME } from './adapters/base.mjs';
 import { operation } from './v3-worker.mjs';
 import { fail, relativePath } from './v3-files.mjs';
 import { createTerminals, terminalSize } from './terminals.mjs';
-import { turboUsage, claudeLimitsFrom } from './v3-usage.mjs';
+import { turboUsage, claudeLimitsFrom, agyLimitsFrom } from './v3-usage.mjs';
 import fs from 'node:fs';
 
 const worker = fileURLToPath(new URL('./v3-worker.mjs', import.meta.url));
@@ -134,6 +134,40 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
     }
     const limitsFile = path.join(path.dirname(sessionsDir), 'claude-limits.json');
     const readClaudeLimits = () => { try { return JSON.parse(fs.readFileSync(limitsFile, 'utf8')); } catch { return null; } };
+    const agyLimitsFile = path.join(path.dirname(sessionsDir), 'agy-limits.json');
+    const readAgyLimits = () => { try { return JSON.parse(fs.readFileSync(agyLimitsFile, 'utf8')); } catch { return null; } };
+    // agy has no machine-readable quota command; its own "/usage" screen shows the Ultra quota.
+    // Run agy in a pty (as thanh, in a private trusted folder), type /usage, read the screen, quit.
+    // Reading the quota does not spend any of it.
+    let agyProbe = null;
+    const probeAgy = () => agyProbe || (agyProbe = new Promise(resolve => {
+      const dir = path.join(home, '.turbo-android', 'agy-probe');
+      try { fs.mkdirSync(dir, { recursive: true }); } catch {}
+      const child = spawnAsThanh('script', ['-qefc', 'agy', '/dev/null'], { id: 'agy-limits', cwd: dir }, '', options.managementSpawn,
+        { HOME: home, TERM: 'xterm-256color', COLUMNS: '150', LINES: '60', PATH: '/home/thanh/.local/bin:/usr/local/bin:/usr/bin:/bin' });
+      const holder = { proc: child, stopTimer: null }; pending.add(holder);
+      let out = '';
+      const keys = [[9000, '\r'], [11000, '\x1b'], [12000, '/'], [12300, 'u'], [12600, 's'], [12900, 'a'], [13200, 'g'], [13500, 'e'], [15500, '\r'], [27000, '\x1b'], [28000, '\x03'], [29000, '\x03']];
+      const timers = keys.map(([ms, k]) => setTimeout(() => { try { child.stdin?.write(k); } catch {} }, ms));
+      const kill = setTimeout(() => stopProcess(holder), 34000);
+      child.stdout?.on('data', c => { out += c; if (out.length > 400000) out = out.slice(-200000); });
+      const done = () => {
+        timers.forEach(clearTimeout); clearTimeout(kill); pending.delete(holder);
+        const plain = out.replace(/\x1b\[[0-9;?<>=]*[a-zA-Z~$]/g, '').replace(/\x1b\][^\x07]*\x07/g, '').replace(/\r/g, '\n');
+        const limits = agyLimitsFrom(plain.slice(plain.lastIndexOf('Models & Quota')));
+        if (limits.length) {
+          try { fs.writeFileSync(agyLimitsFile, JSON.stringify({ capturedAt: new Date().toISOString(), limits }), { mode: 0o600 }); } catch {}
+          cache.clear();
+        }
+        agyProbe = null; resolve(limits);
+      };
+      child.on('close', done); child.on('error', done);
+    }));
+    if (route === '/api/usage/agy/refresh' && method === 'POST') {
+      const limits = await probeAgy();
+      if (!limits.length) throw fail('Antigravity did not show its quota', 502);
+      return reply({ capturedAt: readAgyLimits()?.capturedAt, limits });
+    }
     if (route === '/api/usage/claude/refresh' && method === 'POST') {
       // Owner-triggered: one tiny Haiku turn, only to read the rate_limit_event Claude Code
       // prints. It spends a little of the subscription, so it never runs on its own.
@@ -172,6 +206,14 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
             card.limitsCapturedAt = snap.capturedAt;
             card.note = `Hạn mức gói lấy từ rate_limit_event của Claude Code lúc ${snap.capturedAt}. Token: ~/.claude/projects. UTC days.`;
           }
+          const agySnap = readAgyLimits();
+          if (agySnap?.limits?.length) for (const card of agents) if (card.id === 'agy') {
+            card.limits = agySnap.limits;
+            card.limitsCapturedAt = agySnap.capturedAt;
+            card.note = `Hạn mức Antigravity (gói Ultra) đọc từ lệnh /usage của agy lúc ${agySnap.capturedAt}. Token: phiên Turbo Android.`;
+          }
+          // Refresh in the background when the snapshot is older than 10 minutes (free: it only reads the quota).
+          if (!agySnap || Date.now() - Date.parse(agySnap.capturedAt) > 600000) probeAgy().catch(() => {});
           const agyOwn = own.find(c => c.id === 'turbo-android:agy');
           if (agyOwn) for (const card of agents) if (card.id === 'agy') {
             Object.assign(card, {
