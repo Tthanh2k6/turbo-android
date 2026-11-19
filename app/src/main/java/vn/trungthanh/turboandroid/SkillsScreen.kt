@@ -167,12 +167,16 @@ fun SkillsScreen(
                     color = TextPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "~/.claude/skills · ~/.codex/skills · ~/.gemini/antigravity-cli · ~/.turbo-android/skills",
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 

@@ -1,5 +1,6 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -55,7 +56,7 @@ val SettingsHubSections = listOf(
     SettingsHubSection("plugins", "Plugin", "Tiện ích mở rộng & Marketplace", Ic.PUZZLE, "workspace"),
     SettingsHubSection("github", "GitHub", "Tài khoản gh CLI & định danh Git", Ic.GIT_BRANCH, "workspace"),
     SettingsHubSection("appearance", "Giao diện", "Chế độ nền, màu nhấn, cỡ chữ", Ic.SLIDERS, "system"),
-    SettingsHubSection("safety", "An toàn", "Mức phê duyệt & mặc định", Ic.SHIELD_ALERT, "system"),
+    SettingsHubSection("safety", "An toàn", "5 chế độ phê duyệt & quy tắc cứng", Ic.SHIELD_ALERT, "system"),
     SettingsHubSection("browser", "Trình duyệt", "Cầu nối Chrome / Brave CDP", Ic.GLOBE, "system"),
     SettingsHubSection("notifications", "Thông báo", "Báo hoàn tất & nút DỪNG nổi", Ic.PHONE, "system"),
     SettingsHubSection("connection", "Kết nối", "Địa chỉ Daemon HTTP & Token", Ic.KEY, "system"),
@@ -319,6 +320,7 @@ private fun SettingsHubNavRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 48.dp)
             .clip(RoundedCornerShape(10.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(10.dp))
@@ -344,8 +346,8 @@ private fun SettingsHubNavRow(
             )
             Text(
                 text = section.subtitle,
-                color = TextMuted,
-                fontSize = 10.5.sp,
+                color = if (selected) TextSecondary else TextMuted,
+                fontSize = 11.sp,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -354,7 +356,7 @@ private fun SettingsHubNavRow(
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
-                    .size(7.dp)
+                    .size(8.dp)
                     .clip(CircleShape)
                     .background(statusDotColor),
             )
@@ -380,6 +382,7 @@ private fun SettingsHubCompactTopTabs(
             val selected = activeSectionId == sec.id
             Row(
                 modifier = Modifier
+                    .height(36.dp)
                     .clip(RoundedCornerShape(9.dp))
                     .background(if (selected) ClaudeAmber.copy(alpha = 0.16f) else CardSurface)
                     .border(
@@ -388,7 +391,7 @@ private fun SettingsHubCompactTopTabs(
                         RoundedCornerShape(9.dp),
                     )
                     .clickable { onSelectSection(sec.id) }
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LineIcon(

@@ -155,12 +155,12 @@ fun SettingsScreen(
         // Top bar
         val (sectionTitle, sectionSubtitle) = when (effectiveSection) {
             "appearance" -> "Giao diện & Hiển thị" to "Chế độ nền tối/sáng, 6 màu nhấn chủ đạo, tỷ lệ cỡ chữ và mật độ thu gọn"
-            "safety" -> "An toàn & Phê duyệt" to "Chính sách phê duyệt công cụ (easy / strict), thư mục và agent mặc định"
+            "safety" -> "An toàn & Phê duyệt" to "5 chế độ phê duyệt công cụ (Hỏi từng bước, Tự sửa tệp, Lập kế hoạch, Tự động, Bỏ qua hỏi), thư mục và agent mặc định"
             "browser" -> "Điều khiển Trình duyệt" to "Cầu nối Chrome / Brave qua giao thức CDP (cờ browserEnabled)"
             "notifications" -> "Thông báo & Hiển thị nổi" to "Thông báo khi hoàn tất lượt chạy và quyền nút DỪNG nổi trên ứng dụng khác"
             "connection" -> "Kết nối Daemon" to "Địa chỉ HTTP cục bộ và khoá xác thực Bearer token (/etc/turbo-android/token)"
             "about" -> "Giới thiệu & Phiên bản" to "Phiên bản APK, Daemon, Debian 13 chroot và các CLI tác nhân AI"
-            else -> "Cài đặt hệ thống" to "Giao diện, chính sách an toàn, trình duyệt, thông báo và kết nối daemon"
+            else -> "Cài đặt hệ thống" to "Giao diện, 5 chế độ an toàn, trình duyệt, thông báo và kết nối daemon"
         }
         Row(
             modifier = Modifier
@@ -178,10 +178,12 @@ fun SettingsScreen(
                     color = TextPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = sectionSubtitle,
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -191,7 +193,7 @@ fun SettingsScreen(
                 Spacer(Modifier.width(10.dp))
                 Box(
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(36.dp)
                         .surfaceCard(
                             radius = 9.dp,
                             bg = if (showAllOverride) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
@@ -201,7 +203,7 @@ fun SettingsScreen(
                             showAllOverride = !showAllOverride
                             if (showAllOverride) onShowAllSections?.invoke()
                         }
-                        .padding(horizontal = 11.dp),
+                        .padding(horizontal = 12.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(

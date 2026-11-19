@@ -1,5 +1,6 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -686,18 +687,19 @@ private fun ProjectFolderHeaderRow(
     Row(
         modifier = Modifier
             .fillMaxWidth()
+            .heightIn(min = 42.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(if (isSelectedProject) CardSurface.copy(alpha = 0.65f) else Color.Transparent)
             .combinedClickable(
                 onClick = onToggleCollapse,
                 onLongClick = onOpenMenu,
             )
-            .padding(horizontal = 6.dp, vertical = 7.dp),
+            .padding(horizontal = 6.dp, vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LineIcon(
             d = if (isCollapsed) Ic.CHEVRON_RIGHT else Ic.CHEVRON_DOWN,
-            color = TextMuted,
+            color = TextSecondary,
             size = 13.dp,
         )
         Spacer(Modifier.width(5.dp))
@@ -723,21 +725,21 @@ private fun ProjectFolderHeaderRow(
         Spacer(Modifier.width(4.dp))
         Box(
             modifier = Modifier
-                .size(24.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .size(30.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .clickable(onClick = onQuickNewSession),
             contentAlignment = Alignment.Center,
         ) {
-            LineIcon(Ic.PLUS, TextSecondary, size = 13.dp)
+            LineIcon(Ic.PLUS, TextSecondary, size = 14.dp)
         }
         Box(
             modifier = Modifier
-                .size(24.dp)
-                .clip(RoundedCornerShape(6.dp))
+                .size(30.dp)
+                .clip(RoundedCornerShape(7.dp))
                 .clickable(onClick = onOpenMenu),
             contentAlignment = Alignment.Center,
         ) {
-            LineIcon(Ic.MORE_VERT, TextMuted, size = 14.dp, stroke = 2.4.dp)
+            LineIcon(Ic.MORE_VERT, TextSecondary, size = 14.dp, stroke = 2.4.dp)
         }
     }
 }
@@ -764,6 +766,7 @@ private fun AntigravitySessionRow(
     Column(
         modifier = modifier
             .fillMaxWidth()
+            .heightIn(min = 40.dp)
             .clip(RoundedCornerShape(9.dp))
             .background(rowBg)
             .border(1.dp, rowBorder, RoundedCornerShape(9.dp))
@@ -771,7 +774,8 @@ private fun AntigravitySessionRow(
                 onClick = onClick,
                 onLongClick = onOpenMenu,
             )
-            .padding(start = 10.dp, end = 6.dp, top = 7.dp, bottom = 7.dp),
+            .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
+        verticalArrangement = Arrangement.Center,
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             // Running dot / spinner + Agent colour dot
@@ -801,7 +805,7 @@ private fun AntigravitySessionRow(
                 Spacer(Modifier.width(6.dp))
                 Text(
                     text = ageLabel,
-                    color = if (isRunning) StatusGreen else TextMuted,
+                    color = if (isRunning) StatusGreen else TextSecondary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     style = TextStyle(fontFeatureSettings = "tnum"),
@@ -811,12 +815,12 @@ private fun AntigravitySessionRow(
             Spacer(Modifier.width(2.dp))
             Box(
                 modifier = Modifier
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(5.dp))
+                    .size(30.dp)
+                    .clip(RoundedCornerShape(6.dp))
                     .clickable(onClick = onOpenMenu),
                 contentAlignment = Alignment.Center,
             ) {
-                LineIcon(Ic.MORE_VERT, TextMuted, size = 13.dp, stroke = 2.3.dp)
+                LineIcon(Ic.MORE_VERT, TextSecondary, size = 13.dp, stroke = 2.3.dp)
             }
         }
 

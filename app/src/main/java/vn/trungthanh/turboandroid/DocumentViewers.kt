@@ -1016,27 +1016,234 @@ sealed class DocxBlock {
 }
 
 private fun parseDocxOrOdtBytes(rawBytes: ByteArray, ext: String): List<DocxBlock> {
-    val targetEntryName = if (ext == "odt") "content.xml" else "word/document.xml"
-    var xmlBytes: ByteArray? = null
+    if (ext == "odt") {
+        var xmlBytes: ByteArray? = null
+        ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
+            var entry = zis.nextEntry
+            while (entry != null) {
+                if (!entry.isDirectory && entry.name.equals("content.xml", ignoreCase = true)) {
+                    xmlBytes = zis.readBytes()
+                    break
+                }
+                entry = zis.nextEntry
+            }
+        }
+        val content = xmlBytes ?: throw IllegalStateException("Không tìm thấy content.xml trong tệp nén")
+        return parseOdtContentXml(content)
+    }
+
+    var docXmlBytes: ByteArray? = null
+    var numberingXmlBytes: ByteArray? = null
+    var stylesXmlBytes: ByteArray? = null
     ZipInputStream(ByteArrayInputStream(rawBytes)).use { zis ->
         var entry = zis.nextEntry
         while (entry != null) {
-            if (!entry.isDirectory && entry.name.equals(targetEntryName, ignoreCase = true)) {
-                xmlBytes = zis.readBytes()
-                break
+            if (!entry.isDirectory) {
+                when {
+                    entry.name.equals("word/document.xml", ignoreCase = true) -> {
+                        docXmlBytes = zis.readBytes()
+                    }
+                    entry.name.equals("word/numbering.xml", ignoreCase = true) -> {
+                        numberingXmlBytes = zis.readBytes()
+                    }
+                    entry.name.equals("word/styles.xml", ignoreCase = true) -> {
+                        stylesXmlBytes = zis.readBytes()
+                    }
+                }
             }
             entry = zis.nextEntry
         }
     }
-    val content = xmlBytes ?: throw IllegalStateException("Không tìm thấy $targetEntryName trong tệp nén")
-    return if (ext == "odt") {
-        parseOdtContentXml(content)
-    } else {
-        parseWordDocumentXml(content)
-    }
+    val content = docXmlBytes ?: throw IllegalStateException("Không tìm thấy word/document.xml trong tệp nén")
+    return parseWordDocumentXml(
+        xmlBytes = content,
+        numberingXmlBytes = numberingXmlBytes,
+        stylesXmlBytes = stylesXmlBytes,
+    )
 }
 
-private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
+private data class WordStyleListInfo(
+    val styleName: String = "",
+    val numId: Int = 0,
+    val ilvl: Int = 0,
+)
+
+private fun parseWordNumberingXml(xmlBytes: ByteArray?): Map<Pair<Int, Int>, String> {
+    if (xmlBytes == null || xmlBytes.isEmpty()) return emptyMap()
+    return runCatching {
+        val abstractFmtMap = HashMap<Pair<Int, Int>, String>()
+        val numToAbstractMap = HashMap<Int, Int>()
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+        parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+
+        fun localName(tag: String?): String = tag?.substringAfterLast(':').orEmpty()
+        fun attrVal(name: String): String? =
+            parser.getAttributeValue(null, "w:$name") ?: parser.getAttributeValue(null, name)
+
+        var currentAbstractId: Int? = null
+        var currentIlvl: Int? = null
+        var currentNumId: Int? = null
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    when (localName(parser.name)) {
+                        "abstractNum" -> {
+                            currentAbstractId = attrVal("abstractNumId")?.toIntOrNull()
+                        }
+                        "lvl" -> if (currentAbstractId != null) {
+                            currentIlvl = attrVal("ilvl")?.toIntOrNull()?.coerceIn(0, 8) ?: 0
+                        }
+                        "numFmt" -> if (currentAbstractId != null && currentIlvl != null) {
+                            val fmt = attrVal("val")?.trim()?.lowercase().orEmpty()
+                            if (fmt.isNotEmpty()) {
+                                abstractFmtMap[currentAbstractId!! to currentIlvl!!] = fmt
+                            }
+                        }
+                        "num" -> {
+                            currentNumId = attrVal("numId")?.toIntOrNull()
+                        }
+                        "abstractNumId" -> if (currentNumId != null) {
+                            val absId = attrVal("val")?.toIntOrNull()
+                            if (absId != null) {
+                                numToAbstractMap[currentNumId!!] = absId
+                            }
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    when (localName(parser.name)) {
+                        "lvl" -> currentIlvl = null
+                        "abstractNum" -> currentAbstractId = null
+                        "num" -> currentNumId = null
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+
+        val resolved = HashMap<Pair<Int, Int>, String>()
+        for ((numId, absId) in numToAbstractMap) {
+            for (lvl in 0..8) {
+                val fmt = abstractFmtMap[absId to lvl] ?: abstractFmtMap[absId to 0]
+                if (fmt != null) {
+                    resolved[numId to lvl] = fmt
+                }
+            }
+        }
+        resolved
+    }.getOrDefault(emptyMap())
+}
+
+private fun parseWordStylesXml(xmlBytes: ByteArray?): Map<String, WordStyleListInfo> {
+    if (xmlBytes == null || xmlBytes.isEmpty()) return emptyMap()
+    return runCatching {
+        val rawStyles = HashMap<String, WordStyleListInfo>()
+        val basedOnMap = HashMap<String, String>()
+        val parser = Xml.newPullParser()
+        parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
+        parser.setInput(ByteArrayInputStream(xmlBytes), "UTF-8")
+
+        fun localName(tag: String?): String = tag?.substringAfterLast(':').orEmpty()
+        fun attrVal(name: String): String? =
+            parser.getAttributeValue(null, "w:$name") ?: parser.getAttributeValue(null, name)
+
+        var currentStyleId: String? = null
+        var currentStyleName = ""
+        var currentNumId = 0
+        var currentIlvl = 0
+        var inNumPr = false
+
+        var eventType = parser.eventType
+        while (eventType != XmlPullParser.END_DOCUMENT) {
+            when (eventType) {
+                XmlPullParser.START_TAG -> {
+                    when (localName(parser.name)) {
+                        "style" -> {
+                            currentStyleId = attrVal("styleId")?.trim()
+                            currentStyleName = ""
+                            currentNumId = 0
+                            currentIlvl = 0
+                            inNumPr = false
+                        }
+                        "name" -> if (currentStyleId != null) {
+                            currentStyleName = attrVal("val")?.trim().orEmpty()
+                        }
+                        "basedOn" -> if (currentStyleId != null) {
+                            val parent = attrVal("val")?.trim().orEmpty()
+                            if (parent.isNotEmpty()) basedOnMap[currentStyleId!!] = parent
+                        }
+                        "numPr" -> if (currentStyleId != null) {
+                            inNumPr = true
+                        }
+                        "numId" -> if (inNumPr) {
+                            currentNumId = attrVal("val")?.toIntOrNull() ?: 0
+                        }
+                        "ilvl" -> if (inNumPr) {
+                            currentIlvl = attrVal("val")?.toIntOrNull()?.coerceIn(0, 6) ?: 0
+                        }
+                    }
+                }
+                XmlPullParser.END_TAG -> {
+                    when (localName(parser.name)) {
+                        "numPr" -> inNumPr = false
+                        "style" -> {
+                            val id = currentStyleId
+                            if (!id.isNullOrEmpty()) {
+                                rawStyles[id] = WordStyleListInfo(
+                                    styleName = currentStyleName,
+                                    numId = currentNumId,
+                                    ilvl = currentIlvl,
+                                )
+                            }
+                            currentStyleId = null
+                        }
+                    }
+                }
+            }
+            eventType = parser.next()
+        }
+
+        val resolved = HashMap<String, WordStyleListInfo>()
+        for ((id, info) in rawStyles) {
+            var numId = info.numId
+            var ilvl = info.ilvl
+            var name = info.styleName
+            var cur = basedOnMap[id]
+            var depth = 0
+            while (cur != null && depth < 6) {
+                val parentInfo = rawStyles[cur]
+                if (parentInfo != null) {
+                    if (numId == 0 && parentInfo.numId != 0) {
+                        numId = parentInfo.numId
+                        ilvl = parentInfo.ilvl
+                    }
+                    if (name.isEmpty()) name = parentInfo.styleName
+                }
+                cur = basedOnMap[cur]
+                depth++
+            }
+            resolved[id] = WordStyleListInfo(styleName = name, numId = numId, ilvl = ilvl)
+        }
+        resolved
+    }.getOrDefault(emptyMap())
+}
+
+private fun detectWordStyleIndentLevel(styleToken: String): Int {
+    val match = Regex("([2-9])$").find(styleToken.trim()) ?: return 0
+    val n = match.groupValues[1].toIntOrNull() ?: return 0
+    return (n - 1).coerceIn(0, 6)
+}
+
+private fun parseWordDocumentXml(
+    xmlBytes: ByteArray,
+    numberingXmlBytes: ByteArray? = null,
+    stylesXmlBytes: ByteArray? = null,
+): List<DocxBlock> {
+    val numFmtByNumIdAndLvl = parseWordNumberingXml(numberingXmlBytes)
+    val styleInfoById = parseWordStylesXml(stylesXmlBytes)
+
     val blocks = mutableListOf<DocxBlock>()
     val parser = Xml.newPullParser()
     parser.setFeature(XmlPullParser.FEATURE_PROCESS_NAMESPACES, false)
@@ -1052,6 +1259,8 @@ private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
     var inParagraph = false
     var pStyleVal = ""
     var inNumPr = false
+    var hasNumPr = false
+    var hasExplicitIlvl = false
     var numIlvl = 0
     var numId = 0
     val listCounters = HashMap<Pair<Int, Int>, Int>()
@@ -1085,6 +1294,8 @@ private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
                         inParagraph = true
                         pStyleVal = ""
                         inNumPr = false
+                        hasNumPr = false
+                        hasExplicitIlvl = false
                         numIlvl = 0
                         numId = 0
                         currentRuns.clear()
@@ -1097,11 +1308,13 @@ private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
                     }
                     "numPr" -> if (inParagraph) {
                         inNumPr = true
+                        hasNumPr = true
                     }
                     "ilvl" -> if (inNumPr) {
                         val v = parser.getAttributeValue(null, "w:val")
                             ?: parser.getAttributeValue(null, "val")
                         numIlvl = v?.toIntOrNull()?.coerceIn(0, 6) ?: 0
+                        hasExplicitIlvl = true
                     }
                     "numId" -> if (inNumPr) {
                         val v = parser.getAttributeValue(null, "w:val")
@@ -1189,10 +1402,55 @@ private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
                                 }
                             }
                             val headingLvl = parseWordHeadingLevel(pStyleVal)
-                            val listPrefix = if (numId > 0) {
-                                val isNumbered = pStyleVal.contains("number", ignoreCase = true) || numId % 2 == 0
+                            val styleInfo = styleInfoById[pStyleVal]
+                            val combinedStyle = "${pStyleVal.trim()} ${styleInfo?.styleName.orEmpty()}".lowercase(Locale.ROOT)
+                            val isBulletStyle = combinedStyle.contains("listbullet") ||
+                                combinedStyle.contains("list bullet") ||
+                                combinedStyle.contains("bullet")
+                            val isNumberStyle = combinedStyle.contains("listnumber") ||
+                                combinedStyle.contains("list number") ||
+                                combinedStyle.contains("numbered") ||
+                                (combinedStyle.contains("number") && !combinedStyle.contains("page"))
+                            val isListParagraphStyle = combinedStyle.contains("listparagraph") ||
+                                combinedStyle.contains("list paragraph")
+
+                            val effectiveNumId = when {
+                                numId > 0 -> numId
+                                (styleInfo?.numId ?: 0) > 0 -> styleInfo!!.numId
+                                else -> 0
+                            }
+                            val effectiveIlvl = when {
+                                hasExplicitIlvl -> numIlvl
+                                (styleInfo?.ilvl ?: 0) > 0 -> styleInfo!!.ilvl
+                                isBulletStyle || isNumberStyle -> detectWordStyleIndentLevel(pStyleVal)
+                                else -> 0
+                            }
+                            val numFmt = if (effectiveNumId > 0) {
+                                numFmtByNumIdAndLvl[effectiveNumId to effectiveIlvl]
+                                    ?: numFmtByNumIdAndLvl[effectiveNumId to 0]
+                            } else {
+                                null
+                            }
+
+                            val isListParagraph = headingLvl == null && (
+                                effectiveNumId > 0 ||
+                                    hasNumPr ||
+                                    isBulletStyle ||
+                                    isNumberStyle ||
+                                    (isListParagraphStyle && hasNumPr)
+                                )
+
+                            val listPrefix = if (isListParagraph) {
+                                val isNumbered = when {
+                                    numFmt != null -> numFmt != "bullet" && numFmt != "none"
+                                    isNumberStyle -> true
+                                    isBulletStyle -> false
+                                    effectiveNumId > 0 -> effectiveNumId % 2 == 0
+                                    else -> false
+                                }
                                 if (isNumbered) {
-                                    val key = numId to numIlvl
+                                    val counterNumId = if (effectiveNumId > 0) effectiveNumId else -1
+                                    val key = counterNumId to effectiveIlvl
                                     val nextNum = (listCounters[key] ?: 0) + 1
                                     listCounters[key] = nextNum
                                     "$nextNum."
@@ -1200,6 +1458,12 @@ private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
                                     "•"
                                 }
                             } else {
+                                // Khi gặp đoạn văn thường (không phải danh sách), đặt lại bộ đếm cho kiểu ListNumber không gắn numId
+                                if (annotated.text.isNotBlank()) {
+                                    for (lvl in 0..6) {
+                                        listCounters.remove(-1 to lvl)
+                                    }
+                                }
                                 null
                             }
                             if (annotated.text.isNotBlank() || headingLvl != null) {
@@ -1208,7 +1472,7 @@ private fun parseWordDocumentXml(xmlBytes: ByteArray): List<DocxBlock> {
                                         text = annotated,
                                         headingLevel = headingLvl,
                                         listPrefix = listPrefix,
-                                        listIndentLevel = numIlvl,
+                                        listIndentLevel = effectiveIlvl,
                                     ),
                                 )
                             }
@@ -2388,6 +2652,8 @@ fun PresentationDocumentViewer(
                     verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     items(list, key = { "slide-${it.slideNumber}" }) { slide ->
+                        val titleLine = slide.lines.firstOrNull()
+                        val bodyLines = if (slide.lines.size > 1) slide.lines.drop(1) else emptyList()
                         Column(
                             modifier = Modifier
                                 .widthIn(max = 820.dp)
@@ -2410,34 +2676,35 @@ fun PresentationDocumentViewer(
                                         fontWeight = FontWeight.Bold,
                                     )
                                 }
-                                if (slide.lines.isNotEmpty()) {
+                                if (titleLine != null) {
                                     Spacer(Modifier.width(10.dp))
                                     Text(
-                                        text = slide.lines.first(),
+                                        text = titleLine,
                                         color = TextPrimary,
                                         fontSize = 15.sp,
                                         fontWeight = FontWeight.Bold,
-                                        maxLines = 1,
+                                        maxLines = 2,
                                         overflow = TextOverflow.Ellipsis,
                                     )
                                 }
                             }
-                            Spacer(Modifier.height(10.dp))
                             if (slide.lines.isEmpty()) {
+                                Spacer(Modifier.height(10.dp))
                                 Text(
                                     text = "(Trang chiếu không có văn bản)",
-                                    color = TextMuted,
+                                    color = TextSecondary,
                                     fontSize = 12.5.sp,
                                     fontStyle = FontStyle.Italic,
                                 )
-                            } else {
+                            } else if (bodyLines.isNotEmpty()) {
+                                Spacer(Modifier.height(10.dp))
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                                    slide.lines.forEachIndexed { idx, line ->
+                                    bodyLines.forEach { line ->
                                         Text(
-                                            text = if (idx == 0 && slide.lines.size > 1) line else "• $line",
-                                            color = if (idx == 0) TextPrimary else TextSecondary,
-                                            fontSize = if (idx == 0) 14.5.sp else 13.5.sp,
-                                            fontWeight = if (idx == 0) FontWeight.SemiBold else FontWeight.Normal,
+                                            text = "• $line",
+                                            color = TextSecondary,
+                                            fontSize = 13.5.sp,
+                                            fontWeight = FontWeight.Normal,
                                             lineHeight = 20.sp,
                                         )
                                     }

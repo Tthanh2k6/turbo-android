@@ -812,7 +812,7 @@ private fun GitTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(56.dp)
             .background(PanelBg)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -826,10 +826,11 @@ private fun GitTopBar(
         // Repo / Project Picker Chip
         Row(
             modifier = Modifier
-                .height(34.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                .height(36.dp)
+                .widthIn(max = 210.dp)
+                .surfaceCard(radius = 10.dp, bg = CardSurface)
                 .clickable(onClick = onClickProjectOrRepo)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LineIcon(Ic.FOLDER, ClaudeAmber, size = 14.dp)
@@ -840,9 +841,11 @@ private fun GitTopBar(
                 fontSize = 12.5.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             Spacer(Modifier.width(4.dp))
-            LineIcon(Ic.CHEVRON_DOWN, TextMuted, size = 12.dp)
+            LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 12.dp)
         }
 
         if (discoveredRepos.size > 1) {
@@ -855,20 +858,20 @@ private fun GitTopBar(
                     val active = r.path == activeRepoPath
                     Box(
                         modifier = Modifier
-                            .height(28.dp)
+                            .height(32.dp)
                             .surfaceCard(
-                                radius = 7.dp,
+                                radius = 8.dp,
                                 bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CodeSurface,
                                 borderColor = if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
                             )
                             .clickable { onSelectRepoPath(r.path) }
-                            .padding(horizontal = 8.dp),
+                            .padding(horizontal = 9.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
                             text = r.name,
                             color = if (active) ClaudeAmber else TextSecondary,
-                            fontSize = 11.sp,
+                            fontSize = 11.5.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.SemiBold,
                         )
@@ -882,14 +885,14 @@ private fun GitTopBar(
         // Branch + Ahead/Behind Chip
         Row(
             modifier = Modifier
-                .height(34.dp)
+                .height(36.dp)
                 .surfaceCard(
-                    radius = 9.dp,
+                    radius = 10.dp,
                     bg = ClaudeAmber.copy(alpha = 0.14f),
                     borderColor = ClaudeAmber.copy(alpha = 0.45f),
                 )
                 .clickable { onSelectSubTab("branches") }
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LineIcon(Ic.GIT_BRANCH, ClaudeAmber, size = 14.dp)
@@ -932,14 +935,14 @@ private fun GitTopBar(
                 val selected = subTab == id
                 Box(
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(36.dp)
                         .surfaceCard(
-                            radius = 8.dp,
+                            radius = 9.dp,
                             bg = if (selected) ElevatedSurface else CardSurface,
                             borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
                         )
                         .clickable { onSelectSubTab(id) }
-                        .padding(horizontal = 10.dp),
+                        .padding(horizontal = 11.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -970,10 +973,10 @@ private fun GitTopBar(
         // Nút Đồng bộ (Fetch / Pull / Push)
         Row(
             modifier = Modifier
-                .height(32.dp)
-                .surfaceCard(radius = 8.dp, bg = CardSurface)
+                .height(36.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
                 .clickable(onClick = onOpenSyncMenu)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (busy) {
@@ -993,8 +996,8 @@ private fun GitTopBar(
         Spacer(Modifier.width(6.dp))
         Box(
             modifier = Modifier
-                .size(32.dp)
-                .surfaceCard(radius = 8.dp, bg = CardSurface)
+                .size(36.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
                 .clickable(onClick = onRefresh),
             contentAlignment = Alignment.Center,
         ) {
@@ -1003,8 +1006,8 @@ private fun GitTopBar(
         Spacer(Modifier.width(6.dp))
         Box(
             modifier = Modifier
-                .size(32.dp)
-                .surfaceCard(radius = 8.dp, bg = CardSurface)
+                .size(36.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
                 .clickable(onClick = onOpenCommandPalette),
             contentAlignment = Alignment.Center,
         ) {

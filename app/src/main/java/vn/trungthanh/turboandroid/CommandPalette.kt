@@ -450,12 +450,12 @@ fun CommandPalette(
                         Spacer(Modifier.width(6.dp))
                         Box(
                             modifier = Modifier
-                                .size(22.dp)
+                                .size(28.dp)
                                 .clip(CircleShape)
                                 .clickable { query = "" },
                             contentAlignment = Alignment.Center,
                         ) {
-                            LineIcon(Ic.CLOSE, TextMuted, size = 13.dp)
+                            LineIcon(Ic.CLOSE, TextSecondary, size = 14.dp)
                         }
                     }
                     Spacer(Modifier.width(8.dp))
@@ -465,11 +465,11 @@ fun CommandPalette(
                             .background(CardSurface)
                             .border(1.dp, Hairline, RoundedCornerShape(6.dp))
                             .clickable(onClick = onDismiss)
-                            .padding(horizontal = 7.dp, vertical = 3.dp),
+                            .padding(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text(
                             text = "ESC",
-                            color = TextMuted,
+                            color = TextSecondary,
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
@@ -498,20 +498,20 @@ fun CommandPalette(
                         val active = filterCategory == id
                         Box(
                             modifier = Modifier
-                                .height(28.dp)
+                                .height(32.dp)
                                 .surfaceCard(
                                     radius = 8.dp,
                                     bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
                                     borderColor = if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
                                 )
                                 .clickable { filterCategory = id }
-                                .padding(horizontal = 10.dp),
+                                .padding(horizontal = 11.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
                                 text = label,
                                 color = if (active) ClaudeAmber else TextSecondary,
-                                fontSize = 11.5.sp,
+                                fontSize = 12.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                             )
                         }
@@ -531,7 +531,7 @@ fun CommandPalette(
                     ) {
                         Text(
                             text = "Không có mục nào khớp với \"$query\"",
-                            color = TextMuted,
+                            color = TextSecondary,
                             fontSize = 13.sp,
                         )
                     }
@@ -547,6 +547,7 @@ fun CommandPalette(
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
                                     .surfaceCard(radius = 10.dp, bg = CardSurface)
                                     .clickable { entry.action() }
                                     .padding(horizontal = 12.dp, vertical = 9.dp),
@@ -571,7 +572,7 @@ fun CommandPalette(
                                     )
                                     Text(
                                         text = entry.subtitle,
-                                        color = TextMuted,
+                                        color = TextSecondary,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
                                         maxLines = 1,

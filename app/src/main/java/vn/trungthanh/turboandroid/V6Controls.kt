@@ -279,9 +279,10 @@ fun ChatPermissionModeChip(
             fontSize = 12.sp,
             fontWeight = if (isBypass || sessionPermissionMode != null) FontWeight.Bold else FontWeight.SemiBold,
             maxLines = 1,
+            softWrap = false,
         )
         Spacer(Modifier.width(4.dp))
-        LineIcon(Ic.CHEVRON_DOWN, if (isBypass) DangerRed else TextMuted, size = 12.dp)
+        LineIcon(Ic.CHEVRON_DOWN, if (isBypass) DangerRed else TextSecondary, size = 12.dp)
     }
 
     if (showMenu) {
@@ -334,18 +335,18 @@ fun PermissionModeMenuDialog(
                     )
                     Text(
                         text = "Áp dụng cho phiên hiện tại · Phím tắt Shift+Tab để chuyển nhanh",
-                        color = TextMuted,
+                        color = TextSecondary,
                         fontSize = 11.5.sp,
                     )
                 }
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
+                        .size(34.dp)
                         .clip(CircleShape)
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.CLOSE, TextMuted, size = 15.dp)
+                    LineIcon(Ic.CLOSE, TextSecondary, size = 15.dp)
                 }
             }
 
@@ -892,12 +893,12 @@ fun ModelEffortPickerSheet(
                 if (searchQuery.isNotEmpty()) {
                     Box(
                         modifier = Modifier
-                            .size(24.dp)
+                            .size(32.dp)
                             .clip(CircleShape)
                             .clickable { searchQuery = "" },
                         contentAlignment = Alignment.Center,
                     ) {
-                        LineIcon(Ic.CLOSE, TextMuted, size = 13.dp)
+                        LineIcon(Ic.CLOSE, TextSecondary, size = 14.dp)
                     }
                 }
             }
@@ -1056,7 +1057,7 @@ fun ModelEffortPickerSheet(
                         Box(
                             modifier = Modifier
                                 .weight(1f)
-                                .height(42.dp)
+                                .height(44.dp)
                                 .surfaceCard(
                                     radius = 10.dp,
                                     bg = if (active) vis.tint.copy(alpha = 0.18f) else CodeSurface,
@@ -1072,6 +1073,7 @@ fun ModelEffortPickerSheet(
                                 fontSize = 12.5.sp,
                                 fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }

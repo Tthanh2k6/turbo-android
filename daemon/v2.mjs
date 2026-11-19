@@ -2,11 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnAsThanh, stopProcess, THANH_HOME, findBinaryInPath } from './adapters/base.mjs';
-import { getCachedAgyModels } from './adapters/agy.mjs';
+import { DEFAULT_CLAUDE_MODELS, CLAUDE_EFFORTS } from './adapters/claude.mjs';
+import { DEFAULT_CODEX_MODELS, CODEX_EFFORTS, parseCodexModelList } from './adapters/codex.mjs';
+import { DEFAULT_AGY_MODEL, AGY_EFFORTS, getCachedAgyModels, getGroupedAgyModels, resetCachedAgyModels, splitAgyModelId } from './adapters/agy.mjs';
+import { OPENCODE_EFFORTS, parseOpenCodeModelsOutput } from './adapters/opencode.mjs';
 import { PERMISSION_MODES } from './agent-policy.mjs';
 import { createJobs } from './jobs.mjs';
 import { userFileOperation } from './user-files.mjs';
 import { AGENT_IDS, BUILTIN_ANDROID, validateServer, mergedServers, writeAdapterConfig, testMcpServer } from './mcp-registry.mjs';
+
+export const AUTOCOMPACT_STOPS = [50, 60, 70, 75, 80, 85, 90, 95];
+export const DEFAULT_AUTOCOMPACT = { enabled: true, percent: 75 };
 
 const PACKAGES = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', opencode: 'opencode-ai' };
 // Global npm prefix of the binary that is first on the user's PATH, e.g. /usr/local for
@@ -27,6 +33,7 @@ const NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity (agy)',
 // 'default' = let the CLI use its own configured model (no --model flag). Model ids change often;
 // the owner can type any id in the app, so only list names the CLI is known to accept.
 const MODELS = { claude: ['default', 'sonnet', 'opus', 'haiku'], codex: ['default'], agy: getCachedAgyModels(), opencode: ['opencode/deepseek-v4.1-flash-free'] };
+const AGENT_EFFORTS = { claude: CLAUDE_EFFORTS, codex: CODEX_EFFORTS, agy: AGY_EFFORTS, opencode: OPENCODE_EFFORTS };
 const bad = message => Object.assign(new Error(message), { status: 400 });
 const missing = message => Object.assign(new Error(message), { status: 404 });
 function string(value, label, max = 4096) {
@@ -34,6 +41,12 @@ function string(value, label, max = 4096) {
   return value;
 }
 function boolean(value, label) { if (typeof value !== 'boolean') throw bad(`${label} must be boolean`); return value; }
+export function validateAutoCompact(value, label = 'autoCompact') {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw bad(`Invalid ${label}`);
+  if (typeof value.enabled !== 'boolean') throw bad(`Invalid ${label}.enabled`);
+  if (!AUTOCOMPACT_STOPS.includes(value.percent)) throw bad(`Invalid ${label}.percent`);
+  return { enabled: value.enabled, percent: value.percent };
+}
 function readJson(file, fallback) { try { return JSON.parse(fs.readFileSync(file, 'utf8')); } catch (err) { if (err.code === 'ENOENT') return fallback; throw err; } }
 function writeJson(file, value) {
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -43,7 +56,8 @@ function writeJson(file, value) {
 }
 export function sessionSummary(s) {
   return { id: s.id, agent: s.agent, title: s.title, cwd: s.cwd, model: s.model || '',
-    permissionMode: s.permissionMode ?? null, state: s.state,
+    effort: s.effort || '', permissionMode: s.permissionMode ?? null,
+    autoCompact: s.autoCompact ?? null, state: s.state,
     pinned: Boolean(s.pinned), createdAt: s.createdAt, updatedAt: s.updatedAt || s.createdAt, messageCount: s.messageCount || 0 };
 }
 export const sortSessions = (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
@@ -75,20 +89,39 @@ export function createV2(ctx) {
     : initialPermissionMode === 'manual'
       ? 'strict'
       : 'easy';
+  let initialAutoCompact = { ...DEFAULT_AUTOCOMPACT };
+  try {
+    if (rawSettings.autoCompact) initialAutoCompact = validateAutoCompact(rawSettings.autoCompact);
+  } catch {}
+  const initialAutoCompactByAgent = {};
+  if (rawSettings.autoCompactByAgent && typeof rawSettings.autoCompactByAgent === 'object' && !Array.isArray(rawSettings.autoCompactByAgent)) {
+    for (const [aid, val] of Object.entries(rawSettings.autoCompactByAgent)) {
+      if (!AGENT_IDS.includes(aid) || !val) continue;
+      try { initialAutoCompactByAgent[aid] = validateAutoCompact(val); } catch {}
+    }
+  }
   let settings = {
     approvalLevel: 'easy',
     permissionMode: 'auto',
+    autoCompact: initialAutoCompact,
+    autoCompactByAgent: initialAutoCompactByAgent,
     browserEnabled: false,
     defaultAgent: 'claude',
     defaultCwd: home,
     notifyOnDone: true,
     ...rawSettings,
     approvalLevel: initialApprovalLevel,
-    permissionMode: initialPermissionMode
+    permissionMode: initialPermissionMode,
+    autoCompact: initialAutoCompact,
+    autoCompactByAgent: initialAutoCompactByAgent
   };
   let projects = readJson(projectsPath, {});
   let agentSettings = readJson(agentPath, {});
   let agentsCache, agentsUntil = 0;
+  let opencodeModelsCache = parseOpenCodeModelsOutput(MODELS.opencode.join('\n'));
+  let codexModelsCache = options.codexModels
+    ? parseCodexModelList(options.codexModels)
+    : DEFAULT_CODEX_MODELS;
   let registrySnapshot = { servers: {} };
   let registryQueue = Promise.resolve();
   const jobs = createJobs({ spawn: options.jobSpawn || options.spawn, home });
@@ -149,28 +182,115 @@ export function createV2(ctx) {
       }); } catch { return false; }
     }).map(sessionSummary).sort(sortSessions);
   }
+  function modelsForAgent(id) {
+    if (id === 'claude') return DEFAULT_CLAUDE_MODELS.map((m) => ({ ...m, efforts: [...m.efforts] }));
+    if (id === 'codex') return codexModelsCache.map((m) => ({ ...m, efforts: [...m.efforts] }));
+    if (id === 'agy') return getGroupedAgyModels();
+    if (id === 'opencode') return opencodeModelsCache.map((m) => ({ ...m, efforts: [...m.efforts] }));
+    return [];
+  }
+  function modelIdsForAgent(id, richModels = modelsForAgent(id)) {
+    if (id === 'agy') return getCachedAgyModels();
+    return richModels.map((m) => m.id);
+  }
+  function findModelSpec(agent, modelId, richModels = modelsForAgent(agent)) {
+    const raw = String(modelId || '').trim() || 'default';
+    let found = richModels.find((m) => m.id === raw);
+    if (!found && agent === 'agy') {
+      const { baseId } = splitAgyModelId(raw);
+      found = richModels.find((m) => m.id === baseId);
+    }
+    return found || null;
+  }
+  function defaultEffortFor(agent, modelId, richModels = modelsForAgent(agent)) {
+    const saved = agentSettings[agent]?.defaultEffort;
+    if (saved !== undefined) return saved;
+    const spec = findModelSpec(agent, modelId || agentSettings[agent]?.defaultModel || richModels[0]?.id, richModels);
+    return spec?.defaultEffort ?? '';
+  }
+  function validateEffortFor(agent, modelId, effort) {
+    if (effort === undefined || effort === null || effort === '') return '';
+    const clean = string(effort, 'effort', 50);
+    const richModels = modelsForAgent(agent);
+    const spec = findModelSpec(agent, modelId || agentSettings[agent]?.defaultModel || richModels[0]?.id, richModels);
+    if (spec) {
+      if (!spec.efforts.includes(clean)) {
+        throw bad(`Unsupported effort "${clean}" for model "${modelId || spec.id}"`);
+      }
+      return clean;
+    }
+    const allowed = AGENT_EFFORTS[agent] || [];
+    if (!allowed.includes(clean)) {
+      throw bad(`Unsupported effort "${clean}" for agent "${agent}"`);
+    }
+    return clean;
+  }
+  function effectiveAutoCompact(s) {
+    const ac = s?.autoCompact ?? settings.autoCompactByAgent?.[s?.agent] ?? settings.autoCompact ?? DEFAULT_AUTOCOMPACT;
+    return {
+      enabled: ac?.enabled !== false,
+      percent: AUTOCOMPACT_STOPS.includes(Number(ac?.percent)) ? Number(ac.percent) : 75
+    };
+  }
   async function agents() {
     if (agentsCache && Date.now() < agentsUntil) return agentsCache.map(a => {
-      const models = a.id === 'agy' ? getCachedAgyModels() : a.models;
-      return { ...a, models, defaultModel: agentSettings[a.id]?.defaultModel || models[0] || '' };
+      const models = a.id === 'agy' ? getGroupedAgyModels() : modelsForAgent(a.id);
+      const modelIds = modelIdsForAgent(a.id, models);
+      const defaultModel = agentSettings[a.id]?.defaultModel || models[0]?.id || '';
+      const defaultEffort = defaultEffortFor(a.id, defaultModel, models);
+      return { ...a, models, modelIds, defaultModel, defaultEffort };
     });
     const detected = options.agents || null;
     agentsCache = await Promise.all(AGENT_IDS.map(async id => {
       let installed = false, version = null;
       if (detected) { const a = detected.find(a => a.id === id); installed = Boolean(a?.installed ?? a?.available); version = a?.version || null; }
       else { try { version = (await run(id, ['--version'])).match(/\d+\.\d+\.\d+[^\s]*/)?.[0] || null; installed = true; } catch {} }
-      let models = id === 'agy' ? getCachedAgyModels() : MODELS[id];
       if (id === 'opencode' && installed) {
-        try { const found = (await run(id, ['models'])).split(/\r?\n/).filter(line => /^[\w.-]+\/[\w./:-]+$/.test(line)); if (found.length) models = [...new Set([...MODELS[id], ...found])]; } catch {}
+        try {
+          const out = await run(id, ['models']);
+          const found = String(out || '').split(/\r?\n/).filter(line => /^[\w.-]+\/[\w./:-]+$/.test(line.trim()));
+          if (found.length) {
+            const combined = [...new Set([...MODELS.opencode, ...found.map(s => s.trim())])];
+            opencodeModelsCache = parseOpenCodeModelsOutput(combined.join('\n'));
+          }
+        } catch {}
       }
+      if (id === 'codex' && options.codexModels) {
+        codexModelsCache = parseCodexModelList(options.codexModels);
+      }
+      const models = modelsForAgent(id);
+      const modelIds = modelIdsForAgent(id, models);
       const loggedIn = installed && ctx.isLoggedIn(id);
-      return { id, name: NAMES[id], installed, available: installed, version, loggedIn, authKind: !loggedIn ? 'none' : id === 'opencode' ? 'free' : 'subscription', models, defaultModel: agentSettings[id]?.defaultModel || models[0] || '' };
+      const defaultModel = agentSettings[id]?.defaultModel || models[0]?.id || '';
+      const defaultEffort = defaultEffortFor(id, defaultModel, models);
+      return {
+        id,
+        name: NAMES[id],
+        installed,
+        available: installed,
+        version,
+        loggedIn,
+        authKind: !loggedIn ? 'none' : id === 'opencode' ? 'free' : 'subscription',
+        models,
+        modelIds,
+        defaultModel,
+        defaultEffort
+      };
     }));
     agentsUntil = Date.now() + 600000;
     return agentsCache;
   }
   function invalidateAgents() { agentsUntil = 0; }
-  function modelFor(id) { const list = id === 'agy' ? getCachedAgyModels() : MODELS[id]; const m = agentSettings[id]?.defaultModel || list?.[0] || ''; return m === 'default' ? '' : m; }
+  function modelFor(id) {
+    const saved = agentSettings[id]?.defaultModel;
+    if (saved) return saved === 'default' ? '' : saved;
+    if (id === 'agy') return DEFAULT_AGY_MODEL;
+    if (id === 'opencode') return opencodeModelsCache?.[0]?.id || MODELS.opencode[0] || '';
+    return '';
+  }
+  function effortFor(id) {
+    return agentSettings[id]?.defaultEffort || '';
+  }
   function adapterConfig(agent, session) {
     const servers = mergedServers(registrySnapshot, ctx.mcpConfigPath, agent);
     const native = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name,
@@ -217,6 +337,22 @@ export function createV2(ctx) {
             if (!['easy', 'strict'].includes(body[key])) throw bad('Invalid approvalLevel');
             next.approvalLevel = body[key];
             if (!Object.hasOwn(body, 'permissionMode')) next.permissionMode = body[key] === 'strict' ? 'manual' : 'auto';
+          } else if (key === 'autoCompact') {
+            next.autoCompact = validateAutoCompact(body.autoCompact, 'autoCompact');
+          } else if (key === 'autoCompactByAgent') {
+            if (body.autoCompactByAgent === null) {
+              next.autoCompactByAgent = {};
+            } else if (typeof body.autoCompactByAgent !== 'object' || Array.isArray(body.autoCompactByAgent)) {
+              throw bad('Invalid autoCompactByAgent');
+            } else {
+              const updated = { ...(next.autoCompactByAgent || {}) };
+              for (const [aid, val] of Object.entries(body.autoCompactByAgent)) {
+                if (!AGENT_IDS.includes(aid)) throw bad(`Invalid agent in autoCompactByAgent: ${aid}`);
+                if (val === null) delete updated[aid];
+                else updated[aid] = validateAutoCompact(val, `autoCompactByAgent.${aid}`);
+              }
+              next.autoCompactByAgent = updated;
+            }
           } else if (key === 'defaultAgent') { if (!AGENT_IDS.includes(body[key])) throw bad('Invalid defaultAgent'); next[key] = body[key]; }
           else if (key === 'defaultCwd') next[key] = await checkDirectory(body[key]);
         }
@@ -264,8 +400,34 @@ export function createV2(ctx) {
             throw bad('Invalid permissionMode');
           }
         }
-        Object.assign(s, { title, pinned, permissionMode, updatedAt: new Date().toISOString() });
-        ctx.saveSessionMeta(s); return reply(sessionSummary(s));
+        let model = s.model || '';
+        if (Object.hasOwn(body, 'model')) {
+          if (body.model === null || body.model === '') {
+            model = '';
+          } else {
+            const m = string(body.model, 'model', 200);
+            model = m === 'default' ? '' : m;
+          }
+        }
+        let effort = s.effort || '';
+        if (Object.hasOwn(body, 'effort')) {
+          effort = validateEffortFor(s.agent, model || 'default', body.effort);
+        } else if (Object.hasOwn(body, 'model') && effort) {
+          const spec = findModelSpec(s.agent, model || 'default');
+          if (spec && !spec.efforts.includes(effort)) {
+            effort = spec.defaultEffort || '';
+          }
+        }
+        let autoCompact = s.autoCompact ?? null;
+        if (Object.hasOwn(body, 'autoCompact')) {
+          autoCompact = body.autoCompact === null ? null : validateAutoCompact(body.autoCompact, 'autoCompact');
+        }
+        Object.assign(s, { title, pinned, permissionMode, model, effort, autoCompact, updatedAt: new Date().toISOString() });
+        ctx.saveSessionMeta(s);
+        if (s.agent === 'agy' && (Object.hasOwn(body, 'permissionMode') || Object.hasOwn(body, 'model') || Object.hasOwn(body, 'effort'))) {
+          await ctx.applyLiveSessionConfig?.(s);
+        }
+        return reply(sessionSummary(s));
       }
       ctx.stopSession(s);
       ctx.forgetSession(s);
@@ -278,14 +440,45 @@ export function createV2(ctx) {
       return reply({ ok: true });
     }
     if (route === '/api/agents' && method === 'GET') return reply(await agents());
+    const agentRefreshMatch = route.match(/^\/api\/agents\/([^/]+)\/models\/refresh$/);
+    if (agentRefreshMatch && method === 'POST') {
+      const id = decodeURIComponent(agentRefreshMatch[1]);
+      if (!AGENT_IDS.includes(id)) throw missing('Agent not found');
+      if (id === 'agy') resetCachedAgyModels();
+      invalidateAgents();
+      const list = await agents();
+      return reply(list.find(a => a.id === id));
+    }
     const agentMatch = route.match(/^\/api\/agents\/([^/]+)(?:\/(install|update|login))?$/);
     if (agentMatch) {
       const [, id, action] = agentMatch;
       if (!AGENT_IDS.includes(id)) throw missing('Agent not found');
       if (method === 'PATCH' && !action) {
         const body = await readBody(req);
-        agentSettings[id] = { defaultModel: string(body.defaultModel, 'defaultModel', 200) };
-        writeJson(agentPath, agentSettings); invalidateAgents(); return reply({ id, ...agentSettings[id] });
+        if (!Object.hasOwn(body, 'defaultModel') && !Object.hasOwn(body, 'defaultEffort')) {
+          throw bad('Missing defaultModel or defaultEffort');
+        }
+        const current = agentSettings[id] || {};
+        const nextModel = Object.hasOwn(body, 'defaultModel')
+          ? (body.defaultModel === null || body.defaultModel === '' ? '' : string(body.defaultModel, 'defaultModel', 200))
+          : (current.defaultModel || '');
+        let nextEffort = current.defaultEffort;
+        if (Object.hasOwn(body, 'defaultEffort')) {
+          nextEffort = validateEffortFor(id, nextModel || 'default', body.defaultEffort);
+        } else if (Object.hasOwn(body, 'defaultModel') && nextEffort) {
+          const spec = findModelSpec(id, nextModel || 'default');
+          if (spec && !spec.efforts.includes(nextEffort)) {
+            nextEffort = spec.defaultEffort || '';
+          }
+        }
+        agentSettings[id] = {
+          ...(nextModel ? { defaultModel: nextModel } : {}),
+          ...(nextEffort !== undefined ? { defaultEffort: nextEffort } : {})
+        };
+        writeJson(agentPath, agentSettings);
+        invalidateAgents();
+        const defaultEffort = defaultEffortFor(id, nextModel || 'default');
+        return reply({ id, defaultModel: nextModel, defaultEffort });
       }
       if (method === 'POST' && ['install', 'update'].includes(action)) {
         if (id === 'agy') {
@@ -397,7 +590,7 @@ export function createV2(ctx) {
     }
     return false;
   }
-  return { handle, listSessions, checkDirectory, modelFor, adapterConfig, prepareSession, run, jobs,
+  return { handle, listSessions, checkDirectory, modelFor, effortFor, validateEffortFor, validateAutoCompact, effectiveAutoCompact, adapterConfig, prepareSession, run, jobs,
     get projectRoots() { return [...new Set([settings.defaultCwd, ...Object.entries(projects).filter(([, value]) => !value.hidden).map(([cwd]) => cwd), ...[...sessions.values()].map(s => s.cwd)])]; },
     get settings() { return settings; }, shutdown: jobs.shutdown };
 }

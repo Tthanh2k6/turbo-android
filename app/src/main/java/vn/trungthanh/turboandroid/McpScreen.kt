@@ -164,12 +164,16 @@ fun McpScreen(
                     color = TextPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "/home/thanh/.turbo-android/mcp.json · Dùng chung cho các Agent",
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 

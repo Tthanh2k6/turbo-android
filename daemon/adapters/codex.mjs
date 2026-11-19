@@ -5,9 +5,212 @@ import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Codex chưa đăng nhập, mở terminal chạy `codex login` bằng user thanh rồi thử lại.';
 
-export function codexConfigArgs(configPath) {
+export const CODEX_EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh'];
+
+export const DEFAULT_CODEX_MODELS = [
+  { id: 'default', label: 'Mặc định (theo config.toml)', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', isDefault: true, hidden: false },
+  { id: 'gpt-6-astra', label: 'GPT-6 Astra', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', isDefault: false, hidden: false },
+  { id: 'gpt-5.4', label: 'GPT-5.4', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', isDefault: false, hidden: false },
+  { id: 'gpt-5.4-mini', label: 'GPT-5.4 Mini', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', isDefault: false, hidden: false },
+  { id: 'gpt-5.3-codex', label: 'GPT-5.3 Codex', efforts: ['low', 'medium', 'high', 'xhigh'], defaultEffort: 'medium', isDefault: false, hidden: false }
+];
+
+export function parseCodexModelList(response, { includeHidden = false } = {}) {
+  const raw = Array.isArray(response)
+    ? response
+    : Array.isArray(response?.data)
+      ? response.data
+      : Array.isArray(response?.result?.data)
+        ? response.result.data
+        : [];
+  const out = [];
+  for (const item of raw) {
+    if (!item || typeof item !== 'object') continue;
+    const id = String(item.id || item.model || '').trim();
+    if (!id) continue;
+    const hidden = Boolean(item.hidden);
+    if (hidden && !includeHidden) continue;
+    const supported = Array.isArray(item.supportedReasoningEfforts)
+      ? item.supportedReasoningEfforts
+          .map((e) => (typeof e === 'string' ? e : e?.reasoningEffort))
+          .filter((e) => typeof e === 'string' && e)
+      : Array.isArray(item.efforts)
+        ? item.efforts.filter((e) => typeof e === 'string' && e)
+        : ['low', 'medium', 'high', 'xhigh'];
+    const defaultEffort = String(item.defaultReasoningEffort || item.defaultEffort || supported[0] || '');
+    out.push({
+      id,
+      label: String(item.displayName || item.label || id),
+      efforts: supported,
+      defaultEffort,
+      isDefault: Boolean(item.isDefault),
+      hidden
+    });
+  }
+  return out;
+}
+
+export function codexPermissionConfig(mode = 'auto') {
+  switch (mode) {
+    case 'plan':
+      return { approvalPolicy: 'untrusted', sandbox: 'read-only', execArgs: ['--sandbox', 'read-only'] };
+    case 'bypass':
+      return { approvalPolicy: 'never', sandbox: 'danger-full-access', execArgs: ['--dangerously-bypass-approvals-and-sandbox'] };
+    case 'manual':
+    case 'accept-edits':
+    case 'auto':
+    default:
+      return { approvalPolicy: 'on-request', sandbox: 'danger-full-access', execArgs: ['--sandbox', 'danger-full-access'] };
+  }
+}
+
+export function generateCodexRules(mode = 'auto') {
+  const basicReadAllow = [
+    'prefix_rule(pattern = ["pwd"], decision = "allow")',
+    'prefix_rule(pattern = ["ls"], decision = "allow")',
+    'prefix_rule(pattern = ["cat"], decision = "allow")',
+    'prefix_rule(pattern = ["head"], decision = "allow")',
+    'prefix_rule(pattern = ["tail"], decision = "allow")',
+    'prefix_rule(pattern = ["wc"], decision = "allow")',
+    'prefix_rule(pattern = ["which"], decision = "allow")',
+    'prefix_rule(pattern = ["echo"], decision = "allow")'
+  ];
+  const standardReadAllow = [
+    'prefix_rule(pattern = ["rg"], decision = "allow")',
+    'prefix_rule(pattern = ["grep"], decision = "allow")',
+    'prefix_rule(pattern = ["find"], decision = "allow")',
+    'prefix_rule(pattern = ["sort"], decision = "allow")',
+    'prefix_rule(pattern = ["uniq"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "status"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "diff"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "log"], decision = "allow")'
+  ];
+  const expandedAutoAllow = [
+    'prefix_rule(pattern = ["date"], decision = "allow")',
+    'prefix_rule(pattern = ["uname"], decision = "allow")',
+    'prefix_rule(pattern = ["whoami"], decision = "allow")',
+    'prefix_rule(pattern = ["id"], decision = "allow")',
+    'prefix_rule(pattern = ["hostname"], decision = "allow")',
+    'prefix_rule(pattern = ["df"], decision = "allow")',
+    'prefix_rule(pattern = ["du"], decision = "allow")',
+    'prefix_rule(pattern = ["free"], decision = "allow")',
+    'prefix_rule(pattern = ["ps"], decision = "allow")',
+    'prefix_rule(pattern = ["top"], decision = "allow")',
+    'prefix_rule(pattern = ["env"], decision = "allow")',
+    'prefix_rule(pattern = ["printenv"], decision = "allow")',
+    'prefix_rule(pattern = ["realpath"], decision = "allow")',
+    'prefix_rule(pattern = ["dirname"], decision = "allow")',
+    'prefix_rule(pattern = ["basename"], decision = "allow")',
+    'prefix_rule(pattern = ["stat"], decision = "allow")',
+    'prefix_rule(pattern = ["file"], decision = "allow")',
+    'prefix_rule(pattern = ["md5sum"], decision = "allow")',
+    'prefix_rule(pattern = ["sha256sum"], decision = "allow")',
+    'prefix_rule(pattern = ["xxd"], decision = "allow")',
+    'prefix_rule(pattern = ["jq"], decision = "allow")',
+    'prefix_rule(pattern = ["yq"], decision = "allow")',
+    'prefix_rule(pattern = ["sed", "-n"], decision = "allow")',
+    'prefix_rule(pattern = ["awk"], decision = "allow")',
+    'prefix_rule(pattern = ["cut"], decision = "allow")',
+    'prefix_rule(pattern = ["tr"], decision = "allow")',
+    'prefix_rule(pattern = ["tee"], decision = "allow")',
+    'prefix_rule(pattern = ["xargs"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "show"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "rev-parse"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "branch"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "remote"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "tag"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "config", "--get"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "config", "--list"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "ls-files"], decision = "allow")',
+    'prefix_rule(pattern = ["git", "blame"], decision = "allow")',
+    'prefix_rule(pattern = ["npm", "test"], decision = "allow")',
+    'prefix_rule(pattern = ["npm", "run"], decision = "allow")',
+    'prefix_rule(pattern = ["npx"], decision = "allow")',
+    'prefix_rule(pattern = ["node", "--test"], decision = "allow")',
+    'prefix_rule(pattern = ["node", "-v"], decision = "allow")',
+    'prefix_rule(pattern = ["node", "--version"], decision = "allow")',
+    'prefix_rule(pattern = ["node", "-p"], decision = "allow")',
+    'prefix_rule(pattern = ["node", "-e"], decision = "allow")',
+    'prefix_rule(pattern = ["python3", "-c"], decision = "allow")',
+    'prefix_rule(pattern = ["python3", "-m", "py_compile"], decision = "allow")',
+    'prefix_rule(pattern = ["python3", "-m", "unittest"], decision = "allow")',
+    'prefix_rule(pattern = ["pytest"], decision = "allow")',
+    'prefix_rule(pattern = ["cargo", "check"], decision = "allow")',
+    'prefix_rule(pattern = ["cargo", "test"], decision = "allow")',
+    'prefix_rule(pattern = ["go", "test"], decision = "allow")',
+    'prefix_rule(pattern = ["go", "vet"], decision = "allow")',
+    'prefix_rule(pattern = ["tsc"], decision = "allow")'
+  ];
+  const promptRules = [
+    'prefix_rule(pattern = ["rm"], decision = "prompt")',
+    'prefix_rule(pattern = ["mv"], decision = "prompt")',
+    'prefix_rule(pattern = ["chmod"], decision = "prompt")',
+    'prefix_rule(pattern = ["chown"], decision = "prompt")',
+    'prefix_rule(pattern = ["curl"], decision = "prompt")',
+    'prefix_rule(pattern = ["wget"], decision = "prompt")',
+    'prefix_rule(pattern = ["ssh"], decision = "prompt")',
+    'prefix_rule(pattern = ["scp"], decision = "prompt")',
+    'prefix_rule(pattern = ["git", "push"], decision = "prompt")',
+    'prefix_rule(pattern = ["git", "reset"], decision = "prompt")',
+    'prefix_rule(pattern = ["git", "clean"], decision = "prompt")'
+  ];
+  const manualExtraPrompts = [
+    'prefix_rule(pattern = ["git"], decision = "prompt")',
+    'prefix_rule(pattern = ["npm"], decision = "prompt")',
+    'prefix_rule(pattern = ["npx"], decision = "prompt")',
+    'prefix_rule(pattern = ["node"], decision = "prompt")',
+    'prefix_rule(pattern = ["python3"], decision = "prompt")',
+    'prefix_rule(pattern = ["pytest"], decision = "prompt")',
+    'prefix_rule(pattern = ["cargo"], decision = "prompt")',
+    'prefix_rule(pattern = ["go"], decision = "prompt")',
+    'prefix_rule(pattern = ["tsc"], decision = "prompt")',
+    'prefix_rule(pattern = ["cp"], decision = "prompt")',
+    'prefix_rule(pattern = ["mkdir"], decision = "prompt")',
+    'prefix_rule(pattern = ["touch"], decision = "prompt")'
+  ];
+  const forbiddenRules = [
+    'prefix_rule(pattern = ["su"], decision = "forbidden")',
+    'prefix_rule(pattern = ["sudo"], decision = "forbidden")',
+    'prefix_rule(pattern = ["tsu"], decision = "forbidden")',
+    'prefix_rule(pattern = ["magisk"], decision = "forbidden")',
+    'prefix_rule(pattern = ["ksud"], decision = "forbidden")',
+    'prefix_rule(pattern = ["apd"], decision = "forbidden")',
+    'prefix_rule(pattern = ["nsenter"], decision = "forbidden")',
+    'prefix_rule(pattern = ["chroot"], decision = "forbidden")',
+    'prefix_rule(pattern = ["mount"], decision = "forbidden")',
+    'prefix_rule(pattern = ["umount"], decision = "forbidden")',
+    'prefix_rule(pattern = ["dd"], decision = "forbidden")',
+    'prefix_rule(pattern = ["mkfs"], decision = "forbidden")',
+    'prefix_rule(pattern = ["reboot"], decision = "forbidden")',
+    'prefix_rule(pattern = ["shutdown"], decision = "forbidden")',
+    'prefix_rule(pattern = ["setenforce"], decision = "forbidden")',
+    'prefix_rule(pattern = ["iptables"], decision = "forbidden")',
+    'prefix_rule(pattern = ["nft"], decision = "forbidden")',
+    'prefix_rule(pattern = ["rm", "-rf", "/"], decision = "forbidden")',
+    'prefix_rule(pattern = ["rm", "-rf", "/home/thanh"], decision = "forbidden")'
+  ];
+
+  let allows = basicReadAllow;
+  let prompts = promptRules;
+  if (mode === 'manual') {
+    allows = basicReadAllow;
+    prompts = [...promptRules, ...manualExtraPrompts];
+  } else if (mode === 'plan') {
+    allows = [...basicReadAllow, ...standardReadAllow];
+    prompts = promptRules;
+  } else {
+    // auto, accept-edits, bypass
+    allows = [...basicReadAllow, ...standardReadAllow, ...expandedAutoAllow];
+    prompts = promptRules;
+  }
+
+  return [...allows, '', ...prompts, '', ...forbiddenRules, ''].join('\n');
+}
+
+export function codexConfigArgs(configPath, options = {}) {
   let android = {};
-  if (fs.existsSync(configPath)) android = JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers?.android || {};
+  if (configPath && fs.existsSync(configPath)) android = JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers?.android || {};
+  const perm = codexPermissionConfig(options.mode || 'auto');
   // Credentials are inherited by name, never placed in argv or persisted configuration.
   const config = {
     'mcp_servers.android.command': android.command || 'node',
@@ -15,10 +218,11 @@ export function codexConfigArgs(configPath) {
     'mcp_servers.android.env.TURBO_ANDROID_URL': android.env?.TURBO_ANDROID_URL || 'http://127.0.0.1:8765',
     'mcp_servers.android.env_vars': ['TURBO_ANDROID_TOKEN', 'TURBO_SESSION_ID'],
     developer_instructions: SYSTEM_PROMPT_APPEND,
-    sandbox_mode: 'danger-full-access', approval_policy: 'on-request'
+    sandbox_mode: perm.sandbox,
+    approval_policy: perm.approvalPolicy
   };
   let servers = {};
-  try { servers = JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers || {}; } catch {}
+  try { if (configPath) servers = JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers || {}; } catch {}
   for (const [name, server] of Object.entries(servers)) {
     if (name === 'android') continue;
     for (const key of ['command', 'args', 'env', 'url']) if (server[key] !== undefined) {
@@ -26,8 +230,19 @@ export function codexConfigArgs(configPath) {
       else config[`mcp_servers.${JSON.stringify(name)}.${key}`] = server[key];
     }
   }
+  if (options.model && options.model !== 'default') {
+    config.model = options.model;
+  }
+  if (options.effort) {
+    config.model_reasoning_effort = options.effort;
+  }
+  if (options.autoCompact && options.autoCompact.enabled !== false && Number(options.contextWindow) > 0) {
+    const pct = Number(options.autoCompact.percent) || 75;
+    config.model_auto_compact_token_limit = Math.floor((pct * Number(options.contextWindow)) / 100);
+  }
   return Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]);
 }
+
 
 function toolInfo(item) {
   const type = item.type;
@@ -53,6 +268,18 @@ export function mapCodexItem(item, completed = false) {
 export function createCodexAdapter(ctx) {
   const states = new Map();
   const emit = ctx.emitEvent;
+
+  function effectiveMode(s) {
+    return ctx.effectivePermissionMode?.(s) || s?.permissionMode || ctx.settings?.()?.permissionMode || 'auto';
+  }
+
+  function effectiveAutoCompact(s) {
+    if (ctx.effectiveAutoCompact) return ctx.effectiveAutoCompact(s);
+    const settings = ctx.settings?.() || {};
+    const ac = s?.autoCompact ?? settings?.autoCompactByAgent?.codex ?? settings?.autoCompact ?? { enabled: true, percent: 75 };
+    return { enabled: ac?.enabled !== false, percent: Number(ac?.percent) || 75 };
+  }
+
   function remember(s, id) {
     if (!id || s.vendorSessionIds.codex === id) return;
     s.vendorSessionIds.codex = id; ctx.saveSessionMeta(s);
@@ -86,15 +313,23 @@ export function createCodexAdapter(ctx) {
     const item = st.items.get(p.itemId);
     const command = msg.method === 'item/commandExecution/requestApproval';
     const tool = command ? 'Bash' : 'Edit';
-    const input = command ? { command: p.command ?? item?.command ?? '', reason: p.reason } : { changes: item?.changes || [], reason: p.reason, grantRoot: p.grantRoot };
-    // An explicit server escalation must be shown even when the command looks read-only.
-    const policy = evaluatePolicy(tool, input, { cwd: s.cwd });
+    const changes = Array.isArray(p.changes) ? p.changes : (item?.changes || []);
+    const input = command
+      ? { command: p.command ?? item?.command ?? '', reason: p.reason }
+      : { changes, ...(p.file_path || p.path ? { file_path: p.file_path || p.path } : {}), reason: p.reason, grantRoot: p.grantRoot };
+    const mode = effectiveMode(s);
+    const policy = evaluatePolicy(tool, input, { cwd: s.cwd, mode });
     let decision = policy.decision;
-    if (decision !== 'deny') {
-      const resolution = await ctx.requestUserApproval(s, { tool, input, summary: summarizeToolUse(tool, input), risk: 'medium' });
-      decision = resolution.decision;
-    } else {
+    if (decision === 'deny') {
       ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary });
+    } else if (mode === 'bypass' && decision === 'allow') {
+      decision = 'allow';
+    } else if (!command && (mode === 'accept-edits' || mode === 'auto') && decision === 'allow') {
+      decision = 'allow';
+    } else {
+      // An explicit server escalation must be shown even when the command looks read-only.
+      const resolution = await ctx.requestUserApproval(s, { tool, input, summary: summarizeToolUse(tool, input), risk: policy.risk || 'medium' });
+      decision = resolution.decision;
     }
     if (!st.closed) write(st, { id: msg.id, result: { decision: !st.stopped && decision === 'allow' ? 'accept' : 'decline' } });
   }
@@ -110,10 +345,19 @@ export function createCodexAdapter(ctx) {
     }
     let decision = 'allow';
     if (p.serverName !== 'android') {
+      const mode = effectiveMode(s);
       const tool = `mcp__${p.serverName}__${meta.tool_name}`;
       const input = meta.tool_params || {};
-      const resolution = await ctx.requestUserApproval(s, { tool, input, summary: summarizeToolUse(tool, input), risk: 'medium' });
-      decision = resolution.decision;
+      const policy = evaluatePolicy(tool, input, { cwd: s.cwd, mode });
+      if (policy.decision === 'deny') {
+        ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary });
+        decision = 'deny';
+      } else if (policy.decision === 'allow') {
+        decision = 'allow';
+      } else {
+        const resolution = await ctx.requestUserApproval(s, { tool, input, summary: summarizeToolUse(tool, input), risk: policy.risk || 'medium' });
+        decision = resolution.decision;
+      }
     }
     if (!st.closed) write(st, { id: msg.id, result: { action: !st.stopped && decision === 'allow' ? 'accept' : 'decline', content: {} } });
   }
@@ -121,10 +365,18 @@ export function createCodexAdapter(ctx) {
     if (st.finished || st.stopped) return;
     st.finished = true; st.busy = false;
     const finish = () => {
-      emit(s, { type: 'result', costUsd: 0, durationMs: Date.now() - st.startedAt, numTurns: 1,
+      const resultEv = {
+        type: 'result',
+        costUsd: 0,
+        durationMs: Date.now() - st.startedAt,
+        numTurns: 1,
         inputTokens: usage.inputTokens ?? usage.input_tokens ?? 0,
         outputTokens: usage.outputTokens ?? usage.output_tokens ?? 0,
-        cachedInputTokens: usage.cachedInputTokens ?? usage.cached_input_tokens ?? 0 });
+        cachedInputTokens: usage.cachedInputTokens ?? usage.cached_input_tokens ?? 0,
+        ...(st.contextTokens ? { contextTokens: st.contextTokens } : {}),
+        ...(st.contextWindow ? { contextWindow: st.contextWindow } : {})
+      };
+      emit(s, resultEv);
       if (error) fail(s, st, error);
       else emit(s, { type: 'status', state: 'idle', detail: 'Hoàn tất' });
       ctx.cancelSessionApprovals(s.id, 'Lượt Codex đã kết thúc');
@@ -157,7 +409,22 @@ export function createCodexAdapter(ctx) {
     }
     if (method === 'thread/started' || method === 'thread.started') remember(s, p.thread?.id || p.thread_id);
     if (method === 'turn/started') st.turnId = p.turn?.id;
-    if (method === 'thread/tokenUsage/updated') st.usage = p.tokenUsage?.last || {};
+    if (method === 'thread/tokenUsage/updated') {
+      const last = p.tokenUsage?.last || {};
+      st.usage = last;
+      if (Number(p.tokenUsage?.modelContextWindow) > 0) {
+        st.contextWindow = Number(p.tokenUsage.modelContextWindow);
+        s.lastContextWindow = st.contextWindow;
+      }
+      const used = Number(
+        last.totalTokens ??
+        last.total_tokens ??
+        (Number(last.inputTokens ?? last.input_tokens ?? 0) +
+         Number(last.cachedInputTokens ?? last.cached_input_tokens ?? 0) +
+         Number(last.outputTokens ?? last.output_tokens ?? 0))
+      );
+      if (used > 0) st.contextTokens = used;
+    }
     if (method === 'item/agentMessage/delta') emit(s, { type: 'assistant_text', text: p.delta || '', partial: true });
     if (['item/started', 'item/completed', 'item.started', 'item.completed'].includes(method) && p.item) {
       st.items.set(p.item.id, p.item);
@@ -185,7 +452,17 @@ export function createCodexAdapter(ctx) {
     if (method === 'turn.failed' || (method === 'error' && !p.willRetry)) fail(s, st, p.error || { message: p.message || 'Lỗi từ Codex' });
   }
   function launch(s, st, args) {
-    const child = spawnAsThanh(findBinaryInPath('codex') || 'codex', [...codexConfigArgs(ctx.adapterConfig?.('codex', s).file || ctx.mcpConfigPath), ...(s.model ? ['-c', `model=${JSON.stringify(s.model)}`] : []), ...args], s, ctx.mcpToken, ctx.spawnImpl);
+    const mode = effectiveMode(s);
+    const ac = effectiveAutoCompact(s);
+    const contextWindow = Number(s.lastContextWindow || st.contextWindow || 0);
+    const cfgArgs = codexConfigArgs(ctx.adapterConfig?.('codex', s).file || ctx.mcpConfigPath, {
+      mode,
+      model: s.model,
+      effort: s.effort,
+      autoCompact: ac,
+      contextWindow
+    });
+    const child = spawnAsThanh(findBinaryInPath('codex') || 'codex', [...cfgArgs, ...args], s, ctx.mcpToken, ctx.spawnImpl);
     st.child = child; s.proc = child;
     readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (raw) => line(s, st, raw));
     child.stdin.on('error', (e) => fail(s, st, e));
@@ -204,30 +481,55 @@ export function createCodexAdapter(ctx) {
     return child;
   }
   function newState(s) {
-    const st = { nextId: 0, pending: new Map(), items: new Map(), stderr: '', startedAt: Date.now(), busy: true };
+    const st = { nextId: 0, pending: new Map(), items: new Map(), stderr: '', startedAt: Date.now(), busy: true, contextWindow: s.lastContextWindow };
     states.set(s.id, st); return st;
   }
   function execTurn(s, text) {
     const st = newState(s); st.exec = true;
     emit(s, { type: 'status', state: 'running', detail: 'Codex exec dự phòng: không hỏi duyệt được; lệnh cần duyệt theo codex.rules sẽ bị từ chối.' });
+    const perm = codexPermissionConfig(effectiveMode(s));
     const id = s.vendorSessionIds.codex;
-    const args = id ? ['exec', 'resume', '--json', '--skip-git-repo-check', id, '-'] : ['exec', '--json', '--sandbox', 'danger-full-access', '--skip-git-repo-check', '-'];
+    const args = id ? ['exec', 'resume', '--json', '--skip-git-repo-check', id, '-'] : ['exec', '--json', ...perm.execArgs, '--skip-git-repo-check', '-'];
     // Approval policy never prevents exec from blocking on an unavailable UI.
     const child = launch(s, st, ['-c', 'approval_policy="never"', ...args]);
     child.stdin.end(text);
   }
+  function buildRespawnSig(s) {
+    const mode = effectiveMode(s);
+    const ac = effectiveAutoCompact(s);
+    return JSON.stringify({
+      mode,
+      model: (s.model && s.model !== 'default') ? s.model : '',
+      effort: s.effort || '',
+      acEnabled: Boolean(ac.enabled),
+      acPercent: Number(ac.percent) || 75
+    });
+  }
   async function start(s) {
     let st = states.get(s.id);
-    if (st && !st.closed && !st.stopped && st.initialized) return st;
+    const sig = buildRespawnSig(s);
+    if (st && !st.closed && !st.stopped && st.initialized) {
+      if (!st.configSig || st.configSig === sig) return st;
+      st.stopped = true;
+      clearPending(st);
+      stopProcess(s);
+    }
     st = newState(s);
+    st.configSig = sig;
     launch(s, st, ['app-server']);
     await rpc(st, 'initialize', { clientInfo: { name: 'turbo_android', title: 'Turbo Android', version: '0.1.0' } });
     if (st.stopped) return st;
     write(st, { method: 'initialized', params: {} }); st.initialized = true;
     const threadId = s.vendorSessionIds.codex;
+    const perm = codexPermissionConfig(effectiveMode(s));
+    const model = (s.model && s.model !== 'default') ? s.model : undefined;
     const result = await rpc(st, threadId ? 'thread/resume' : 'thread/start', {
-      ...(threadId ? { threadId } : {}), cwd: s.cwd, approvalPolicy: 'on-request', sandbox: 'danger-full-access',
-      ...(s.model ? { model: s.model } : {}), developerInstructions: SYSTEM_PROMPT_APPEND
+      ...(threadId ? { threadId } : {}),
+      cwd: s.cwd,
+      approvalPolicy: perm.approvalPolicy,
+      sandbox: perm.sandbox,
+      ...(model ? { model } : {}),
+      developerInstructions: SYSTEM_PROMPT_APPEND
     });
     remember(s, result.thread.id);
     return st;
@@ -244,13 +546,32 @@ export function createCodexAdapter(ctx) {
       st = await start(s);
       if (st.stopped) return;
       st.busy = true; st.finished = false; st.failed = false; st.startedAt = Date.now(); st.usage = {}; st.items.clear();
-      const response = await rpc(st, 'turn/start', { threadId: s.vendorSessionIds.codex, ...(s.model ? { model: s.model } : {}), input: [{ type: 'text', text, text_elements: [] }] });
+      const model = (s.model && s.model !== 'default') ? s.model : undefined;
+      const response = await rpc(st, 'turn/start', {
+        threadId: s.vendorSessionIds.codex,
+        ...(model ? { model } : {}),
+        ...(s.effort ? { effort: s.effort } : {}),
+        input: [{ type: 'text', text, text_elements: [] }]
+      });
       st.turnId = response.turn?.id;
     } catch (e) {
       const st = states.get(s.id);
       if (st?.fallback && !st.stopped) execTurn(s, text);
       else if (st) { fail(s, st, e); stopProcess(s); }
     }
+  }
+  async function compact(s) {
+    let st = states.get(s.id);
+    const prevTokens = st?.contextTokens;
+    if (!st || st.closed || st.stopped || !st.initialized) {
+      if (!s.vendorSessionIds?.codex) return {};
+      st = await start(s);
+    }
+    const threadId = s.vendorSessionIds?.codex;
+    if (!threadId) return {};
+    await rpc(st, 'thread/compact/start', { threadId });
+    const after = st.contextTokens && st.contextTokens !== prevTokens ? st.contextTokens : undefined;
+    return after ? { after } : {};
   }
   function stop(s) {
     const st = states.get(s.id); if (!st) return;
@@ -259,5 +580,5 @@ export function createCodexAdapter(ctx) {
     if (!st.exec && st.turnId) write(st, { id: ++st.nextId, method: 'turn/interrupt', params: { threadId: s.vendorSessionIds.codex, turnId: st.turnId } });
     clearPending(st); stopProcess(s);
   }
-  return { start, resume: start, send, stop, answerApproval: approval };
+  return { start, resume: start, send, compact, stop, answerApproval: approval };
 }

@@ -388,9 +388,9 @@ fun TerminalScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(52.dp)
+                .height(56.dp)
                 .background(PanelBg)
-                .padding(horizontal = 12.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onToggleSidePanel != null) {
@@ -404,10 +404,11 @@ fun TerminalScreen(
             val projName = projectRoot.trimEnd('/').substringAfterLast('/').ifEmpty { projectRoot }
             Row(
                 modifier = Modifier
-                    .height(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .height(36.dp)
+                    .widthIn(max = 200.dp)
+                    .surfaceCard(radius = 10.dp, bg = CardSurface)
                     .clickable { showProjectSwitcher = true }
-                    .padding(horizontal = 9.dp),
+                    .padding(horizontal = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LineIcon(Ic.FOLDER, ClaudeAmber, size = 14.dp)
@@ -415,12 +416,14 @@ fun TerminalScreen(
                 Text(
                     text = projName,
                     color = TextPrimary,
-                    fontSize = 12.sp,
+                    fontSize = 12.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 Spacer(Modifier.width(4.dp))
-                LineIcon(Ic.CHEVRON_DOWN, TextMuted, size = 11.dp)
+                LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 12.dp)
             }
 
             Spacer(Modifier.width(8.dp))
@@ -437,7 +440,7 @@ fun TerminalScreen(
                     val selected = term.id == activeTerminal?.id
                     Row(
                         modifier = Modifier
-                            .height(34.dp)
+                            .height(36.dp)
                             .clip(RoundedCornerShape(9.dp))
                             .background(if (selected) ElevatedSurface else CardSurface)
                             .border(
@@ -465,12 +468,12 @@ fun TerminalScreen(
                         Spacer(Modifier.width(6.dp))
                         Box(
                             modifier = Modifier
-                                .size(18.dp)
+                                .size(24.dp)
                                 .clip(CircleShape)
                                 .clickable { closeTerminalTab(term) },
                             contentAlignment = Alignment.Center,
                         ) {
-                            LineIcon(Ic.CLOSE, TextMuted, size = 11.dp)
+                            LineIcon(Ic.CLOSE, TextSecondary, size = 12.dp)
                         }
                     }
                 }
@@ -479,14 +482,14 @@ fun TerminalScreen(
                 val canAdd = terminals.count { it.alive } < MAX_TERMINALS && !spawning
                 Row(
                     modifier = Modifier
-                        .height(32.dp)
+                        .height(36.dp)
                         .surfaceCard(
-                            radius = 8.dp,
+                            radius = 9.dp,
                             bg = if (canAdd) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
                             borderColor = if (canAdd) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
                         )
                         .clickable(enabled = canAdd) { spawnNewTerminal(projectRoot) }
-                        .padding(horizontal = 9.dp),
+                        .padding(horizontal = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (spawning) {
@@ -498,7 +501,7 @@ fun TerminalScreen(
                     Text(
                         text = "Mới (${terminals.count { it.alive }}/$MAX_TERMINALS)",
                         color = if (canAdd) ClaudeAmber else TextMuted,
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = FontWeight.Bold,
                         style = TextStyle(fontFeatureSettings = "tnum"),
                     )
@@ -510,24 +513,24 @@ fun TerminalScreen(
             // Điều chỉnh cỡ chữ (− / +)
             Row(
                 modifier = Modifier
-                    .height(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .height(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .padding(horizontal = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(28.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { adjustFontSize(fontSizeSp - 1) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.MINUS, TextSecondary, size = 12.dp)
+                    LineIcon(Ic.MINUS, TextSecondary, size = 13.dp)
                 }
                 Text(
                     text = "${fontSizeSp}sp",
                     color = TextPrimary,
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
                     fontWeight = FontWeight.SemiBold,
                     style = TextStyle(fontFeatureSettings = "tnum"),
@@ -535,20 +538,20 @@ fun TerminalScreen(
                 )
                 Box(
                     modifier = Modifier
-                        .size(24.dp)
+                        .size(28.dp)
                         .clip(RoundedCornerShape(6.dp))
                         .clickable { adjustFontSize(fontSizeSp + 1) },
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.PLUS, TextSecondary, size = 12.dp)
+                    LineIcon(Ic.PLUS, TextSecondary, size = 13.dp)
                 }
             }
 
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .size(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .clickable(onClick = onOpenCommandPalette),
                 contentAlignment = Alignment.Center,
             ) {

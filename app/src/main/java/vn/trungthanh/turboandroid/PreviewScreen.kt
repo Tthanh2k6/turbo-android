@@ -273,17 +273,18 @@ fun PreviewScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(56.dp)
                 .background(PanelBg)
-                .padding(horizontal = 14.dp, vertical = 9.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(Ic.EYE, ClaudeAmber, boxSize = 34.dp, radius = 9.dp, iconSize = 17.dp)
+            IconTile(Ic.EYE, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
             Spacer(Modifier.width(10.dp))
             Column {
                 Text(
                     text = "Xem trước Web",
                     color = TextPrimary,
-                    fontSize = 15.sp,
+                    fontSize = 15.5.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                 )
@@ -292,12 +293,12 @@ fun PreviewScreen(
                         if (useDaemonProxy) "/api/preview/$activePort$activePath"
                         else "http://127.0.0.1:$activePort$activePath"
                     },
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 11.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.width(180.dp),
+                    modifier = Modifier.width(190.dp),
                 )
             }
 
@@ -314,7 +315,7 @@ fun PreviewScreen(
                 if (listeningPorts.isEmpty()) {
                     Text(
                         text = if (loadingPorts) "Đang quét cổng…" else "Chưa phát hiện cổng mở · Nhập cổng bên dưới",
-                        color = TextMuted,
+                        color = TextSecondary,
                         fontSize = 11.5.sp,
                         fontFamily = FontFamily.Monospace,
                     )
@@ -323,16 +324,16 @@ fun PreviewScreen(
                         val selected = pItem.port == activePort
                         Row(
                             modifier = Modifier
-                                .height(30.dp)
+                                .height(34.dp)
                                 .surfaceCard(
-                                    radius = 8.dp,
+                                    radius = 9.dp,
                                     bg = if (selected) CodexGreen.copy(alpha = 0.16f) else CardSurface,
                                     borderColor = if (selected) CodexGreen.copy(alpha = 0.55f) else Hairline,
                                 )
                                 .clickable {
                                     navigateWebView(port = pItem.port, path = "/")
                                 }
-                                .padding(horizontal = 9.dp),
+                                .padding(horizontal = 10.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             StatusDot(if (selected) CodexGreen else TextMuted, size = 6.dp)
@@ -349,7 +350,7 @@ fun PreviewScreen(
                                 Spacer(Modifier.width(4.dp))
                                 Text(
                                     text = pItem.process.take(12),
-                                    color = TextMuted,
+                                    color = TextSecondary,
                                     fontSize = 10.5.sp,
                                     fontFamily = FontFamily.Monospace,
                                 )
@@ -364,14 +365,14 @@ fun PreviewScreen(
             // Công tắc Tự tải lại khi Agent sửa tệp
             Row(
                 modifier = Modifier
-                    .height(32.dp)
+                    .height(36.dp)
                     .surfaceCard(
-                        radius = 8.dp,
+                        radius = 9.dp,
                         bg = if (autoReloadOnFileChange) ClaudeAmber.copy(alpha = 0.15f) else CardSurface,
                         borderColor = if (autoReloadOnFileChange) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
                     )
                     .clickable { autoReloadOnFileChange = !autoReloadOnFileChange }
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 StatusDot(
@@ -382,7 +383,7 @@ fun PreviewScreen(
                 Text(
                     text = "Tự tải lại khi sửa tệp",
                     color = if (autoReloadOnFileChange) TextPrimary else TextSecondary,
-                    fontSize = 11.5.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -390,8 +391,8 @@ fun PreviewScreen(
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .size(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .clickable(onClick = onOpenCommandPalette),
                 contentAlignment = Alignment.Center,
             ) {

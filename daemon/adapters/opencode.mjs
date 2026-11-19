@@ -9,6 +9,49 @@ export const LOGIN_ERROR =
   'OpenCode chưa đăng nhập, mở terminal chạy `opencode auth` bằng user thanh rồi thử lại.';
 export const DEFAULT_OPENCODE_PORT = 4096;
 export const DEFAULT_OPENCODE_IDLE_MS = 15 * 60 * 1000;
+export const OPENCODE_EFFORTS = ['minimal', 'low', 'medium', 'high', 'max'];
+
+export function opencodePermissionConfig(mode = 'auto') {
+  switch (mode) {
+    case 'manual': return { edit: 'ask', bash: 'ask' };
+    case 'accept-edits': return { edit: 'allow', bash: 'ask' };
+    case 'plan': return { edit: 'deny', bash: 'deny' };
+    case 'bypass': return { edit: 'allow', bash: 'allow' };
+    case 'auto':
+    default:
+      return { edit: 'allow', bash: 'ask' };
+  }
+}
+
+export function opencodePermissionRuleset(mode = 'auto') {
+  const cfg = opencodePermissionConfig(mode);
+  return [
+    { permission: 'edit', pattern: '*', action: cfg.edit },
+    { permission: 'bash', pattern: '*', action: cfg.bash }
+  ];
+}
+
+export function parseOpenCodeModelsOutput(output = '') {
+  const ids = String(output || '')
+    .split('\n')
+    .map((s) => s.trim())
+    .filter((s) => s.includes('/'));
+  const list = ids.length ? ids : [`opencode/${FREE_MODEL}`];
+  const seen = new Set();
+  const models = [];
+  for (const id of list) {
+    if (seen.has(id)) continue;
+    seen.add(id);
+    models.push({
+      id,
+      label: id,
+      efforts: [...OPENCODE_EFFORTS],
+      defaultEffort: '',
+      isDefault: models.length === 0
+    });
+  }
+  return models;
+}
 
 function normalizeToolName(raw) {
   const name = String(raw || '').trim();
@@ -63,7 +106,7 @@ function mapPermissionToPolicyInput(props) {
 }
 
 export function parseModel(value) {
-  if (!value) return { providerID: 'opencode', modelID: FREE_MODEL };
+  if (!value || value === 'default') return { providerID: 'opencode', modelID: FREE_MODEL };
   if (typeof value === 'object' && value.providerID && value.modelID) return value;
   const split = String(value).indexOf('/');
   if (split < 1 || split === value.length - 1) throw new Error('OpenCode model must be provider/model');
@@ -75,6 +118,17 @@ export function createOpenCodeAdapter(ctx) {
   const states = new Map();
   const byVendorId = new Map();
   const configuredMcp = new Map();
+
+  function effectiveMode(session) {
+    return ctx.effectivePermissionMode?.(session) || session?.permissionMode || ctx.settings?.()?.permissionMode || 'auto';
+  }
+
+  function effectiveAutoCompact(session) {
+    if (ctx.effectiveAutoCompact) return ctx.effectiveAutoCompact(session);
+    const settings = ctx.settings?.() || {};
+    const ac = session?.autoCompact ?? settings?.autoCompactByAgent?.opencode ?? settings?.autoCompact ?? { enabled: true, percent: 75 };
+    return { enabled: ac?.enabled !== false, percent: Number(ac?.percent) || 75 };
+  }
 
   const port = Number(
     ctx.opencodePort ||
@@ -173,6 +227,12 @@ export function createOpenCodeAdapter(ctx) {
       outputTokens: Number(st.usage.outputTokens ?? 0),
       ...(st.usage.cachedInputTokens
         ? { cachedInputTokens: Number(st.usage.cachedInputTokens) }
+        : {}),
+      ...(st.usage.contextTokens && st.usage.contextWindow
+        ? {
+            contextTokens: Number(st.usage.contextTokens),
+            contextWindow: Number(st.usage.contextWindow)
+          }
         : {})
     });
     emit(session, { type: 'status', state: 'idle', detail: 'Hoàn tất' });
@@ -254,7 +314,8 @@ export function createOpenCodeAdapter(ctx) {
     const { permId, tool, input } = mapPermissionToPolicyInput(props);
     if (!permId) return;
 
-    const policy = evaluatePolicy(tool, input, { cwd: session.cwd });
+    const mode = effectiveMode(session);
+    const policy = evaluatePolicy(tool, input, { cwd: session.cwd, mode });
 
     if (policy.decision === 'allow') {
       ctx.markRecentlyApproved(session.id, tool, input);
@@ -320,6 +381,16 @@ export function createOpenCodeAdapter(ctx) {
       if (cached !== undefined) {
         st.usage.cachedInputTokens = Number(cached);
       }
+      const ctxTokens =
+        source.contextTokens ??
+        tokens.contextTokens ??
+        tokens.total ??
+        (st.usage.inputTokens
+          ? st.usage.inputTokens + (st.usage.cachedInputTokens || 0) + (st.usage.outputTokens || 0)
+          : undefined);
+      const ctxWindow = source.contextWindow ?? tokens.contextWindow ?? tokens.limit;
+      if (Number(ctxTokens) > 0) st.usage.contextTokens = Number(ctxTokens);
+      if (Number(ctxWindow) > 0) st.usage.contextWindow = Number(ctxWindow);
     }
     if (source.cost !== undefined || source.costUsd !== undefined || source.total_cost_usd !== undefined) {
       st.usage.costUsd = Number(source.cost ?? source.costUsd ?? source.total_cost_usd ?? 0);
@@ -557,9 +628,16 @@ export function createOpenCodeAdapter(ctx) {
         for (const [name, server] of Object.entries(config?.servers || {})) mcp[name] = server.url
           ? { type: 'remote', url: server.url, enabled: true }
           : { type: 'local', command: [server.command, ...(server.args || [])], environment: server.env || {}, enabled: true };
+        const mode = effectiveMode(session);
+        const ac = effectiveAutoCompact(session);
+        const opencodeConfig = {
+          mcp,
+          permission: opencodePermissionConfig(mode),
+          compaction: { auto: Boolean(ac.enabled) }
+        };
         const child = spawnAsThanh(findBinaryInPath('opencode') || 'opencode',
           ['serve', '--hostname', '127.0.0.1', '--port', String(port)], session, ctx.mcpToken, ctx.spawnImpl,
-          { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp }) });
+          { OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfig) });
         serverProc = child; serverHolder = { proc: child, stopTimer: null };
         child.stdin?.end();
         let stderr = '';
@@ -665,11 +743,12 @@ export function createOpenCodeAdapter(ctx) {
       if (st.stopped || st.failed) return;
 
       let opencodeId = session.vendorSessionIds?.opencode;
+      const mode = effectiveMode(session);
       if (!opencodeId) {
         const created = await httpJson(
           'POST',
           '/session',
-          { title: session.title },
+          { title: session.title, permission: opencodePermissionRuleset(mode) },
           session.cwd
         );
         if (st.stopped || st.failed) return;
@@ -692,6 +771,7 @@ export function createOpenCodeAdapter(ctx) {
         messageID: `msg_${crypto.randomUUID().replace(/-/g, '')}`,
         parts: [{ type: 'text', text: String(text ?? '') }],
         model: parseModel(session.model),
+        ...(session.effort ? { variant: String(session.effort) } : {}),
         system: SYSTEM_PROMPT_APPEND
       };
       st.userMessages.add(promptBody.messageID);
@@ -714,6 +794,24 @@ export function createOpenCodeAdapter(ctx) {
     } catch (err) {
       failTurn(session, st, err);
     }
+  }
+
+  async function compact(session, { auto = false } = {}) {
+    const opencodeId = session.vendorSessionIds?.opencode;
+    if (!opencodeId) return {};
+    await ensureServer(session);
+    const { providerID, modelID } = parseModel(session.model);
+    const res = await httpJson(
+      'POST',
+      `/session/${encodeURIComponent(opencodeId)}/summarize`,
+      { providerID, modelID, auto: Boolean(auto) },
+      session.cwd
+    );
+    if (res.status >= 400) {
+      throw new Error(res.body?.error || res.raw || `OpenCode POST /session/:id/summarize trả mã ${res.status}`);
+    }
+    const after = Number(res.body?.contextTokens ?? res.body?.tokens?.total ?? 0);
+    return after > 0 ? { after } : {};
   }
 
   function stop(session) {
@@ -744,6 +842,7 @@ export function createOpenCodeAdapter(ctx) {
     start: send,
     resume: send,
     send,
+    compact,
     stop,
     answerApproval: handlePermissionEvent,
     forget(session) {

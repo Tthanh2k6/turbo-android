@@ -1640,12 +1640,27 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
         summary
       };
     }
-    if (mode === 'bypass' && targetPath && !isDanglingSymlinkInsideRoots(targetPath, cwd, [THANH_HOME, '/sdcard', '/storage/emulated', ...(getTempFixtureRoot(cwd) ? [getTempFixtureRoot(cwd)] : [])])) {
-      return {
-        decision: 'allow',
-        by: 'policy',
-        summary
-      };
+    const allowedRoots = [THANH_HOME, '/sdcard', '/storage/emulated', ...(getTempFixtureRoot(cwd) ? [getTempFixtureRoot(cwd)] : [])];
+    if (mode === 'bypass') {
+      if (targetPath && !isDanglingSymlinkInsideRoots(targetPath, cwd, allowedRoots)) {
+        return {
+          decision: 'allow',
+          by: 'policy',
+          summary
+        };
+      }
+      if (
+        !targetPath &&
+        Array.isArray(args.changes) &&
+        args.changes.length > 0 &&
+        args.changes.every((c) => c?.path && !isWriteOutsideAllowedRoots(String(c.path), cwd, cwd) && !isDanglingSymlinkInsideRoots(String(c.path), cwd, allowedRoots))
+      ) {
+        return {
+          decision: 'allow',
+          by: 'policy',
+          summary
+        };
+      }
     }
     return {
       decision: 'ask',

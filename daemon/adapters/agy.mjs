@@ -5,6 +5,7 @@ import { evaluatePolicy, summarizeToolUse, oneLine } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Antigravity chưa đăng nhập, mở terminal chạy `agy` bằng user thanh để đăng nhập rồi thử lại.';
 export const DEFAULT_AGY_MODEL = 'gemini-4-argon-medium';
+export const AGY_EFFORTS = ['low', 'medium', 'high', 'xhigh'];
 export const DEFAULT_AGY_MODELS = [
   'gemini-4-argon-medium',
   'gemini-4-argon-high',
@@ -35,18 +36,122 @@ export const DEFAULT_AGY_MODELS = [
   'gpt-oss-120b-medium'
 ];
 
+const AGY_BASE_METADATA = {
+  'gemini-4-argon': { label: 'Gemini 4 Argon (Khuyên dùng)', defaultEffort: 'medium', isDefault: true },
+  'gemini-4-neon': { label: 'Gemini 4 Neon', defaultEffort: 'high', isDefault: false },
+  'gemini-4-carbon': { label: 'Gemini 4 Carbon (3D / Suy luận sâu)', defaultEffort: 'medium', isDefault: false },
+  'gemini-4-hydrogen': { label: 'Gemini 4 Hydrogen (Nhanh)', defaultEffort: 'medium', isDefault: false },
+  'gemini-pro-orchestrator-argon': { label: 'Gemini Pro Orchestrator (Argon)', defaultEffort: '', isDefault: false },
+  'gemini-pro-orchestrator-neon': { label: 'Gemini Pro Orchestrator (Neon)', defaultEffort: '', isDefault: false },
+  'gemini-pro-orchestrator': { label: 'Gemini Pro Orchestrator', defaultEffort: '', isDefault: false },
+  'gemini-3.8-flash': { label: 'Gemini 3.8 Flash', defaultEffort: 'medium', isDefault: false },
+  'claude-opus-5-5': { label: 'Claude Opus 5.5 (qua Agy)', defaultEffort: 'high', isDefault: false },
+  'claude-sonnet-5-5': { label: 'Claude Sonnet 5.5 (qua Agy)', defaultEffort: 'medium', isDefault: false },
+  'gpt-oss-120b': { label: 'GPT-OSS 120B (qua Agy)', defaultEffort: 'medium', isDefault: false }
+};
+
+export function agyModeForPermissionMode(mode = 'auto') {
+  switch (mode) {
+    case 'manual': return 'default';
+    case 'accept-edits': return 'accept-edits';
+    case 'plan': return 'plan';
+    case 'bypass': return 'auto';
+    case 'auto':
+    default:
+      return 'auto';
+  }
+}
+
+export function splitAgyModelId(modelId) {
+  const raw = String(modelId || '').trim();
+  const m = raw.match(/^(.*)-(low|medium|high|xhigh)$/);
+  if (m && m[1]) {
+    return { baseId: m[1], effort: m[2] };
+  }
+  return { baseId: raw, effort: '' };
+}
+
+export function groupAgyModels(availableModels = DEFAULT_AGY_MODELS, configOptions = null) {
+  const items = [];
+  if (Array.isArray(availableModels)) items.push(...availableModels);
+  if (Array.isArray(configOptions)) {
+    for (const optGroup of configOptions) {
+      if (Array.isArray(optGroup?.options)) items.push(...optGroup.options);
+    }
+  }
+  const map = new Map();
+  for (const item of items) {
+    const rawId = typeof item === 'string'
+      ? item.trim()
+      : String(item?.modelId || item?.value || item?.id || '').trim();
+    if (!rawId) continue;
+    const rawName = typeof item === 'object' && item
+      ? String(item.name || item.label || '').trim()
+      : '';
+    const { baseId, effort } = splitAgyModelId(rawId);
+    let entry = map.get(baseId);
+    if (!entry) {
+      entry = { baseId, effortsSet: new Set(), rawLabel: '' };
+      map.set(baseId, entry);
+    }
+    if (effort) entry.effortsSet.add(effort);
+    if (rawName && !entry.rawLabel) {
+      entry.rawLabel = rawName.replace(/\s*\((?:low|medium|high|xhigh)\)\s*$/i, '').trim();
+    }
+  }
+
+  const baseOrder = Object.keys(AGY_BASE_METADATA);
+  const keys = [...map.keys()].sort((a, b) => {
+    const ia = baseOrder.indexOf(a);
+    const ib = baseOrder.indexOf(b);
+    if (ia !== -1 && ib !== -1) return ia - ib;
+    if (ia !== -1) return -1;
+    if (ib !== -1) return 1;
+    return 0;
+  });
+
+  return keys.map((baseId) => {
+    const entry = map.get(baseId);
+    const meta = AGY_BASE_METADATA[baseId];
+    const efforts = AGY_EFFORTS.filter((e) => entry.effortsSet.has(e));
+    let defaultEffort = '';
+    if (efforts.length > 0) {
+      if (meta?.defaultEffort && efforts.includes(meta.defaultEffort)) {
+        defaultEffort = meta.defaultEffort;
+      } else if (efforts.includes('medium')) {
+        defaultEffort = 'medium';
+      } else if (efforts.includes('high')) {
+        defaultEffort = 'high';
+      } else {
+        defaultEffort = efforts[0];
+      }
+    }
+    return {
+      id: baseId,
+      label: meta?.label || entry.rawLabel || baseId,
+      efforts,
+      defaultEffort,
+      isDefault: baseId === 'gemini-4-argon'
+    };
+  });
+}
+
 const MODELS_CACHE_TTL_MS = 10 * 60 * 1000;
 let cachedModels = null;
+let cachedRawEntries = null;
+let cachedConfigOptions = null;
 let cachedModelsAt = 0;
 
-export function setCachedAgyModels(availableModels) {
+export function setCachedAgyModels(availableModels, configOptions = null) {
   if (!Array.isArray(availableModels) || !availableModels.length) return;
   const ids = availableModels
-    .map((m) => (typeof m === 'string' ? m : m?.modelId))
+    .map((m) => (typeof m === 'string' ? m : m?.modelId || m?.value || m?.id))
     .filter((id) => typeof id === 'string' && id.trim());
   if (!ids.length) return;
   const ordered = [DEFAULT_AGY_MODEL, ...ids.filter((id) => id !== DEFAULT_AGY_MODEL)];
   cachedModels = ordered;
+  cachedRawEntries = availableModels;
+  cachedConfigOptions = configOptions;
   cachedModelsAt = Date.now();
 }
 
@@ -57,8 +162,45 @@ export function getCachedAgyModels() {
   return [...DEFAULT_AGY_MODELS];
 }
 
+export function getGroupedAgyModels() {
+  if (cachedModels && Date.now() - cachedModelsAt < MODELS_CACHE_TTL_MS) {
+    return groupAgyModels(cachedRawEntries || cachedModels, cachedConfigOptions);
+  }
+  return groupAgyModels(DEFAULT_AGY_MODELS);
+}
+
+export function resolveAgyModelId(model, effort = '') {
+  const rawModel = String(model || '').trim();
+  const eff = String(effort || '').trim();
+  if (!rawModel || rawModel === 'default') {
+    return eff ? `gemini-4-argon-${eff}` : DEFAULT_AGY_MODEL;
+  }
+  const { baseId, effort: suffixEffort } = splitAgyModelId(rawModel);
+  const grouped = getGroupedAgyModels();
+  const found = grouped.find((g) => g.id === baseId);
+  if (found) {
+    if (found.efforts.length === 0) return found.id;
+    const chosenEffort = eff || suffixEffort || found.defaultEffort || found.efforts[0];
+    return chosenEffort ? `${found.id}-${chosenEffort}` : found.id;
+  }
+  if (eff) {
+    return `${baseId}-${eff}`;
+  }
+  return rawModel;
+}
+
+export function agySupportsCompact(s) {
+  if (!Array.isArray(s?.availableCommands)) return false;
+  return s.availableCommands.some((cmd) => {
+    const name = typeof cmd === 'string' ? cmd : (cmd?.name || cmd?.id || cmd?.command || '');
+    return String(name).replace(/^\//, '').toLowerCase() === 'compact';
+  });
+}
+
 export function resetCachedAgyModels() {
   cachedModels = null;
+  cachedRawEntries = null;
+  cachedConfigOptions = null;
   cachedModelsAt = 0;
 }
 
@@ -198,6 +340,10 @@ export function createAgyAdapter(ctx) {
   const states = new Map();
   const emit = ctx.emitEvent;
 
+  function effectiveMode(s) {
+    return ctx.effectivePermissionMode?.(s) || s?.permissionMode || ctx.settings?.()?.permissionMode || 'auto';
+  }
+
   function remember(s, id) {
     if (!id || s.vendorSessionIds.agy === id) return;
     s.vendorSessionIds.agy = id;
@@ -249,9 +395,10 @@ export function createAgyAdapter(ctx) {
     if (rawTc.toolCallId) st.toolCalls.set(rawTc.toolCallId, rawTc);
     const info = normalizeAgyToolCall(rawTc);
     ctx.beforeFileEdit?.(s, { toolUseId: String(rawTc.toolCallId || ''), tool: info.tool, input: info.input });
-    const policy = evaluatePolicy(info.tool, info.input, { cwd: s.cwd });
+    const mode = effectiveMode(s);
+    const policy = evaluatePolicy(info.tool, info.input, { cwd: s.cwd, mode });
 
-    if (policy.decision === 'allow') {
+    if (policy.decision === 'allow' || (mode === 'bypass' && policy.decision !== 'deny')) {
       ctx.markRecentlyApproved?.(s.id, info.tool, info.input);
       if (!st.closed) {
         write(st, {
@@ -494,24 +641,56 @@ export function createAgyAdapter(ctx) {
   async function applyModelAndMode(s, st) {
     const sessionId = s.vendorSessionIds.agy;
     if (!sessionId) return;
-    const targetModel = s.model && s.model !== 'default' ? s.model : '';
+    const tasks = [];
+    const targetModel = ((s.model && s.model !== 'default') || s.effort)
+      ? resolveAgyModelId(s.model, s.effort)
+      : '';
     if (targetModel && targetModel !== st.currentModel) {
-      try {
-        await rpc(st, 'session/set_model', { sessionId, modelId: targetModel });
-      } catch {
-        // Fall back gracefully if agy answers method-not-found
-      }
       st.currentModel = targetModel;
+      tasks.push(
+        rpc(st, 'session/set_model', { sessionId, modelId: targetModel }).catch(() => {
+          // Fall back gracefully if agy answers method-not-found
+        })
+      );
     }
-    const targetMode = s.mode && s.mode !== 'default' ? s.mode : '';
+    const targetMode = (s.mode && s.mode !== 'default')
+      ? s.mode
+      : agyModeForPermissionMode(effectiveMode(s));
     if (targetMode && targetMode !== st.currentMode) {
-      try {
-        await rpc(st, 'session/set_mode', { sessionId, modeId: targetMode });
-      } catch {
-        // Fall back gracefully if agy answers method-not-found
-      }
       st.currentMode = targetMode;
+      tasks.push(
+        rpc(st, 'session/set_mode', { sessionId, modeId: targetMode }).catch(() => {
+          // Fall back gracefully if agy answers method-not-found
+        })
+      );
     }
+    if (tasks.length) await Promise.all(tasks);
+  }
+
+  async function applyLiveConfig(s) {
+    const st = states.get(s.id);
+    if (!st || st.closed || st.stopped || !st.initialized) return;
+    await applyModelAndMode(s, st);
+  }
+
+  async function compact(s) {
+    if (!agySupportsCompact(s)) {
+      return { skipped: true };
+    }
+    let st = states.get(s.id);
+    if (!st || st.closed || st.stopped || !st.initialized) {
+      st = await start(s);
+    }
+    if (st.stopped || !s.vendorSessionIds?.agy) return { skipped: true };
+    const prevUsed = st.contextUsed;
+    await rpc(st, 'session/prompt', {
+      sessionId: s.vendorSessionIds.agy,
+      prompt: [{ type: 'text', text: '/compact' }]
+    }, 0);
+    const after = typeof st.contextUsed === 'number' && st.contextUsed !== prevUsed
+      ? st.contextUsed
+      : st.contextUsed;
+    return typeof after === 'number' ? { after } : {};
   }
 
   async function start(s) {
@@ -559,7 +738,7 @@ export function createAgyAdapter(ctx) {
     const sessionId = sessionRes?.sessionId || existingId;
     remember(s, sessionId);
     if (sessionRes?.models?.availableModels) {
-      setCachedAgyModels(sessionRes.models.availableModels);
+      setCachedAgyModels(sessionRes.models.availableModels, sessionRes.configOptions);
     }
     st.currentModel = sessionRes?.models?.currentModelId || null;
     st.currentMode = sessionRes?.modes?.currentModeId || 'default';
@@ -664,5 +843,5 @@ export function createAgyAdapter(ctx) {
     states.delete(s.id);
   }
 
-  return { start, resume: start, send, stop, forget, answerApproval: handlePermissionRequest };
+  return { start, resume: start, send, compact, applyLiveConfig, stop, forget, answerApproval: handlePermissionRequest };
 }

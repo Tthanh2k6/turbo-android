@@ -179,11 +179,15 @@ fun PluginsScreen(
                     color = TextPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
                 Text(
                     text = "Quản lý tiện ích mở rộng qua claude plugin và codex plugin",
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
 

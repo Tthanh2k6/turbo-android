@@ -12,9 +12,9 @@ import http from 'node:http';
 import path from 'node:path';
 import { createClaudeAdapter } from './adapters/claude.mjs';
 import { createCodexAdapter } from './adapters/codex.mjs';
-import { createAgyAdapter } from './adapters/agy.mjs';
+import { createAgyAdapter, agySupportsCompact } from './adapters/agy.mjs';
 import { createOpenCodeAdapter } from './adapters/opencode.mjs';
-import { oneLine, evaluatePolicy, summarizeToolUse } from './agent-policy.mjs';
+import { oneLine, evaluatePolicy, summarizeToolUse, PERMISSION_MODES } from './agent-policy.mjs';
 export * from './agent-policy.mjs';
 export { extractToolResultInfo, mapClaudeStreamLine, buildControlResponse, buildUserStreamInput } from './adapters/claude.mjs';
 import { DAEMON_VERSION, DEFAULT_PORT, DEFAULT_HOST, DEFAULT_TOKEN_PATH, DEFAULT_SESSIONS_DIR, DEFAULT_MCP_CONFIG_PATH, THANH_HOME, THANH_PATH, APPROVAL_TIMEOUT_MS, findBinaryInPath } from './adapters/base.mjs';
@@ -163,6 +163,10 @@ export function createDaemon(options = {}) {
           agent: 'claude',
           title: 'Phiên mới',
           cwd: THANH_HOME,
+          model: '',
+          effort: '',
+          permissionMode: null,
+          autoCompact: null,
           state: 'idle',
           createdAt: new Date().toISOString(),
           claudeSessionId: null,
@@ -178,7 +182,9 @@ export function createDaemon(options = {}) {
           try {
             const parsed = JSON.parse(line);
             if (parsed._meta) {
-              for (const key of ['updatedAt', 'pinned', 'model']) if (parsed[key] !== undefined) session[key] = parsed[key];
+              for (const key of ['updatedAt', 'pinned', 'model', 'effort', 'permissionMode', 'autoCompact']) {
+                if (parsed[key] !== undefined) session[key] = parsed[key];
+              }
               if (parsed.agent) session.agent = parsed.agent;
               if (parsed.title) session.title = parsed.title;
               if (parsed.cwd) session.cwd = parsed.cwd;
@@ -189,6 +195,10 @@ export function createDaemon(options = {}) {
             } else if (typeof parsed.seq === 'number' && typeof parsed.type === 'string') {
               session.updatedAt = parsed.ts || session.updatedAt;
               if (parsed.type === 'user_text' || (parsed.type === 'assistant_text' && !parsed.partial)) session.messageCount = (session.messageCount || 0) + 1;
+              if (parsed.type === 'result') {
+                if (Number(parsed.contextTokens) > 0) session.lastContextTokens = Number(parsed.contextTokens);
+                if (Number(parsed.contextWindow) > 0) session.lastContextWindow = Number(parsed.contextWindow);
+              }
               session.events.push(parsed);
               if (session.events.length > 500) session.events.shift();
               if (parsed.seq >= session.nextSeq) {
@@ -215,8 +225,24 @@ export function createDaemon(options = {}) {
     } catch { /* usage page falls back to "no snapshot yet" */ }
   }
 
+  function hasPendingApproval(sessionId) {
+    for (const entry of pendingApprovals.values()) {
+      if (entry.session === sessionId) return true;
+    }
+    return false;
+  }
+
   function emitEvent(session, payload) {
     if (session.deleted) return;
+    if (payload.type === 'user_text') {
+      session.compactedSinceLastTurn = false;
+    }
+    if (payload.type === 'status' && payload.state === 'idle' && session._pendingAutoCompact) {
+      const pending = session._pendingAutoCompact;
+      session._pendingAutoCompact = null;
+      runSessionCompact(session, { auto: true, ...pending }).catch(() => {});
+      return session.events.at(-1);
+    }
     session.updatedAt = new Date().toISOString();
     if (payload.type === 'user_text' || (payload.type === 'assistant_text' && !payload.partial)) session.messageCount = (session.messageCount || 0) + 1;
     const event = {
@@ -244,6 +270,37 @@ export function createDaemon(options = {}) {
         session.subscribers.delete(res);
       }
     }
+
+    if (event.type === 'result') {
+      if (Number(event.contextTokens) > 0) session.lastContextTokens = Number(event.contextTokens);
+      if (Number(event.contextWindow) > 0) session.lastContextWindow = Number(event.contextWindow);
+      if (
+        !session._compacting &&
+        !session.compactedSinceLastTurn &&
+        !hasPendingApproval(session.id) &&
+        Number(event.contextTokens) > 0 &&
+        Number(event.contextWindow) > 0 &&
+        (session.agent !== 'agy' || agySupportsCompact(session))
+      ) {
+        const ac = effectiveAutoCompact(session);
+        const ratio = (Number(event.contextTokens) / Number(event.contextWindow)) * 100;
+        if (ac.enabled && ratio >= ac.percent) {
+          session._pendingAutoCompact = {
+            before: Number(event.contextTokens),
+            ratio: Math.round(ratio),
+            percent: ac.percent
+          };
+          queueMicrotask(() => {
+            if (session._pendingAutoCompact && !session.deleted) {
+              const p = session._pendingAutoCompact;
+              session._pendingAutoCompact = null;
+              runSessionCompact(session, { auto: true, ...p }).catch(() => {});
+            }
+          });
+        }
+      }
+    }
+
     return event;
   }
 
@@ -259,6 +316,9 @@ export function createDaemon(options = {}) {
       updatedAt: session.updatedAt || session.createdAt,
       pinned: Boolean(session.pinned),
       model: session.model || '',
+      effort: session.effort || '',
+      permissionMode: session.permissionMode ?? null,
+      autoCompact: session.autoCompact ?? null,
       claudeSessionId: session.claudeSessionId,
       vendorSessionIds: session.vendorSessionIds
     });
@@ -395,10 +455,90 @@ export function createDaemon(options = {}) {
 
   const v2 = createV2({ options, sessions, sessionsDir, mcpConfigPath, readBody: readJsonBody, sendJson, saveSessionMeta, stopSession,
     forgetSession: session => adapters[session.agent]?.forget?.(session),
+    applyLiveSessionConfig: session => adapters[session.agent]?.applyLiveConfig?.(session),
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)) });
+
+  function effectivePermissionMode(session) {
+    return session?.permissionMode ?? v2.settings.permissionMode ?? 'auto';
+  }
+
+  function effectiveAutoCompact(session) {
+    return v2.effectiveAutoCompact(session);
+  }
 
   const v3 = createV3({ options, v2, sessionsDir, readBody: readJsonBody, sendJson, auditLog });
   const v4 = createV4({ options, v2, sessions, readBody: readJsonBody, sendJson });
+
+  async function runSessionCompact(session, { auto = false, before, ratio, percent } = {}) {
+    if (!session || session.deleted) return { ok: false, skipped: true };
+    if (session._compacting) return { ok: false, skipped: true };
+    if (hasPendingApproval(session.id)) {
+      if (!auto) throw Object.assign(new Error('Cannot compact while an approval is pending'), { status: 409 });
+      return { ok: false, skipped: true };
+    }
+    const adapter = adapters[session.agent];
+    if (!adapter?.compact) {
+      return { ok: false, skipped: true };
+    }
+    if (session.agent === 'agy' && !agySupportsCompact(session)) {
+      return { ok: false, skipped: true };
+    }
+
+    const beforeTokens = Number(before ?? session.lastContextTokens ?? 0);
+    const ac = effectiveAutoCompact(session);
+    const pct = Number(percent ?? ac.percent ?? 75);
+    const computedRatio = ratio !== undefined
+      ? ratio
+      : (beforeTokens > 0 && Number(session.lastContextWindow) > 0
+          ? Math.round((beforeTokens / Number(session.lastContextWindow)) * 100)
+          : null);
+    const detail = computedRatio !== null
+      ? `Đang thu gọn ngữ cảnh (${computedRatio}% ≥ ${pct}%)`
+      : 'Đang thu gọn ngữ cảnh...';
+
+    session._compacting = true;
+    session.compactedSinceLastTurn = true;
+    emitEvent(session, {
+      type: 'status',
+      state: 'compacting',
+      detail
+    });
+
+    try {
+      const res = (await adapter.compact(session, { auto })) || {};
+      if (res.skipped) {
+        session._compacting = false;
+        emitEvent(session, {
+          type: 'status',
+          state: 'idle',
+          detail: 'Hoàn tất'
+        });
+        return { ok: true, skipped: true };
+      }
+      const afterTokens = Number(res.after);
+      const hasAfter = Number.isFinite(afterTokens) && afterTokens > 0;
+      if (hasAfter) session.lastContextTokens = afterTokens;
+      const compactedEvent = {
+        type: 'compacted',
+        before: beforeTokens,
+        ...(hasAfter ? { after: afterTokens } : {})
+      };
+      emitEvent(session, compactedEvent);
+      session._compacting = false;
+      emitEvent(session, {
+        type: 'status',
+        state: 'idle',
+        detail: 'Hoàn tất'
+      });
+      return { ok: true, before: beforeTokens, ...(hasAfter ? { after: afterTokens } : {}) };
+    } catch (err) {
+      session._compacting = false;
+      emitEvent(session, { type: 'error', message: err?.message || String(err) });
+      emitEvent(session, { type: 'status', state: 'idle', detail: 'Hoàn tất' });
+      if (!auto) throw err;
+      return { ok: false, error: err?.message || String(err) };
+    }
+  }
 
   async function startSessionTurn(session, text) {
     if (session.agent === 'gemini') {
@@ -409,12 +549,13 @@ export function createDaemon(options = {}) {
     if (!adapters[session.agent]) {
       throw Object.assign(new Error('Unsupported agent'), { status: 400 });
     }
-    if (session.agent !== 'claude' && ['running', 'stopping'].includes(session.state)) {
+    if ((session.agent !== 'claude' && ['running', 'stopping'].includes(session.state)) || session.state === 'compacting' || session._compacting) {
       throw Object.assign(new Error(`${session.agent} is busy; stop or wait for the current turn`), { status: 409 });
     }
     if (session.preparing) {
       throw Object.assign(new Error('Session is preparing a turn'), { status: 409 });
     }
+    session.compactedSinceLastTurn = false;
     session.preparing = true;
     const epoch = session.turnEpoch || 0;
     try { await v2.prepareSession(); } finally { session.preparing = false; }
@@ -474,8 +615,9 @@ export function createDaemon(options = {}) {
     startSessionTurn
   });
 
-  const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
+  const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, isTestSpawn: Boolean(options.spawn), emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
+    effectivePermissionMode, effectiveAutoCompact, settings: () => v2.settings,
     beforeFileEdit: v5.beforeFileEdit, afterFileEdit: v5.afterFileEdit,
     beforeCodexFileChange: v5.beforeCodexFileChange, afterCodexFileChange: v5.afterCodexFileChange,
     flushSessionEdits: v5.flushSessionEdits,
@@ -552,11 +694,35 @@ export function createDaemon(options = {}) {
         if (!Object.hasOwn(adapters, agent)) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
         if (body.model !== undefined && (typeof body.model !== 'string' || body.model.length > 200 || /[\0\r\n]/.test(body.model))) { sendJson(res, 400, { error: 'Invalid model' }); return; }
         if (body.cwd !== undefined && (typeof body.cwd !== 'string' || !body.cwd || /[\0\r\n]/.test(body.cwd))) { sendJson(res, 400, { error: 'Invalid cwd' }); return; }
+        const model = body.model !== undefined
+          ? (body.model && body.model !== 'default' ? body.model : '')
+          : v2.modelFor(agent);
+        const effort = body.effort !== undefined
+          ? v2.validateEffortFor(agent, body.model || model || 'default', body.effort)
+          : v2.effortFor(agent);
+        let permissionMode = null;
+        if (body.permissionMode !== undefined) {
+          if (body.permissionMode === null || body.permissionMode === '' || body.permissionMode === 'default') {
+            permissionMode = null;
+          } else if (PERMISSION_MODES.includes(body.permissionMode)) {
+            permissionMode = body.permissionMode;
+          } else {
+            sendJson(res, 400, { error: 'Invalid permissionMode' });
+            return;
+          }
+        }
+        let autoCompact = null;
+        if (body.autoCompact !== undefined) {
+          autoCompact = body.autoCompact === null ? null : v2.validateAutoCompact(body.autoCompact, 'autoCompact');
+        }
         const id = crypto.randomUUID();
         const session = {
           id,
           agent,
-          model: (body.model && body.model !== 'default') ? body.model : v2.modelFor(agent),
+          model,
+          effort,
+          permissionMode,
+          autoCompact,
           pinned: false,
           updatedAt: new Date().toISOString(),
           messageCount: 0,
@@ -576,6 +742,24 @@ export function createDaemon(options = {}) {
         sessions.set(id, session);
         saveSessionMeta(session);
         sendJson(res, 200, sessionSummary(session));
+        return;
+      }
+
+      // POST /api/sessions/:id/compact
+      const compactMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/compact$/);
+      if (method === 'POST' && compactMatch) {
+        const sessionId = decodeURIComponent(compactMatch[1]);
+        const session = sessions.get(sessionId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        if (hasPendingApproval(session.id) || session._compacting || ['running', 'stopping', 'compacting'].includes(session.state)) {
+          sendJson(res, 409, { error: 'Session is busy or waiting for approval' });
+          return;
+        }
+        const outcome = await runSessionCompact(session, { auto: false });
+        sendJson(res, 200, outcome);
         return;
       }
 
@@ -729,7 +913,8 @@ export function createDaemon(options = {}) {
           : `mcp__android__${name}`;
 
         const policy = evaluatePolicy(fullToolName, args, {
-          cwd: activeSession.cwd
+          cwd: activeSession.cwd,
+          mode: effectivePermissionMode(activeSession)
         });
 
         if (policy.decision === 'deny') {

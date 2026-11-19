@@ -1,5 +1,6 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -201,8 +202,10 @@ fun AgentsScreen(
                 )
                 Text(
                     text = "Cài đặt CLI, đăng nhập tài khoản và cấu hình model mặc định",
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
             }
             Row(

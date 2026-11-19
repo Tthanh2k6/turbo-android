@@ -1,6 +1,46 @@
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
+
+export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+
+export const DEFAULT_CLAUDE_MODELS = [
+  { id: 'default', label: 'Mặc định (theo tài khoản)', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', isDefault: true },
+  { id: 'opus', label: 'Claude Opus 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'xhigh', isDefault: false },
+  { id: 'sonnet', label: 'Claude Sonnet 5.5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', isDefault: false },
+  { id: 'haiku', label: 'Claude Haiku 5.5', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', isDefault: false },
+  { id: 'claude-opus-5-5', label: 'claude-opus-5-5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'xhigh', isDefault: false },
+  { id: 'claude-sonnet-5-5', label: 'claude-sonnet-5-5', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', isDefault: false },
+  { id: 'claude-haiku-5-5', label: 'claude-haiku-5-5', efforts: ['low', 'medium', 'high'], defaultEffort: 'medium', isDefault: false },
+  { id: 'claude-fable-5-2', label: 'Claude Fable 5.2', efforts: ['low', 'medium', 'high', 'xhigh', 'max'], defaultEffort: 'high', isDefault: false }
+];
+
+export function claudePermissionMode(mode = 'auto') {
+  switch (mode) {
+    case 'manual': return 'default';
+    case 'accept-edits': return 'acceptEdits';
+    case 'plan': return 'plan';
+    case 'bypass': return 'bypassPermissions';
+    case 'auto':
+    default:
+      return 'default';
+  }
+}
+
+export function resolveClaudeAutoCompact(session, settings = {}) {
+  const ac = session?.autoCompact ?? settings?.autoCompactByAgent?.claude ?? settings?.autoCompact ?? { enabled: true, percent: 75 };
+  const enabled = ac?.enabled !== false;
+  const percent = Number(ac?.percent) || 75;
+  return { enabled, percent };
+}
+
+export function buildClaudeAutoCompactEnv(session, ctx = {}) {
+  const ac = ctx?.effectiveAutoCompact?.(session) || resolveClaudeAutoCompact(session, ctx?.settings?.() || {});
+  const env = { CLAUDE_AUTOCOMPACT_PCT_OVERRIDE: String(ac.percent ?? 75) };
+  if (ac.enabled === false) env.DISABLE_AUTO_COMPACT = '1';
+  return env;
+}
+
 // Context in use after this turn (prompt incl. cache) and the model's window, like CloudCLI's meter.
 function contextOf(obj) {
   const u = obj.usage || {};
@@ -301,8 +341,13 @@ export function buildUserStreamInput(text) {
 
 
 export function createClaudeAdapter(ctx) {
- const {mcpConfigPath,mcpToken,spawnImpl,emitEvent,saveSessionMeta,appendJsonlLine,auditLog,cancelSessionApprovals,markRecentlyApproved,requestUserApproval}=ctx;
- let usePermissionPromptsHostFlag=false;
+  const {mcpConfigPath,mcpToken,spawnImpl,emitEvent,saveSessionMeta,appendJsonlLine,auditLog,cancelSessionApprovals,markRecentlyApproved,requestUserApproval}=ctx;
+  let usePermissionPromptsHostFlag=false;
+
+  function effectiveMode(session) {
+    return ctx.effectivePermissionMode?.(session) || session?.permissionMode || ctx.settings?.()?.permissionMode || 'auto';
+  }
+
   function writeToClaudeStdin(session, payloadObj) {
     if (!session.proc || !session.proc.stdin || session.proc.stdin.destroyed) {
       return false;
@@ -334,7 +379,8 @@ export function createClaudeAdapter(ctx) {
       return;
     }
 
-    const policy = evaluatePolicy(toolName, input, { cwd: session.cwd });
+    const mode = effectiveMode(session);
+    const policy = evaluatePolicy(toolName, input, { cwd: session.cwd, mode });
 
     if (policy.decision === 'allow') {
       await ctx.beforeFileEdit?.(session, { tool: toolName, input });
@@ -386,6 +432,7 @@ export function createClaudeAdapter(ctx) {
     const permFlag = usePermissionPromptsHostFlag
       ? ['--permission-prompts', 'host']
       : ['--permission-prompt-tool', 'stdio'];
+    const permMode = claudePermissionMode(effectiveMode(session));
 
     const args = [
       '-p',
@@ -396,13 +443,16 @@ export function createClaudeAdapter(ctx) {
       '--verbose',
       '--include-partial-messages',
       ...permFlag,
+      '--permission-mode',
+      permMode,
       '--mcp-config',
       ctx.adapterConfig?.('claude', session).file || mcpConfigPath,
       '--append-system-prompt',
       SYSTEM_PROMPT_APPEND
     ];
 
-    if (session.model) args.push('--model', session.model);
+    if (session.model && session.model !== 'default') args.push('--model', session.model);
+    if (session.effort) args.push('--effort', session.effort);
     if (session.claudeSessionId) {
       args.push('--resume', session.claudeSessionId);
     }
@@ -411,13 +461,26 @@ export function createClaudeAdapter(ctx) {
   }
 
   function ensureClaudeProcess(session, initialMessagePayload = null) {
+    const extraEnv = buildClaudeAutoCompactEnv(session, ctx);
+    const configSig = JSON.stringify({
+      permMode: claudePermissionMode(effectiveMode(session)),
+      model: (session.model && session.model !== 'default') ? session.model : '',
+      effort: session.effort || '',
+      env: extraEnv
+    });
+
     if (session.proc && session.proc.exitCode === null && !session.proc.killed) {
-      return session.proc;
+      if (!session.procConfigSig || session.procConfigSig === configSig) {
+        return session.proc;
+      }
+      stopProcess(session);
+      session.proc = null;
     }
 
     const args = buildClaudeArgs(session);
-    const child = spawnAsThanh(findBinaryInPath('claude') || 'claude', args, session, mcpToken, spawnImpl);
+    const child = spawnAsThanh(findBinaryInPath('claude') || 'claude', args, session, mcpToken, spawnImpl, extraEnv);
     session.proc = child;
+    session.procConfigSig = configSig;
     const spawnedAt = Date.now();
     let stderrBuf = '';
     const nativeTools = new Map();
@@ -440,7 +503,7 @@ export function createClaudeAdapter(ctx) {
         ev.costUsd = turnCostFrom(ev.costCumulative, session.claudeCostCumulative);
         session.claudeCostCumulative = ev.costCumulative;
         if (session.claudeContextNow) ev.contextTokens = session.claudeContextNow;
-        else delete ev.contextTokens;
+        else if (ev.contextWindow && ev.contextTokens > ev.contextWindow) delete ev.contextTokens;
         session.claudeContextNow = undefined;
       }
 
@@ -460,6 +523,13 @@ export function createClaudeAdapter(ctx) {
       }
 
       const emitMappedEvents = () => {
+        if (session._claudeCompactResolve && mapped.isResult) {
+          const resultEv = (mapped.events || []).find(e => e.type === 'result');
+          const resolve = session._claudeCompactResolve;
+          session._claudeCompactResolve = null;
+          resolve({ after: resultEv?.contextTokens });
+          return;
+        }
         for (const ev of mapped.events) {
           // A turn the owner stopped ends with is_error=true from Claude Code; that is not an error to show.
           if (ev.type === 'error' && session.state === 'stopping') continue;
@@ -517,6 +587,11 @@ export function createClaudeAdapter(ctx) {
     });
 
     child.on('error', (err) => {
+      if (session._claudeCompactResolve) {
+        const resolve = session._claudeCompactResolve;
+        session._claudeCompactResolve = null;
+        resolve({});
+      }
       emitEvent(session, {
         type: 'error',
         message: `Không thể chạy Claude Code: ${err.message}`
@@ -535,6 +610,11 @@ export function createClaudeAdapter(ctx) {
       }
       if (session.proc === child) {
         session.proc = null;
+      }
+      if (session._claudeCompactResolve) {
+        const resolve = session._claudeCompactResolve;
+        session._claudeCompactResolve = null;
+        resolve({});
       }
 
       // Automatic fallback if CLI rejected --permission-prompt-tool in favor of --permission-prompts host
@@ -587,8 +667,37 @@ export function createClaudeAdapter(ctx) {
     return child;
   }
 
+  async function compact(session) {
+    const payload = buildUserStreamInput('/compact');
+    ensureClaudeProcess(session, payload);
+    const timeoutMs = ctx.isTestSpawn ? 50 : 60000;
+    return new Promise((resolve) => {
+      const done = (res = {}) => {
+        clearTimeout(timer);
+        if (session._claudeCompactResolve === done) {
+          session._claudeCompactResolve = null;
+        }
+        resolve(res);
+      };
+      const timer = setTimeout(() => done({}), timeoutMs);
+      timer.unref?.();
+      session._claudeCompactResolve = done;
+      if (!writeToClaudeStdin(session, payload)) {
+        done({});
+      }
+    });
+  }
 
- return { start:ensureClaudeProcess, resume:ensureClaudeProcess, stop:stopProcess,
- send(session,text) {const payload=buildUserStreamInput(text); ensureClaudeProcess(session,payload); writeToClaudeStdin(session,payload);},
- answerApproval:writeToClaudeStdin };
+  return {
+    start: ensureClaudeProcess,
+    resume: ensureClaudeProcess,
+    stop: stopProcess,
+    send(session, text) {
+      const payload = buildUserStreamInput(text);
+      ensureClaudeProcess(session, payload);
+      writeToClaudeStdin(session, payload);
+    },
+    compact,
+    answerApproval: writeToClaudeStdin
+  };
 }

@@ -214,17 +214,18 @@ fun SchedulesScreen(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
+                .height(58.dp)
                 .background(PanelBg)
-                .padding(horizontal = 18.dp, vertical = 12.dp),
+                .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (onBackToChat != null) {
                 Row(
                     modifier = Modifier
-                        .height(34.dp)
+                        .height(36.dp)
                         .surfaceCard(radius = 9.dp, bg = CardSurface)
                         .clickable(onClick = onBackToChat)
-                        .padding(horizontal = 10.dp),
+                        .padding(horizontal = 11.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     LineIcon(Ic.BACK, TextPrimary, size = 15.dp)
@@ -240,19 +241,19 @@ fun SchedulesScreen(
             }
 
             IconTile(Ic.CLOCK, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(11.dp))
+            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     text = "Lịch chạy tự động",
                     color = TextPrimary,
-                    fontSize = 16.sp,
+                    fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                     maxLines = 1,
                 )
                 Text(
                     text = "Hẹn giờ hoặc Cron 5 trường (Asia/Ho_Chi_Minh) · Kiểm tra hạn mức gói",
-                    color = TextMuted,
-                    fontSize = 11.5.sp,
+                    color = TextSecondary,
+                    fontSize = 12.sp,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -263,10 +264,10 @@ fun SchedulesScreen(
             // Nút Làm mới
             Row(
                 modifier = Modifier
-                    .height(34.dp)
+                    .height(36.dp)
                     .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .clickable(enabled = !loading) { loadSchedulesAndLimits() }
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (loading) {
@@ -288,7 +289,7 @@ fun SchedulesScreen(
             // Nút + Tạo lịch chạy
             Row(
                 modifier = Modifier
-                    .height(34.dp)
+                    .height(36.dp)
                     .clip(RoundedCornerShape(9.dp))
                     .background(ClaudeAmber)
                     .clickable {

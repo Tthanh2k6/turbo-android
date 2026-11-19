@@ -977,162 +977,237 @@ private fun ChatTopBar(
             agentDetails = agentDetails,
         )
     }
+    var showFullTitleInfo by remember { mutableStateOf(false) }
 
-    Row(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .height(58.dp)
-            .background(PanelBg)
-            .padding(horizontal = 14.dp),
-        verticalAlignment = Alignment.CenterVertically,
+            .background(PanelBg),
     ) {
-        HeaderSidebarToggleButton(
-            isPanelVisible = isPanelVisible,
-            onToggle = onToggleSidePanel,
-        )
-        Spacer(Modifier.width(8.dp))
-
-        // Agent · Model · Effort chip (vd: "Claude · Opus 5.5 · Cao")
-        Row(
-            modifier = Modifier
-                .height(36.dp)
-                .surfaceCard(
-                    radius = 10.dp,
-                    bg = CardSurface,
-                    borderColor = activeVis.tint.copy(alpha = 0.45f),
-                )
-                .clickable(onClick = onOpenModelEffortPicker)
-                .padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            StatusDot(activeVis.tint, size = 7.dp)
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = chipLabel,
-                color = TextPrimary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-            )
-            Spacer(Modifier.width(6.dp))
-            LineIcon(Ic.CHEVRON_DOWN, TextMuted, size = 13.dp)
+        val isCompactHeader = maxWidth < 860.dp
+        val isVeryCompactHeader = maxWidth < 700.dp
+        val itemGap = if (isCompactHeader) 6.dp else 8.dp
+        val agentChipMaxWidth = when {
+            isVeryCompactHeader -> 175.dp
+            isCompactHeader -> 215.dp
+            else -> 265.dp
         }
 
-        Spacer(Modifier.width(8.dp))
-
-        // Permission Mode chip ("Hỏi từng bước", "Tự sửa tệp", "Lập kế hoạch", "Tự động", "Bỏ qua hỏi")
-        ChatPermissionModeChip(
-            sessionPermissionMode = activeSessionPermissionMode,
-            defaultPermissionMode = defaultPermissionMode,
-            onSelectPermissionMode = onSelectSessionPermissionMode,
-        )
-
-        Spacer(Modifier.width(10.dp))
-
-        // Session title & working directory + running/compacting state
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = activeSessionTitle,
-                color = TextPrimary,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = if (isCompactHeader) 10.dp else 14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            HeaderSidebarToggleButton(
+                isPanelVisible = isPanelVisible,
+                onToggle = onToggleSidePanel,
             )
-            val stateText = when (sessionState) {
-                "compacting" -> sessionStatusDetail.ifEmpty { "Đang thu gọn ngữ cảnh…" }
-                "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trong $activeSessionCwd…" }
-                "stopping" -> sessionStatusDetail.ifEmpty { "Đang gửi tín hiệu dừng…" }
-                "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy · $activeSessionCwd" }
-                else -> "Thư mục: $activeSessionCwd"
-            }
-            val stateColor = when (sessionState) {
-                "compacting" -> StatusAmber
-                "running" -> activeVis.tint
-                "error" -> DangerRed
-                else -> TextMuted
-            }
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                if (sessionState == "compacting") {
-                    SpinningRing(color = StatusAmber, size = 10.dp, stroke = 1.5.dp)
-                    Spacer(Modifier.width(5.dp))
-                }
+            Spacer(Modifier.width(itemGap))
+
+            // Agent · Model · Effort chip (vd: "Claude · Opus 5.5 · Cao")
+            Row(
+                modifier = Modifier
+                    .height(36.dp)
+                    .widthIn(max = agentChipMaxWidth)
+                    .surfaceCard(
+                        radius = 10.dp,
+                        bg = CardSurface,
+                        borderColor = activeVis.tint.copy(alpha = 0.45f),
+                    )
+                    .clickable(onClick = onOpenModelEffortPicker)
+                    .padding(horizontal = if (isCompactHeader) 9.dp else 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(activeVis.tint, size = 7.dp)
+                Spacer(Modifier.width(6.dp))
                 Text(
-                    text = stateText,
-                    color = stateColor,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
+                    text = chipLabel,
+                    color = TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                Spacer(Modifier.width(5.dp))
+                LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 13.dp)
+            }
+
+            Spacer(Modifier.width(itemGap))
+
+            // Permission Mode chip ("Hỏi từng bước", "Tự sửa tệp", "Lập kế hoạch", "Tự động", "Bỏ qua hỏi")
+            ChatPermissionModeChip(
+                sessionPermissionMode = activeSessionPermissionMode,
+                defaultPermissionMode = defaultPermissionMode,
+                onSelectPermissionMode = onSelectSessionPermissionMode,
+            )
+
+            Spacer(Modifier.width(if (isCompactHeader) 8.dp else 10.dp))
+
+            // Session title & working directory + running/compacting state (truncates first on narrower widths)
+            Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .widthIn(min = 64.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .clickable { showFullTitleInfo = true }
+                    .padding(horizontal = 4.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = activeSessionTitle,
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                val stateText = when (sessionState) {
+                    "compacting" -> sessionStatusDetail.ifEmpty { "Đang thu gọn ngữ cảnh…" }
+                    "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trong $activeSessionCwd…" }
+                    "stopping" -> sessionStatusDetail.ifEmpty { "Đang gửi tín hiệu dừng…" }
+                    "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy · $activeSessionCwd" }
+                    else -> activeSessionCwd
+                }
+                val stateColor = when (sessionState) {
+                    "compacting" -> StatusAmber
+                    "running" -> activeVis.tint
+                    "error" -> DangerRed
+                    else -> TextSecondary
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (sessionState == "compacting") {
+                        SpinningRing(color = StatusAmber, size = 10.dp, stroke = 1.5.dp)
+                        Spacer(Modifier.width(5.dp))
+                    }
+                    Text(
+                        text = stateText,
+                        color = stateColor,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            Spacer(Modifier.width(itemGap))
+
+            // Menu phiên ("Thu gọn ngay", Đổi tên, Ghim, Xoá)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
+                    .clickable(onClick = onOpenSessionMenu),
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIcon(Ic.MORE_VERT, TextSecondary, size = 16.dp)
+            }
+
+            Spacer(Modifier.width(6.dp))
+
+            // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
+                    .clickable(onClick = onOpenSchedules),
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIcon(Ic.CLOCK, ClaudeAmber, size = 16.dp)
+            }
+
+            Spacer(Modifier.width(6.dp))
+
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
+                    .clickable(onClick = onOpenCommandPalette),
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIcon(Ic.SEARCH, TextSecondary, size = 16.dp)
+            }
+
+            Spacer(Modifier.width(itemGap))
+
+            // Connection dot & pill
+            val (connColor, connText) = when {
+                sseConnected -> StatusGreen to "Đã nối"
+                sseReconnecting -> StatusAmber to "Đang nối lại"
+                healthOk -> StatusGreen to "Sẵn sàng"
+                else -> DangerRed to "Chưa nối"
+            }
+            Row(
+                modifier = Modifier
+                    .height(36.dp)
+                    .clip(CircleShape)
+                    .background(connColor.copy(alpha = 0.14f))
+                    .border(1.dp, connColor.copy(alpha = 0.35f), CircleShape)
+                    .clickable(onClick = onOpenSettings)
+                    .padding(horizontal = if (isVeryCompactHeader) 9.dp else 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(connColor, size = 7.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = connText,
+                    color = connColor,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false,
+                )
             }
         }
+    }
 
-        Spacer(Modifier.width(8.dp))
-
-        // Menu phiên ("Thu gọn ngay", Đổi tên, Ghim, Xoá)
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onOpenSessionMenu),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.MORE_VERT, TextSecondary, size = 16.dp)
-        }
-
-        Spacer(Modifier.width(6.dp))
-
-        // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onOpenSchedules),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.CLOCK, ClaudeAmber, size = 16.dp)
-        }
-
-        Spacer(Modifier.width(6.dp))
-
-        Box(
-            modifier = Modifier
-                .size(34.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onOpenCommandPalette),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.SEARCH, TextSecondary, size = 16.dp)
-        }
-
-        Spacer(Modifier.width(8.dp))
-
-        // Connection dot & pill
-        val (connColor, connText) = when {
-            sseConnected -> StatusGreen to "Đã nối"
-            sseReconnecting -> StatusAmber to "Đang nối lại"
-            healthOk -> StatusGreen to "Sẵn sàng"
-            else -> DangerRed to "Chưa nối"
-        }
-        Row(
-            modifier = Modifier
-                .height(32.dp)
-                .clip(CircleShape)
-                .background(connColor.copy(alpha = 0.14f))
-                .border(1.dp, connColor.copy(alpha = 0.35f), CircleShape)
-                .clickable(onClick = onOpenSettings)
-                .padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            StatusDot(connColor, size = 7.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = connText,
-                color = connColor,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
+    if (showFullTitleInfo) {
+        val effectivePermSpec = permissionModeSpecFor(activeSessionPermissionMode ?: defaultPermissionMode)
+        Dialog(onDismissRequest = { showFullTitleInfo = false }) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 520.dp)
+                    .fillMaxWidth()
+                    .surfaceCard(radius = 18.dp, bg = PanelBg)
+                    .padding(20.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    IconTile(Ic.CHAT, activeVis.tint, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Text(
+                        text = "Thông tin phiên hiện tại",
+                        color = TextPrimary,
+                        fontSize = 16.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Box(
+                        modifier = Modifier
+                            .size(32.dp)
+                            .clip(CircleShape)
+                            .clickable { showFullTitleInfo = false },
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LineIcon(Ic.CLOSE, TextSecondary, size = 15.dp)
+                    }
+                }
+                HDivider()
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("TIÊU ĐỀ PHIÊN", color = TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    Text(activeSessionTitle, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("THƯ MỤC LÀM VIỆC", color = TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    Text(activeSessionCwd, color = ClaudeAmber, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace)
+                }
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("TÁC NHÂN & CHẾ ĐỘ QUYỀN", color = TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
+                    Text("$chipLabel · ${effectivePermSpec.label}", color = TextSecondary, fontSize = 12.5.sp)
+                }
+            }
         }
     }
 }

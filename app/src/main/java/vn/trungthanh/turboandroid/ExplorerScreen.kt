@@ -1,5 +1,6 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.foundation.layout.heightIn
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -190,6 +191,7 @@ fun ExplorerScreen(
             }
             loadingDirs[clean] = false
             res.onSuccess { listing ->
+                errorNotice = null
                 childrenByDir[clean] = listing.entries
                 // Theo SPEC_V3: node_modules và .git luôn hiển thị ở trạng thái thu gọn
                 listing.entries.forEach { entry ->
@@ -206,14 +208,17 @@ fun ExplorerScreen(
     }
 
     fun refreshExpandedTree() {
+        errorNotice = null
         val toReload = expandedDirs.filterValues { it }.keys.toList().ifEmpty { listOf(projectRoot) }
         toReload.forEach { dir ->
             loadDirectory(dir, forceExpand = true)
         }
     }
 
-    // Khi đổi dự án gốc -> tải thư mục gốc mới
+    // Khi đổi dự án gốc -> xóa thông báo lỗi cũ và tải thư mục gốc mới
     LaunchedEffect(projectRoot, daemonUrl, daemonToken) {
+        errorNotice = null
+        statusNotice = null
         childrenByDir.clear()
         expandedDirs.clear()
         searchHits = null
@@ -897,7 +902,7 @@ private fun ExplorerTopBar(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(54.dp)
+            .height(56.dp)
             .background(PanelBg)
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
@@ -911,14 +916,15 @@ private fun ExplorerTopBar(
         // Chip Dự án hiện tại (đồng bộ với Chat, Git, Terminal)
         Row(
             modifier = Modifier
-                .height(34.dp)
+                .height(36.dp)
+                .widthIn(max = 220.dp)
                 .surfaceCard(
-                    radius = 9.dp,
+                    radius = 10.dp,
                     bg = CardSurface,
                     borderColor = ClaudeAmber.copy(alpha = 0.45f),
                 )
                 .clickable(onClick = onClickProjectChip)
-                .padding(horizontal = 10.dp),
+                .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             LineIcon(Ic.FOLDER, ClaudeAmber, size = 15.dp)
@@ -929,16 +935,18 @@ private fun ExplorerTopBar(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.Bold,
                 maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
             )
             Spacer(Modifier.width(5.dp))
-            LineIcon(Ic.CHEVRON_DOWN, TextMuted, size = 13.dp)
+            LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 13.dp)
         }
 
         Spacer(Modifier.width(10.dp))
 
         Text(
             text = statusNotice ?: projectRoot,
-            color = if (statusNotice != null) StatusGreen else TextMuted,
+            color = if (statusNotice != null) StatusGreen else TextSecondary,
             fontSize = 11.5.sp,
             fontFamily = FontFamily.Monospace,
             maxLines = 1,
@@ -957,8 +965,8 @@ private fun ExplorerTopBar(
         Spacer(Modifier.width(6.dp))
         Box(
             modifier = Modifier
-                .size(32.dp)
-                .surfaceCard(radius = 8.dp, bg = CardSurface)
+                .size(36.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
                 .clickable(onClick = onRefreshTree),
             contentAlignment = Alignment.Center,
         ) {
@@ -967,8 +975,8 @@ private fun ExplorerTopBar(
         Spacer(Modifier.width(6.dp))
         Box(
             modifier = Modifier
-                .size(32.dp)
-                .surfaceCard(radius = 8.dp, bg = CardSurface)
+                .size(36.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
                 .clickable(onClick = onOpenCommandPalette),
             contentAlignment = Alignment.Center,
         ) {
@@ -985,10 +993,10 @@ private fun TopBarIconButton(
 ) {
     Row(
         modifier = Modifier
-            .height(32.dp)
-            .surfaceCard(radius = 8.dp, bg = CardSurface)
+            .height(36.dp)
+            .surfaceCard(radius = 9.dp, bg = CardSurface)
             .clickable(onClick = onClick)
-            .padding(horizontal = 9.dp),
+            .padding(horizontal = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LineIcon(icon, ClaudeAmber, size = 14.dp)
@@ -996,7 +1004,7 @@ private fun TopBarIconButton(
         Text(
             text = label,
             color = TextPrimary,
-            fontSize = 11.5.sp,
+            fontSize = 12.sp,
             fontWeight = FontWeight.SemiBold,
             maxLines = 1,
         )
@@ -1093,9 +1101,9 @@ private fun ExplorerTreePane(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(28.dp)
+                        .height(32.dp)
                         .surfaceCard(
-                            radius = 7.dp,
+                            radius = 8.dp,
                             bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
                             borderColor = if (active) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
                         )
@@ -1105,24 +1113,24 @@ private fun ExplorerTreePane(
                     Text(
                         text = label,
                         color = if (active) ClaudeAmber else TextSecondary,
-                        fontSize = 11.sp,
+                        fontSize = 11.5.sp,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                     )
                 }
             }
             Box(
                 modifier = Modifier
-                    .height(28.dp)
-                    .clip(RoundedCornerShape(7.dp))
+                    .height(32.dp)
+                    .clip(RoundedCornerShape(8.dp))
                     .background(ClaudeAmber)
                     .clickable(onClick = onRunSearch)
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Text(
                     text = "Tìm",
                     color = Color(0xFF0B0C0E),
-                    fontSize = 11.sp,
+                    fontSize = 11.5.sp,
                     fontWeight = FontWeight.Bold,
                 )
             }
@@ -1285,6 +1293,7 @@ private fun ExplorerTreePane(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .heightIn(min = 36.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .background(if (isSelected) ElevatedSurface else Color.Transparent)
                                 .border(
@@ -1298,9 +1307,9 @@ private fun ExplorerTreePane(
                                 )
                                 .padding(
                                     start = (6 + node.depth * 14).dp,
-                                    end = 6.dp,
-                                    top = 6.dp,
-                                    bottom = 6.dp,
+                                    end = 4.dp,
+                                    top = 5.dp,
+                                    bottom = 5.dp,
                                 ),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
@@ -1310,7 +1319,7 @@ private fun ExplorerTreePane(
                                 } else {
                                     LineIcon(
                                         d = if (node.isExpanded) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
-                                        color = TextMuted,
+                                        color = TextSecondary,
                                         size = 12.dp,
                                     )
                                 }
@@ -1321,7 +1330,7 @@ private fun ExplorerTreePane(
 
                             LineIcon(
                                 d = icon,
-                                color = if (isHidden && entry.type != "dir") TextMuted else tint,
+                                color = if (isHidden && entry.type != "dir") TextSecondary else tint,
                                 size = 15.dp,
                             )
                             Spacer(Modifier.width(7.dp))
@@ -1331,7 +1340,7 @@ private fun ExplorerTreePane(
                                 color = when {
                                     gitBadge != null -> gitBadge.second
                                     isSelected -> TextPrimary
-                                    isHidden -> TextMuted
+                                    isHidden -> TextSecondary
                                     else -> TextPrimary
                                 },
                                 fontSize = 12.5.sp,
@@ -1363,12 +1372,12 @@ private fun ExplorerTreePane(
                             Spacer(Modifier.width(2.dp))
                             Box(
                                 modifier = Modifier
-                                    .size(20.dp)
-                                    .clip(RoundedCornerShape(5.dp))
+                                    .size(28.dp)
+                                    .clip(RoundedCornerShape(6.dp))
                                     .clickable { onLongPressEntry(entry) },
                                 contentAlignment = Alignment.Center,
                             ) {
-                                LineIcon(Ic.MORE_VERT, TextMuted, size = 12.dp, stroke = 2.2.dp)
+                                LineIcon(Ic.MORE_VERT, TextSecondary, size = 13.dp, stroke = 2.2.dp)
                             }
                         }
                     }

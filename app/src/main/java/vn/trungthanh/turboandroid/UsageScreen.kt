@@ -179,7 +179,7 @@ fun UsageScreen(
                 } ?: "Chỉ đọc tệp log cục bộ · Không gửi thông tin xác thực"
                 Text(
                     text = genLabel,
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 11.5.sp,
                     fontFamily = FontFamily.Monospace,
                     maxLines = 1,
@@ -197,14 +197,14 @@ fun UsageScreen(
                     val active = selectedRange == id
                     Box(
                         modifier = Modifier
-                            .height(32.dp)
+                            .height(36.dp)
                             .surfaceCard(
-                                radius = 8.dp,
+                                radius = 9.dp,
                                 bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
                                 borderColor = if (active) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
                             )
                             .clickable { selectedRange = id }
-                            .padding(horizontal = 10.dp),
+                            .padding(horizontal = 11.dp),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(
@@ -222,8 +222,8 @@ fun UsageScreen(
             // Đo hạn mức Claude: chạy 1 lượt Haiku rất ngắn để Claude Code tự báo % gói (5 giờ / 7 ngày).
             Row(
                 modifier = Modifier
-                    .height(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .height(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .clickable(enabled = !loading && !probingClaude) {
                         probingClaude = true
                         scope.launch {
@@ -233,7 +233,7 @@ fun UsageScreen(
                             loadUsageData(selectedRange)
                         }
                     }
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (probingClaude) SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
@@ -247,10 +247,10 @@ fun UsageScreen(
             // Nút Làm mới
             Row(
                 modifier = Modifier
-                    .height(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .height(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .clickable(enabled = !loading) { loadUsageData(selectedRange) }
-                    .padding(horizontal = 10.dp),
+                    .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (loading) {
@@ -270,8 +270,8 @@ fun UsageScreen(
             Spacer(Modifier.width(6.dp))
             Box(
                 modifier = Modifier
-                    .size(32.dp)
-                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .size(36.dp)
+                    .surfaceCard(radius = 9.dp, bg = CardSurface)
                     .clickable(onClick = onOpenCommandPalette),
                 contentAlignment = Alignment.Center,
             ) {

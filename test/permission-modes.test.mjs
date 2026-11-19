@@ -16,6 +16,10 @@ import {
 } from '../daemon/agent-policy.mjs';
 import { createDaemon } from '../daemon/turbo-android-d.mjs';
 import { userFileOperation } from '../daemon/user-files.mjs';
+import { claudePermissionMode } from '../daemon/adapters/claude.mjs';
+import { codexPermissionConfig, generateCodexRules } from '../daemon/adapters/codex.mjs';
+import { agyModeForPermissionMode } from '../daemon/adapters/agy.mjs';
+import { opencodePermissionConfig, opencodePermissionRuleset } from '../daemon/adapters/opencode.mjs';
 
 const TEST_CWD = '/home/thanh/project';
 
@@ -450,4 +454,260 @@ test('v2 settings permissionMode, approvalLevel migration and per-session permis
   // Rejects invalid session permissionMode
   const invalidSessionMode = await request(`/api/sessions/${created.body.id}`, 'PATCH', { permissionMode: 'bogus' });
   assert.equal(invalidSessionMode.status, 400);
+});
+
+test('per-agent permission mode mapping helpers and codex.rules generator', () => {
+  // Claude --permission-mode mapping
+  assert.equal(claudePermissionMode('manual'), 'default');
+  assert.equal(claudePermissionMode('accept-edits'), 'acceptEdits');
+  assert.equal(claudePermissionMode('plan'), 'plan');
+  assert.equal(claudePermissionMode('auto'), 'default');
+  assert.equal(claudePermissionMode('bypass'), 'bypassPermissions');
+
+  // Codex approvalPolicy & sandbox mapping
+  assert.deepEqual(codexPermissionConfig('manual'), {
+    approvalPolicy: 'on-request',
+    sandbox: 'danger-full-access',
+    execArgs: ['--sandbox', 'danger-full-access']
+  });
+  assert.deepEqual(codexPermissionConfig('accept-edits'), {
+    approvalPolicy: 'on-request',
+    sandbox: 'danger-full-access',
+    execArgs: ['--sandbox', 'danger-full-access']
+  });
+  assert.deepEqual(codexPermissionConfig('plan'), {
+    approvalPolicy: 'untrusted',
+    sandbox: 'read-only',
+    execArgs: ['--sandbox', 'read-only']
+  });
+  assert.deepEqual(codexPermissionConfig('auto'), {
+    approvalPolicy: 'on-request',
+    sandbox: 'danger-full-access',
+    execArgs: ['--sandbox', 'danger-full-access']
+  });
+  assert.deepEqual(codexPermissionConfig('bypass'), {
+    approvalPolicy: 'never',
+    sandbox: 'danger-full-access',
+    execArgs: ['--dangerously-bypass-approvals-and-sandbox']
+  });
+
+  // Codex rules generator: auto has expanded allow list, manual narrows allow list, hard forbidden rules stay in every mode
+  const autoRules = generateCodexRules('auto');
+  const manualRules = generateCodexRules('manual');
+  const planRules = generateCodexRules('plan');
+  assert.ok(autoRules.includes('prefix_rule(pattern = ["npm", "test"], decision = "allow")'));
+  assert.ok(!manualRules.includes('prefix_rule(pattern = ["npm", "test"], decision = "allow")'));
+  assert.ok(manualRules.includes('prefix_rule(pattern = ["npm"], decision = "prompt")'));
+  for (const rules of [autoRules, manualRules, planRules]) {
+    assert.ok(rules.includes('prefix_rule(pattern = ["su"], decision = "forbidden")'));
+    assert.ok(rules.includes('prefix_rule(pattern = ["rm", "-rf", "/"], decision = "forbidden")'));
+  }
+
+  // agy session/set_mode mapping
+  assert.equal(agyModeForPermissionMode('manual'), 'default');
+  assert.equal(agyModeForPermissionMode('accept-edits'), 'accept-edits');
+  assert.equal(agyModeForPermissionMode('plan'), 'plan');
+  assert.equal(agyModeForPermissionMode('auto'), 'auto');
+  assert.equal(agyModeForPermissionMode('bypass'), 'auto');
+
+  // OpenCode permission config & ruleset mapping
+  assert.deepEqual(opencodePermissionConfig('manual'), { edit: 'ask', bash: 'ask' });
+  assert.deepEqual(opencodePermissionConfig('accept-edits'), { edit: 'allow', bash: 'ask' });
+  assert.deepEqual(opencodePermissionConfig('plan'), { edit: 'deny', bash: 'deny' });
+  assert.deepEqual(opencodePermissionConfig('auto'), { edit: 'allow', bash: 'ask' });
+  assert.deepEqual(opencodePermissionConfig('bypass'), { edit: 'allow', bash: 'allow' });
+  assert.deepEqual(opencodePermissionRuleset('plan'), [
+    { permission: 'edit', pattern: '*', action: 'deny' },
+    { permission: 'bash', pattern: '*', action: 'deny' }
+  ]);
+});
+
+test('permissionMode persists in session _meta and maps across Claude, Codex, Agy and internal MCP tool route', async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turbo-perm-adapters-'));
+  const home = path.join(dir, 'home');
+  fs.mkdirSync(home, { recursive: true });
+  const children = [];
+
+  const options = {
+    token: 'secret',
+    home,
+    sessionsDir: path.join(dir, 'sessions'),
+    auditPath: path.join(dir, 'audit.jsonl'),
+    mcpConfigPath: path.join(dir, 'builtin.json'),
+    agents: ['claude', 'codex', 'agy', 'opencode'].map((id) => ({ id, available: true, version: '1.0.0' })),
+    isAgentLoggedIn: () => true,
+    userFiles: userFileOperation,
+    spawn(command, args, opts) {
+      const child = new EventEmitter();
+      Object.assign(child, {
+        command,
+        args,
+        opts,
+        stdin: new PassThrough(),
+        stdout: new PassThrough(),
+        stderr: new PassThrough(),
+        exitCode: null,
+        killed: false,
+        sent: [],
+        kill(sig) { this.signal = sig; this.killed = true; this.close(0); },
+        close(code = 0) { if (this.exitCode !== null) return; this.exitCode = code; this.emit('close', code); },
+        receive(obj) { this.stdout.write(JSON.stringify(obj) + '\n'); }
+      });
+      let buf = '';
+      child.stdin.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        while (buf.includes('\n')) {
+          const idx = buf.indexOf('\n');
+          const line = buf.slice(0, idx);
+          buf = buf.slice(idx + 1);
+          try { child.sent.push(JSON.parse(line)); } catch {}
+        }
+      });
+      children.push(child);
+      return child;
+    }
+  };
+
+  const daemon = createDaemon(options);
+  const server = http.createServer(daemon.handleRequest);
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const tick = (ms = 10) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function request(route, method = 'GET', body, headers = {}) {
+    const res = await fetch(base + route, {
+      method,
+      headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json', ...headers },
+      ...(body !== undefined ? { body: JSON.stringify(body) } : {})
+    });
+    return { status: res.status, body: await res.json() };
+  }
+
+  t.after(async () => {
+    daemon.shutdown();
+    for (const c of children) { c.close(); c.stdin.destroy(); c.stdout.destroy(); c.stderr.destroy(); }
+    server.closeAllConnections();
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  // 1. Persistence of permissionMode in _meta and restoration on reload
+  const sClaude = (await request('/api/sessions', 'POST', { agent: 'claude', cwd: home, permissionMode: 'accept-edits' })).body;
+  assert.equal(sClaude.permissionMode, 'accept-edits');
+  const reloaded = createDaemon(options);
+  assert.equal(reloaded.sessions.get(sClaude.id).permissionMode, 'accept-edits');
+  reloaded.shutdown();
+
+  // 2. Claude spawns with --permission-mode acceptEdits and respawns when mode changes to plan
+  await request(`/api/sessions/${sClaude.id}/messages`, 'POST', { text: 'hello' });
+  await tick();
+  const claudeChild1 = children.at(-1);
+  const pmIdx1 = claudeChild1.args.indexOf('--permission-mode');
+  assert.ok(pmIdx1 !== -1);
+  assert.equal(claudeChild1.args[pmIdx1 + 1], 'acceptEdits');
+  claudeChild1.receive({ type: 'result', total_cost_usd: 0, duration_ms: 5, num_turns: 1 });
+  await tick();
+
+  await request(`/api/sessions/${sClaude.id}`, 'PATCH', { permissionMode: 'plan' });
+  await request(`/api/sessions/${sClaude.id}/messages`, 'POST', { text: 'plan turn' });
+  await tick();
+  const claudeChild2 = children.at(-1);
+  assert.notEqual(claudeChild2, claudeChild1);
+  const pmIdx2 = claudeChild2.args.indexOf('--permission-mode');
+  assert.equal(claudeChild2.args[pmIdx2 + 1], 'plan');
+
+  // In plan mode, Claude control_request for Edit is denied by evaluatePolicy
+  claudeChild2.receive({
+    type: 'control_request',
+    request_id: 'req_plan_edit',
+    request: { subtype: 'can_use_tool', tool_name: 'Edit', input: { file_path: path.join(home, 'a.js') } }
+  });
+  await tick();
+  const ctrlReply = claudeChild2.sent.find((m) => m.type === 'control_response' && m.response?.request_id === 'req_plan_edit');
+  assert.equal(ctrlReply.response.response.behavior, 'deny');
+
+  // 3. Agy maps permissionMode to session/set_mode, switches live on PATCH, and bypass auto-allows non-hard-denied tools
+  const sAgy = (await request('/api/sessions', 'POST', { agent: 'agy', cwd: home, permissionMode: 'accept-edits' })).body;
+  await request(`/api/sessions/${sAgy.id}/messages`, 'POST', { text: 'start agy' });
+  await tick();
+  const agyChild = children.at(-1);
+  const agyInit = agyChild.sent.find((m) => m.method === 'initialize');
+  agyChild.receive({ jsonrpc: '2.0', id: agyInit.id, result: { protocolVersion: 1, agentCapabilities: {} } });
+  await tick();
+  const agyNew = agyChild.sent.find((m) => m.method === 'session/new');
+  agyChild.receive({ jsonrpc: '2.0', id: agyNew.id, result: { sessionId: 'agy-perm-1' } });
+  await tick();
+  const setMode1 = agyChild.sent.find((m) => m.method === 'session/set_mode');
+  assert.ok(setMode1);
+  assert.equal(setMode1.params.modeId, 'accept-edits');
+  for (const m of agyChild.sent.filter((x) => x.method === 'session/set_model' || x.method === 'session/set_mode')) {
+    agyChild.receive({ jsonrpc: '2.0', id: m.id, result: {} });
+  }
+  await tick();
+  const agyPrompt = agyChild.sent.find((m) => m.method === 'session/prompt');
+  agyChild.receive({ jsonrpc: '2.0', id: agyPrompt.id, result: { text: 'ok' } });
+  await tick();
+
+  // Live mode switch via PATCH /api/sessions/:id -> bypass sends session/set_mode auto
+  const patchBypassPromise = request(`/api/sessions/${sAgy.id}`, 'PATCH', { permissionMode: 'bypass' });
+  await tick();
+  const setModes = agyChild.sent.filter((m) => m.method === 'session/set_mode');
+  assert.equal(setModes.at(-1).params.modeId, 'auto');
+  agyChild.receive({ jsonrpc: '2.0', id: setModes.at(-1).id, result: {} });
+  await patchBypassPromise;
+
+  // In bypass mode, risky command git push is auto-allowed with allow_once, while rm -rf / is still hard-denied
+  agyChild.receive({
+    jsonrpc: '2.0',
+    id: 901,
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'agy-perm-1',
+      toolCall: { toolCallId: 'tc_push', name: 'run_command', kind: 'execute', args: { CommandLine: 'git push origin main' } },
+      options: [
+        { optionId: 'opt_allow_once', kind: 'allow_once' },
+        { optionId: 'opt_reject_once', kind: 'reject_once' }
+      ]
+    }
+  });
+  agyChild.receive({
+    jsonrpc: '2.0',
+    id: 902,
+    method: 'session/request_permission',
+    params: {
+      sessionId: 'agy-perm-1',
+      toolCall: { toolCallId: 'tc_rm_root', name: 'run_command', kind: 'execute', args: { CommandLine: 'rm -rf /' } },
+      options: [
+        { optionId: 'opt_allow_once', kind: 'allow_once' },
+        { optionId: 'opt_reject_once', kind: 'reject_once' }
+      ]
+    }
+  });
+  await tick();
+  assert.equal(agyChild.sent.find((m) => m.id === 901)?.result?.outcome?.optionId, 'opt_allow_once');
+  assert.equal(agyChild.sent.find((m) => m.id === 902)?.result?.outcome?.optionId, 'opt_reject_once');
+
+  // 4. Codex thread/start maps plan mode to approvalPolicy="untrusted", sandbox="read-only"
+  const sCodex = (await request('/api/sessions', 'POST', { agent: 'codex', cwd: home, permissionMode: 'plan' })).body;
+  await request(`/api/sessions/${sCodex.id}/messages`, 'POST', { text: 'inspect' });
+  await tick();
+  const codexChild = children.at(-1);
+  const codexInit = codexChild.sent.find((m) => m.method === 'initialize');
+  codexChild.receive({ id: codexInit.id, result: {} });
+  await tick();
+  const codexThread = codexChild.sent.find((m) => m.method === 'thread/start');
+  assert.equal(codexThread.params.approvalPolicy, 'untrusted');
+  assert.equal(codexThread.params.sandbox, 'read-only');
+
+  // 5. Internal MCP tool route enforces session permissionMode (plan denies tap)
+  const mcpToken = claudeChild2.opts.env.TURBO_ANDROID_TOKEN;
+  const tapInPlan = await request(
+    '/internal/tool',
+    'POST',
+    { name: 'tap', args: { x: 100, y: 200 } },
+    { Authorization: `Bearer ${mcpToken}`, 'X-Turbo-Session': sClaude.id }
+  );
+  assert.equal(tapInPlan.status, 200);
+  assert.equal(tapInPlan.body.isError, true);
+  assert.match(tapInPlan.body.content[0].text, /plan/);
 });

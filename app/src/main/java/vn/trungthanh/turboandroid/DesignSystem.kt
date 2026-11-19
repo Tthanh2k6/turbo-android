@@ -471,7 +471,7 @@ fun ConfirmActionDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(46.dp)
                         .surfaceCard(radius = 11.dp, bg = CardSurface)
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
@@ -486,7 +486,7 @@ fun ConfirmActionDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(46.dp)
                         .clip(RoundedCornerShape(11.dp))
                         .background(accent)
                         .clickable {
@@ -535,7 +535,7 @@ fun TextPromptDialog(
                 Spacer(Modifier.height(4.dp))
                 Text(
                     text = subtitle,
-                    color = TextMuted,
+                    color = TextSecondary,
                     fontSize = 12.sp,
                 )
             }
@@ -543,7 +543,7 @@ fun TextPromptDialog(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(46.dp)
+                    .height(48.dp)
                     .surfaceCard(radius = 11.dp, bg = CodeSurface)
                     .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.CenterStart,
@@ -577,7 +577,7 @@ fun TextPromptDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(46.dp)
                         .surfaceCard(radius = 11.dp, bg = CardSurface)
                         .clickable(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
@@ -593,7 +593,7 @@ fun TextPromptDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(42.dp)
+                        .height(46.dp)
                         .clip(RoundedCornerShape(11.dp))
                         .background(if (canSave) ClaudeAmber else CardSurface)
                         .clickable(enabled = canSave) {

@@ -31,12 +31,15 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.input.key.Key
@@ -81,6 +84,7 @@ class MainActivity : ComponentActivity() {
 
     private var themeSettings by mutableStateOf(AppThemeSettings())
     private var daemonSettings by mutableStateOf(DaemonSettings())
+    private var lastLoadedDaemonPermissionMode: String? = null
 
     private var healthStatus by mutableStateOf<HealthStatus?>(null)
     private var checkingHealth by mutableStateOf(false)
@@ -214,6 +218,25 @@ class MainActivity : ComponentActivity() {
                 LaunchedEffect(isActivityResumed, currentScreen, activeSessionId) {
                     val onScreen = if (isActivityResumed && currentScreen == "chat") activeSessionId else null
                     AgentNotificationCenter.setOnScreenSession(onScreen)
+                }
+
+                // Làm mới cài đặt daemon khi ứng dụng ON_RESUME và mỗi khi mở màn hình Chat
+                DisposableEffect(this@MainActivity) {
+                    val observer = LifecycleEventObserver { _, event ->
+                        if (event == Lifecycle.Event.ON_RESUME) {
+                            refreshDaemonSettings()
+                        }
+                    }
+                    this@MainActivity.lifecycle.addObserver(observer)
+                    onDispose {
+                        this@MainActivity.lifecycle.removeObserver(observer)
+                    }
+                }
+
+                LaunchedEffect(currentScreen) {
+                    if (currentScreen == "chat") {
+                        refreshDaemonSettings()
+                    }
                 }
 
                 // Tự động cuộn xuống cuối khi có tin nhắn hoặc bước công cụ mới
@@ -446,7 +469,25 @@ class MainActivity : ComponentActivity() {
                                                     AppThemeState.save(this@MainActivity, newTheme)
                                                 },
                                                 onUpdateDaemonSettings = { newDaemonSettings ->
+                                                    val modeChanged = newDaemonSettings.permissionMode != daemonSettings.permissionMode
                                                     daemonSettings = newDaemonSettings
+                                                    lastLoadedDaemonPermissionMode = newDaemonSettings.permissionMode
+                                                    if (modeChanged && activeSessionId != null) {
+                                                        val sid = activeSessionId!!
+                                                        updateSessionInLocalLists(sid) { it.copy(permissionMode = null) }
+                                                        val url = daemonUrl
+                                                        val token = daemonToken
+                                                        ioScope.launch {
+                                                            withContext(Dispatchers.IO) {
+                                                                DaemonApi.updateSession(
+                                                                    baseUrl = url,
+                                                                    token = token,
+                                                                    sessionId = sid,
+                                                                    clearPermissionMode = true,
+                                                                )
+                                                            }
+                                                        }
+                                                    }
                                                     DaemonConfig.saveNotifyOnDone(
                                                         this@MainActivity,
                                                         newDaemonSettings.notifyOnDone,
@@ -1155,7 +1196,25 @@ class MainActivity : ComponentActivity() {
                 DaemonApi.fetchSettings(url, token)
             }
             res.onSuccess { s ->
+                val prevMode = lastLoadedDaemonPermissionMode
+                val externalModeChanged = prevMode != null && prevMode != s.permissionMode
+                lastLoadedDaemonPermissionMode = s.permissionMode
                 daemonSettings = s
+                if (externalModeChanged && activeSessionId != null) {
+                    val sid = activeSessionId!!
+                    val activeHasOverride = sessions.find { it.id == sid }?.permissionMode != null
+                    if (activeHasOverride) {
+                        updateSessionInLocalLists(sid) { it.copy(permissionMode = null) }
+                        withContext(Dispatchers.IO) {
+                            DaemonApi.updateSession(
+                                baseUrl = url,
+                                token = token,
+                                sessionId = sid,
+                                clearPermissionMode = true,
+                            )
+                        }
+                    }
+                }
                 DaemonConfig.saveNotifyOnDone(this@MainActivity, s.notifyOnDone)
             }
         }
