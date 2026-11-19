@@ -213,8 +213,32 @@ fun permissionModeSpecFor(modeId: String?): PermissionModeSpec {
 fun cycleNextPermissionMode(currentModeId: String?): String {
     val current = permissionModeSpecFor(currentModeId).id
     val idx = PermissionModeSpecs.indexOfFirst { it.id == current }
-    val nextIdx = if (idx < 0) 0 else (idx + 1) % PermissionModeSpecs.size
-    return PermissionModeSpecs[nextIdx].id
+    // Shift+Tab cycles the four asking modes only; "Bỏ qua hỏi" needs an explicit, confirmed choice.
+    val cycle = PermissionModeSpecs.filter { !it.isBypass }
+    val pos = cycle.indexOfFirst { it.id == current }
+    return cycle[if (pos < 0) 0 else (pos + 1) % cycle.size].id
+}
+
+@Composable
+fun BypassConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
+    androidx.compose.material3.AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = CardSurface,
+        title = { Text("Bật chế độ Bỏ qua hỏi?", color = TextPrimary, fontWeight = FontWeight.SemiBold) },
+        text = {
+            Text(
+                "Agent sẽ sửa tệp và chạy mọi lệnh mà không hỏi anh. Chỉ các quy tắc an toàn cứng (app ngân hàng, ô mật khẩu, su/sudo, ghi ngoài /home/thanh và /sdcard) vẫn chặn.",
+                color = TextSecondary,
+                fontSize = 14.sp,
+            )
+        },
+        confirmButton = {
+            androidx.compose.material3.TextButton(onClick = onConfirm) { Text("Bật Bỏ qua hỏi", color = DangerRed, fontWeight = FontWeight.SemiBold) }
+        },
+        dismissButton = {
+            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Huỷ", color = TextPrimary) }
+        },
+    )
 }
 
 @Composable
@@ -225,6 +249,7 @@ fun ChatPermissionModeChip(
     modifier: Modifier = Modifier,
 ) {
     var showMenu by rememberSaveable { mutableStateOf(false) }
+    var pendingBypass by remember { mutableStateOf(false) }
     val effectiveModeId = sessionPermissionMode?.takeIf { it.isNotBlank() } ?: defaultPermissionMode.ifBlank { "auto" }
     val spec = permissionModeSpecFor(effectiveModeId)
     val isBypass = spec.isBypass
@@ -265,9 +290,15 @@ fun ChatPermissionModeChip(
             defaultMode = defaultPermissionMode.ifBlank { "auto" },
             onSelectMode = { chosen ->
                 showMenu = false
-                onSelectPermissionMode(chosen)
+                if (chosen == "bypass") pendingBypass = true else onSelectPermissionMode(chosen)
             },
             onDismiss = { showMenu = false },
+        )
+    }
+    if (pendingBypass) {
+        BypassConfirmDialog(
+            onConfirm = { pendingBypass = false; onSelectPermissionMode("bypass") },
+            onDismiss = { pendingBypass = false },
         )
     }
 }
@@ -422,6 +453,13 @@ fun SafetyPermissionModesSection(
     onSelectMode: (String) -> Unit,
 ) {
     val activeSpec = permissionModeSpecFor(selectedModeId)
+    var pendingBypass by remember { mutableStateOf(false) }
+    if (pendingBypass) {
+        BypassConfirmDialog(
+            onConfirm = { pendingBypass = false; onSelectMode("bypass") },
+            onDismiss = { pendingBypass = false },
+        )
+    }
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
             text = "Chế độ phê duyệt mặc định (permissionMode)",
@@ -442,7 +480,7 @@ fun SafetyPermissionModesSection(
                         bg = if (selected) accent.copy(alpha = 0.14f) else CodeSurface,
                         borderColor = if (selected) accent.copy(alpha = 0.65f) else Hairline,
                     )
-                    .clickable { onSelectMode(spec.id) }
+                    .clickable { if (spec.isBypass && !spec.id.equals(activeSpec.id)) pendingBypass = true else onSelectMode(spec.id) }
                     .padding(14.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
