@@ -1,0 +1,32 @@
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:402:45 No parameter with name 'sidePanelCollapsed' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:403:45 No parameter with name 'onToggleSidePanel' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:404:45 No parameter with name 'pendingTerminalCwd' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:405:45 No parameter with name 'onConsumePendingTerminalCwd' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:406:45 No parameter with name 'onSelectProjectPath' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:406:69 Cannot infer type for value parameter 'path'. Specify it explicitly.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:407:45 No parameter with name 'onOpenPreview' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:407:63 Cannot infer type for value parameter 'port'. Specify it explicitly.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:407:69 Cannot infer type for value parameter 'path'. Specify it explicitly.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:408:45 No parameter with name 'onOpenCommandPalette' found.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/MainActivity.kt:408:45 No value passed for parameter 'projectRoot'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/Screens.kt:2433:39 Unresolved reference 'tint'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/Screens.kt:2434:48 Unresolved reference 'tint'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/Screens.kt:2439:40 Unresolved reference 'tint'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/Screens.kt:2443:42 Unresolved reference 'tint'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:631:13 Functions which invoke @Composable functions must be marked with the @Composable annotation
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:632:19 @Composable invocations can only happen from the context of a @Composable function
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:632:19 Function invocation 'AppTheme(...)' expected.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:632:28 Unresolved reference 'mode'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:632:36 Unresolved reference 'ThemeMode'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:633:31 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:753:66 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1066:28 Function invocation 'AppTheme(...)' expected.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1066:37 Unresolved reference 'mode'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1069:59 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1436:29 Unresolved reference 'ALERT'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1573:29 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1582:82 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1587:84 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1599:37 Unresolved reference 'TerminalBg'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/TerminalScreen.kt:1618:40 Unresolved reference 'ALERT'.
+e: file:///D:/Project/1-dang-ban/turbo-android/app/src/main/java/vn/trungthanh/turboandroid/V6Controls.kt:323:18 Unresolved reference 'verticalScroll'.

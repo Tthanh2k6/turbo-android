@@ -1,6 +1,6 @@
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
-import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
+import { evaluatePolicy, summarizeToolUse, normalizeToolName } from '../agent-policy.mjs';
 
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
 
@@ -16,15 +16,8 @@ export const DEFAULT_CLAUDE_MODELS = [
 ];
 
 export function claudePermissionMode(mode = 'auto') {
-  switch (mode) {
-    case 'manual': return 'default';
-    case 'accept-edits': return 'acceptEdits';
-    case 'plan': return 'plan';
-    case 'bypass': return 'bypassPermissions';
-    case 'auto':
-    default:
-      return 'default';
-  }
+  // The daemon owns mode decisions; native bypass would suppress live callbacks.
+  return 'default';
 }
 
 export function resolveClaudeAutoCompact(session, settings = {}) {
@@ -209,7 +202,7 @@ export function mapClaudeStreamLine(lineOrObj) {
               partial: false
             });
           } else if (block.type === 'tool_use') {
-            const toolName = String(block.name || '');
+            const toolName = normalizeToolName(block.name);
             const toolInput =
               block.input && typeof block.input === 'object' ? block.input : {};
             events.push({
@@ -269,7 +262,7 @@ export function mapClaudeStreamLine(lineOrObj) {
       controlRequest = {
         requestId: String(obj.request_id || ''),
         subtype: String(req.subtype || ''),
-        toolName: String(req.tool_name || ''),
+        toolName: normalizeToolName(req.tool_name),
         input: req.input && typeof req.input === 'object' ? req.input : {},
         raw: obj
       };

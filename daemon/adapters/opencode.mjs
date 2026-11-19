@@ -2,7 +2,7 @@ import http from 'node:http';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
-import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
+import { evaluatePolicy, summarizeToolUse, normalizeToolName as canonicalToolName } from '../agent-policy.mjs';
 
 export const FREE_MODEL = 'deepseek-v4.1-flash-free';
 export const LOGIN_ERROR =
@@ -12,20 +12,13 @@ export const DEFAULT_OPENCODE_IDLE_MS = 15 * 60 * 1000;
 export const OPENCODE_EFFORTS = ['minimal', 'low', 'medium', 'high', 'max'];
 
 export function opencodePermissionConfig(mode = 'auto') {
-  switch (mode) {
-    case 'manual': return { edit: 'ask', bash: 'ask' };
-    case 'accept-edits': return { edit: 'allow', bash: 'ask' };
-    case 'plan': return { edit: 'deny', bash: 'deny' };
-    case 'bypass': return { edit: 'allow', bash: 'allow' };
-    case 'auto':
-    default:
-      return { edit: 'allow', bash: 'ask' };
-  }
+  return { '*': 'ask', edit: 'ask', bash: 'ask' };
 }
 
 export function opencodePermissionRuleset(mode = 'auto') {
   const cfg = opencodePermissionConfig(mode);
   return [
+    { permission: '*', pattern: '*', action: 'ask' },
     { permission: 'edit', pattern: '*', action: cfg.edit },
     { permission: 'bash', pattern: '*', action: cfg.bash }
   ];
@@ -54,7 +47,7 @@ export function parseOpenCodeModelsOutput(output = '') {
 }
 
 function normalizeToolName(raw) {
-  const name = String(raw || '').trim();
+  const name = canonicalToolName(raw).trim();
   const lower = name.toLowerCase();
   if (lower === 'bash' || lower === 'shell' || lower === 'command') return 'Bash';
   if (lower === 'edit' || lower === 'patch' || lower === 'multiedit') return 'Edit';

@@ -58,7 +58,7 @@ export function createTerminals({ spawn, home = THANH_HOME, auditLog, idleMs = 3
   }
   function stop(id, reason = 'closed') { const t = get(id); finish(t, reason); stopProcess(t); return { ok: true }; }
   return {
-    start, stop, list: () => [...terminals.values()].map(summary),
+    start, stop, list: ({ all = false } = {}) => [...terminals.values()].filter(t => all || t.state === 'running').map(summary),
     input(id, data) { if (typeof data !== 'string' || Buffer.byteLength(data) > 65536) throw fail('Invalid terminal input'); return write(get(id), { type: 'input', data }); },
     resize(id, cols, rows) { const t = get(id); terminalSize(cols, rows); const result = write(t, { type: 'resize', cols, rows }); Object.assign(t, { cols, rows }); return result; },
     stream(id, since, res) {

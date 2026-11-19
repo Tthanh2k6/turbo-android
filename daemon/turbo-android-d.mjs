@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { cleanupStaleTerminals, installShutdown } from './lifecycle.mjs';
 import { createV2, sessionSummary } from './v2.mjs';
 import { createV3 } from './v3.mjs';
 import { createV4 } from './v4.mjs';
@@ -14,7 +15,7 @@ import { createClaudeAdapter } from './adapters/claude.mjs';
 import { createCodexAdapter } from './adapters/codex.mjs';
 import { createAgyAdapter, agySupportsCompact } from './adapters/agy.mjs';
 import { createOpenCodeAdapter } from './adapters/opencode.mjs';
-import { oneLine, evaluatePolicy, summarizeToolUse, PERMISSION_MODES } from './agent-policy.mjs';
+import { oneLine, normalizeToolName, evaluatePolicy, summarizeToolUse, PERMISSION_MODES } from './agent-policy.mjs';
 export * from './agent-policy.mjs';
 export { extractToolResultInfo, mapClaudeStreamLine, buildControlResponse, buildUserStreamInput } from './adapters/claude.mjs';
 import { DAEMON_VERSION, DEFAULT_PORT, DEFAULT_HOST, DEFAULT_TOKEN_PATH, DEFAULT_SESSIONS_DIR, DEFAULT_MCP_CONFIG_PATH, THANH_HOME, THANH_PATH, APPROVAL_TIMEOUT_MS, findBinaryInPath } from './adapters/base.mjs';
@@ -265,7 +266,7 @@ export function createDaemon(options = {}) {
     const sseChunk = formatSseEvent(event);
     for (const res of session.subscribers) {
       try {
-        res.write(sseChunk);
+        if (!res.write(sseChunk)) { res.destroy(); session.subscribers.delete(res); }
       } catch {
         session.subscribers.delete(res);
       }
@@ -325,14 +326,17 @@ export function createDaemon(options = {}) {
   }
 
   function markRecentlyApproved(sessionId, tool, input) {
-    const normTool = String(tool || '').replace(/^mcp__android__/, '');
-    const key = `${sessionId}:${normTool}:${JSON.stringify(input ?? {})}`;
+    const normTool = normalizeToolName(tool).replace(/^mcp__android__/, '');
+    const key = `${sessionId}:${effectivePermissionMode(sessions.get(sessionId))}:${normTool}:${JSON.stringify(input ?? {})}`;
+    for (const [oldKey, expires] of recentlyApproved) if (expires <= Date.now()) recentlyApproved.delete(oldKey);
+    if (recentlyApproved.size >= 1024) recentlyApproved.delete(recentlyApproved.keys().next().value);
     recentlyApproved.set(key, Date.now() + 30000);
   }
 
   function consumeRecentlyApproved(sessionId, tool, input) {
-    const normTool = String(tool || '').replace(/^mcp__android__/, '');
-    const key = `${sessionId}:${normTool}:${JSON.stringify(input ?? {})}`;
+    const normTool = normalizeToolName(tool).replace(/^mcp__android__/, '');
+    const key = `${sessionId}:${effectivePermissionMode(sessions.get(sessionId))}:${normTool}:${JSON.stringify(input ?? {})}`;
+    for (const [oldKey, expires] of recentlyApproved) if (expires <= Date.now()) recentlyApproved.delete(oldKey);
     const exp = recentlyApproved.get(key);
     if (exp && exp > Date.now()) {
       recentlyApproved.delete(key);
@@ -344,11 +348,13 @@ export function createDaemon(options = {}) {
   function requestUserApproval(session, { tool, input, summary, risk = 'medium' }) {
     const approvalId = `appr_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const ts = new Date().toISOString();
+    const mode = effectivePermissionMode(session);
     auditLog.append({ type: 'approval_requested', session: session.id, tool,
       decision: 'ask', by: 'policy', summary: summary || summarizeToolUse(tool, input) });
 
     emitEvent(session, {
       type: 'approval_request',
+      mode,
       approvalId,
       tool,
       input,
@@ -386,6 +392,7 @@ export function createDaemon(options = {}) {
         input,
         summary: summary || summarizeToolUse(tool, input),
         risk,
+        mode,
         ts,
         timer,
         resolve: (decision, by = 'user', message = '') => {
@@ -646,11 +653,11 @@ export function createDaemon(options = {}) {
       }
     }
     const authHeader = String(req.headers.authorization || '');
-    const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
-    const pathname = url.pathname;
-    const method = req.method || 'GET';
-
     try {
+      // Host is untrusted and is not needed to route local API paths.
+      const url = new URL(req.url || '/', 'http://127.0.0.1');
+      const pathname = url.pathname;
+      const method = req.method || 'GET';
       if (authHeader === `Bearer ${mcpToken}`) {
         if (method !== 'POST' || pathname !== '/internal/tool') {
           auditLog.append({ type: 'mcp_token_forbidden',
@@ -860,6 +867,7 @@ export function createDaemon(options = {}) {
           input: a.input,
           summary: a.summary,
           risk: a.risk,
+          mode: a.mode,
           ts: a.ts
         }));
         sendJson(res, 200, list);
@@ -906,7 +914,7 @@ export function createDaemon(options = {}) {
           return;
         }
         const body = await readJsonBody(req);
-        const name = String(body.name || '');
+        const name = normalizeToolName(body.name).replace(/^mcp__android__/, '');
         const args = body.args && typeof body.args === 'object' ? body.args : {};
         const fullToolName = name.startsWith('mcp__android__')
           ? name
@@ -974,11 +982,12 @@ export function createDaemon(options = {}) {
         auditLog.append({ type: 'policy_deny', tool: 'screenshot', decision: 'deny',
           by: 'policy', summary: summarizeToolUse('screenshot') });
       }
-      sendJson(res, err?.code === 'POLICY_DENY' ? 403 : err.status || (err instanceof SyntaxError ? 400 : 500), { error: err?.message || String(err) });
+      sendJson(res, err?.code === 'POLICY_DENY' ? 403 : err.status || (err instanceof SyntaxError || err instanceof URIError || err.code === 'ERR_INVALID_URL' ? 400 : 500), { error: err?.message || String(err) });
     }
   }
 
   loadSessionsFromDisk();
+  let shuttingDown = false;
 
   return {
     sessions,
@@ -989,11 +998,12 @@ export function createDaemon(options = {}) {
     loadSessionsFromDisk,
     v5,
     tickSchedules: (now) => v5.tick(now),
-    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); v5.shutdown(); }
+    shutdown() { if (shuttingDown) return; shuttingDown = true; for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); v5.shutdown(); }
   };
 }
 
-export function startDaemonServer(options = {}) {
+export async function startDaemonServer(options = {}) {
+  if (process.platform === 'linux' && options.cleanupStaleTerminals !== false) await cleanupStaleTerminals();
   const port = Number(options.port ?? process.env.PORT ?? DEFAULT_PORT);
   const host = options.host || process.env.HOST || DEFAULT_HOST;
   const daemon = createDaemon(options);
@@ -1002,6 +1012,7 @@ export function startDaemonServer(options = {}) {
   });
   server.on('upgrade', daemon.handleUpgrade);
   server.on('close', () => daemon.shutdown());
+  installShutdown(server, daemon);
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);

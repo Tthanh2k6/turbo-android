@@ -32,7 +32,7 @@ export function codexEvents(records) {
   let previous = { input: 0, output: 0, cache: 0 };
   const events = []; let latest = null;
   for (const row of records) {
-    if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') continue;
+    if (row?.type !== 'event_msg' || row.payload?.type !== 'token_count') continue;
     const info = row.payload.info;
     if (row.payload.rate_limits && (!latest || String(row.timestamp) >= String(latest.timestamp))) latest = { timestamp: row.timestamp, value: row.payload.rate_limits };
     if (!info?.total_token_usage) continue;
@@ -63,8 +63,8 @@ export function claudeLimitsFrom(info = {}) {
 export function claudeEvents(records) {
   const events = new Map(); let sequence = 0;
   for (const row of records) {
-    const message = row.message;
-    if (row.type !== 'assistant' || !message?.usage) continue;
+    const message = row?.message;
+    if (row?.type !== 'assistant' || !message?.usage) continue;
     // Streaming snapshots repeat the same message; count the latest once.
     const key = message.id || row.uuid || `anonymous-${sequence++}`;
     events.set(key, { date: row.timestamp, model: message.model, tokens: message.usage });
@@ -129,9 +129,9 @@ export async function localUsage({ home, range = '7d', now = new Date().toISOStr
     usageCard('codex', '~/.codex/sessions/**/rollout-*.jsonl', codexUsage, range, now, 'Local token_count events; limits are the newest local snapshot. UTC days.', rateLimits(latest?.value)),
     usageCard('claude', '~/.claude/projects/**/*.jsonl', claudeEvents(claude.flat()), range, now, 'Giới hạn gói không đọc được từ máy, xem trên claude.ai. UTC days.'),
     usageCard('agy', 'turbo-android session JSONL', [], range, now, 'Token từ lịch sử phiên Turbo Android; không có % hạn mức gói. UTC days.'),
-    usageCard('opencode', '~/.local/share/opencode/storage/message/**/*.json', opencode.flat().filter(row => row.role === 'assistant' && row.tokens).map(row => ({ date: row.time?.created, model: row.modelID, tokens: row.tokens, cost: row.cost })), range, now, 'Local JSON session storage only; SQLite-only installations may have no data. UTC days.')
+    usageCard('opencode', '~/.local/share/opencode/storage/message/**/*.json', opencode.flat().filter(row => row?.role === 'assistant' && row.tokens).map(row => ({ date: row.time?.created, model: row.modelID, tokens: row.tokens, cost: row.cost })), range, now, 'Local JSON session storage only; SQLite-only installations may have no data. UTC days.')
   ];
-  if (!opencode.flat().some(row => row.role === 'assistant' && row.tokens)) {
+  if (!opencode.flat().some(row => row?.role === 'assistant' && row.tokens)) {
     try {
       // opencode (Bun) starts slowly on the tablet and needs a writable TMPDIR.
       const run = promisify(execFile), opts = { timeout: 45000, maxBuffer: 1024 * 1024, encoding: 'utf8', cwd: home, env: { ...process.env, HOME: home, TMPDIR: '/tmp' } };
@@ -153,11 +153,11 @@ export async function localUsage({ home, range = '7d', now = new Date().toISOStr
 export async function turboUsage(sessionsDir, range, now) {
   const files = await logs(sessionsDir, name => name.endsWith('.jsonl')), grouped = new Map();
   for (const rows of files) {
-    const meta = rows.find(row => row._meta);
+    const meta = rows.find(row => row?._meta);
     if (!['claude', 'codex', 'agy', 'opencode'].includes(meta?.agent)) continue;
     if (!grouped.has(meta.agent)) grouped.set(meta.agent, []);
     if (meta.agent === 'claude') normalizeClaudeResultCosts(rows);
-    for (const row of rows) if (row.type === 'result') grouped.get(meta.agent).push({ date: row.ts, model: meta.model, tokens: row, cost: row.costUsd, turns: row.numTurns ?? 1 });
+    for (const row of rows) if (row?.type === 'result') grouped.get(meta.agent).push({ date: row.ts, model: meta.model, tokens: row, cost: row.costUsd, turns: row.numTurns ?? 1 });
   }
   return [...grouped].map(([agent, events]) => usageCard(`turbo-android:${agent}`, 'turbo-android session JSONL', events, range, now, 'Daemon records only; overlaps vendor totals. UTC days.'));
 }

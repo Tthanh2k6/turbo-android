@@ -40,7 +40,7 @@ test('splitShellSegments splits on &&, ||, ;, | while respecting quotes and reje
   assert.equal(splitShellSegments('(cd /tmp && ls)'), null);
 });
 
-test('safe command classifier for auto mode covers >= 60 safe, risky, chained and quoted commands', () => {
+test('legacy safe command classifier remains conservative for manual and parse fallback', () => {
   const safeCommands = [
     // Read-only tools
     'ls',
@@ -202,8 +202,7 @@ test('safe command classifier for auto mode covers >= 60 safe, risky, chained an
 
   for (const cmd of riskyCommands) {
     assert.equal(isSafeBashCommand(cmd, TEST_CWD), false, `Expected risky: ${cmd}`);
-    const res = evaluatePolicy('Bash', { command: cmd }, { cwd: TEST_CWD, mode: 'auto' });
-    assert.equal(res.decision, 'ask', `Expected evaluatePolicy ask in auto mode for: ${cmd}`);
+
   }
 });
 
@@ -279,7 +278,7 @@ test('per-mode decisions across manual, accept-edits, plan, auto (default) and b
   assert.equal(evaluatePolicy('mcp__github__create_issue', {}, { cwd: TEST_CWD, mode: 'manual' }).decision, 'ask');
   assert.equal(evaluatePolicy('mcp__github__create_issue', {}, { cwd: TEST_CWD, mode: 'accept-edits' }).decision, 'ask');
   assert.equal(evaluatePolicy('mcp__github__create_issue', {}, { cwd: TEST_CWD, mode: 'plan' }).decision, 'deny');
-  assert.equal(evaluatePolicy('mcp__github__create_issue', {}, { cwd: TEST_CWD, mode: 'auto' }).decision, 'ask');
+  assert.equal(evaluatePolicy('mcp__github__create_issue', {}, { cwd: TEST_CWD, mode: 'auto' }).decision, 'allow');
   assert.equal(evaluatePolicy('mcp__github__create_issue', {}, { cwd: TEST_CWD, mode: 'bypass' }).decision, 'allow');
 });
 
@@ -456,70 +455,18 @@ test('v2 settings permissionMode, approvalLevel migration and per-session permis
   assert.equal(invalidSessionMode.status, 400);
 });
 
-test('per-agent permission mode mapping helpers and codex.rules generator', () => {
-  // Claude --permission-mode mapping
-  assert.equal(claudePermissionMode('manual'), 'default');
-  assert.equal(claudePermissionMode('accept-edits'), 'acceptEdits');
-  assert.equal(claudePermissionMode('plan'), 'plan');
-  assert.equal(claudePermissionMode('auto'), 'default');
-  assert.equal(claudePermissionMode('bypass'), 'bypassPermissions');
-
-  // Codex approvalPolicy & sandbox mapping
-  assert.deepEqual(codexPermissionConfig('manual'), {
-    approvalPolicy: 'on-request',
-    sandbox: 'danger-full-access',
-    execArgs: ['--sandbox', 'danger-full-access']
-  });
-  assert.deepEqual(codexPermissionConfig('accept-edits'), {
-    approvalPolicy: 'on-request',
-    sandbox: 'danger-full-access',
-    execArgs: ['--sandbox', 'danger-full-access']
-  });
-  assert.deepEqual(codexPermissionConfig('plan'), {
-    approvalPolicy: 'untrusted',
-    sandbox: 'read-only',
-    execArgs: ['--sandbox', 'read-only']
-  });
-  assert.deepEqual(codexPermissionConfig('auto'), {
-    approvalPolicy: 'on-request',
-    sandbox: 'danger-full-access',
-    execArgs: ['--sandbox', 'danger-full-access']
-  });
-  assert.deepEqual(codexPermissionConfig('bypass'), {
-    approvalPolicy: 'never',
-    sandbox: 'danger-full-access',
-    execArgs: ['--dangerously-bypass-approvals-and-sandbox']
-  });
-
-  // Codex rules generator: auto has expanded allow list, manual narrows allow list, hard forbidden rules stay in every mode
-  const autoRules = generateCodexRules('auto');
-  const manualRules = generateCodexRules('manual');
-  const planRules = generateCodexRules('plan');
-  assert.ok(autoRules.includes('prefix_rule(pattern = ["npm", "test"], decision = "allow")'));
-  assert.ok(!manualRules.includes('prefix_rule(pattern = ["npm", "test"], decision = "allow")'));
-  assert.ok(manualRules.includes('prefix_rule(pattern = ["npm"], decision = "prompt")'));
-  for (const rules of [autoRules, manualRules, planRules]) {
+test('native permission gates stay enabled in every mode for live daemon decisions', () => {
+  for (const mode of PERMISSION_MODES) {
+    assert.equal(claudePermissionMode(mode), 'default');
+    assert.equal(agyModeForPermissionMode(mode), 'default');
+    assert.deepEqual(codexPermissionConfig(mode), { approvalPolicy: 'untrusted', sandbox: 'danger-full-access', execArgs: ['--sandbox', 'read-only'] });
+    assert.deepEqual(opencodePermissionConfig(mode), { '*': 'ask', edit: 'ask', bash: 'ask' });
+    assert.ok(opencodePermissionRuleset(mode).every(rule => rule.action === 'ask'));
+    const rules = generateCodexRules(mode);
+    assert.ok(rules.includes('prefix_rule(pattern = ["npm"], decision = "prompt")'));
     assert.ok(rules.includes('prefix_rule(pattern = ["su"], decision = "forbidden")'));
-    assert.ok(rules.includes('prefix_rule(pattern = ["rm", "-rf", "/"], decision = "forbidden")'));
+    assert.ok(!rules.includes('prefix_rule(pattern = ["npm", "test"], decision = "allow")'));
   }
-
-  // agy session/set_mode mapping
-  assert.equal(agyModeForPermissionMode('manual'), 'default');
-  assert.equal(agyModeForPermissionMode('accept-edits'), 'accept-edits');
-  assert.equal(agyModeForPermissionMode('plan'), 'plan');
-  assert.equal(agyModeForPermissionMode('auto'), 'auto');
-  assert.equal(agyModeForPermissionMode('bypass'), 'auto');
-
-  // OpenCode permission config & ruleset mapping
-  assert.deepEqual(opencodePermissionConfig('manual'), { edit: 'ask', bash: 'ask' });
-  assert.deepEqual(opencodePermissionConfig('accept-edits'), { edit: 'allow', bash: 'ask' });
-  assert.deepEqual(opencodePermissionConfig('plan'), { edit: 'deny', bash: 'deny' });
-  assert.deepEqual(opencodePermissionConfig('auto'), { edit: 'allow', bash: 'ask' });
-  assert.deepEqual(opencodePermissionConfig('bypass'), { edit: 'allow', bash: 'allow' });
-  assert.deepEqual(opencodePermissionRuleset('plan'), [
-    { permission: 'edit', pattern: '*', action: 'deny' },
-    { permission: 'bash', pattern: '*', action: 'deny' }
-  ]);
 });
 
 test('permissionMode persists in session _meta and maps across Claude, Codex, Agy and internal MCP tool route', async (t) => {
@@ -604,7 +551,7 @@ test('permissionMode persists in session _meta and maps across Claude, Codex, Ag
   const claudeChild1 = children.at(-1);
   const pmIdx1 = claudeChild1.args.indexOf('--permission-mode');
   assert.ok(pmIdx1 !== -1);
-  assert.equal(claudeChild1.args[pmIdx1 + 1], 'acceptEdits');
+  assert.equal(claudeChild1.args[pmIdx1 + 1], 'default');
   claudeChild1.receive({ type: 'result', total_cost_usd: 0, duration_ms: 5, num_turns: 1 });
   await tick();
 
@@ -612,9 +559,9 @@ test('permissionMode persists in session _meta and maps across Claude, Codex, Ag
   await request(`/api/sessions/${sClaude.id}/messages`, 'POST', { text: 'plan turn' });
   await tick();
   const claudeChild2 = children.at(-1);
-  assert.notEqual(claudeChild2, claudeChild1);
+  assert.equal(claudeChild2, claudeChild1);
   const pmIdx2 = claudeChild2.args.indexOf('--permission-mode');
-  assert.equal(claudeChild2.args[pmIdx2 + 1], 'plan');
+  assert.equal(claudeChild2.args[pmIdx2 + 1], 'default');
 
   // In plan mode, Claude control_request for Edit is denied by evaluatePolicy
   claudeChild2.receive({
@@ -638,8 +585,7 @@ test('permissionMode persists in session _meta and maps across Claude, Codex, Ag
   agyChild.receive({ jsonrpc: '2.0', id: agyNew.id, result: { sessionId: 'agy-perm-1' } });
   await tick();
   const setMode1 = agyChild.sent.find((m) => m.method === 'session/set_mode');
-  assert.ok(setMode1);
-  assert.equal(setMode1.params.modeId, 'accept-edits');
+  assert.equal(setMode1, undefined); // ACP default mode already keeps permission callbacks enabled.
   for (const m of agyChild.sent.filter((x) => x.method === 'session/set_model' || x.method === 'session/set_mode')) {
     agyChild.receive({ jsonrpc: '2.0', id: m.id, result: {} });
   }
@@ -652,8 +598,7 @@ test('permissionMode persists in session _meta and maps across Claude, Codex, Ag
   const patchBypassPromise = request(`/api/sessions/${sAgy.id}`, 'PATCH', { permissionMode: 'bypass' });
   await tick();
   const setModes = agyChild.sent.filter((m) => m.method === 'session/set_mode');
-  assert.equal(setModes.at(-1).params.modeId, 'auto');
-  agyChild.receive({ jsonrpc: '2.0', id: setModes.at(-1).id, result: {} });
+  assert.equal(setModes.length, 0);
   await patchBypassPromise;
 
   // In bypass mode, risky command git push is auto-allowed with allow_once, while rm -rf / is still hard-denied
@@ -697,7 +642,7 @@ test('permissionMode persists in session _meta and maps across Claude, Codex, Ag
   await tick();
   const codexThread = codexChild.sent.find((m) => m.method === 'thread/start');
   assert.equal(codexThread.params.approvalPolicy, 'untrusted');
-  assert.equal(codexThread.params.sandbox, 'read-only');
+  assert.equal(codexThread.params.sandbox, 'danger-full-access');
 
   // 5. Internal MCP tool route enforces session permissionMode (plan denies tap)
   const mcpToken = claudeChild2.opts.env.TURBO_ANDROID_TOKEN;

@@ -44,7 +44,7 @@ export function createJobs(options = {}) {
         ? spawnImpl(bin, args, { cwd, env: { HOME: '/root', PATH: THANH_PATH, LANG: 'C.UTF-8' }, stdio: ['pipe', 'pipe', 'pipe'], detached: process.platform !== 'win32' })
         : spawnAsThanh(bin, args, { id: job.id, cwd }, '', spawnImpl, { HOME: options.home || THANH_HOME, NO_BROWSER: 'true', BROWSER: 'false', ...env });
       holder.proc = child;
-      child.stdin?.on('error', err => finish('error', err.message));
+      child.stdin?.on('error', err => { finish('error', err.message); stopProcess(holder); });
       for (const stream of [child.stdout, child.stderr]) {
         if (!stream) continue;
         const buffer = { decoder: new StringDecoder('utf8'), pending: '' };
@@ -71,12 +71,14 @@ export function createJobs(options = {}) {
   function input(id, text) {
     const job = jobs.get(id), child = children.get(id)?.proc;
     if (!job || job.state !== 'running' || !child?.stdin?.writable) throw Object.assign(new Error('Job is not running'), { status: 409 });
+    if (typeof text !== 'string' || Buffer.byteLength(text) > 65536) throw Object.assign(new Error('Invalid job input'), { status: 400 });
+    if (child.stdin.writableLength > 256 * 1024) throw Object.assign(new Error('Job input buffer is full'), { status: 429 });
     child.stdin.write(`${text}\n`);
     return { ok: true };
   }
   function stop(id) {
     const job = jobs.get(id), holder = children.get(id);
-    if (holder && job?.state === 'running') {
+    if (holder) {
       job.state = 'error'; job.lines.push('Cancelled'); job.lines = job.lines.slice(-200);
       clearTimeout(holder.timeout); stopProcess(holder);
     }

@@ -51,20 +51,12 @@ export function parseCodexModelList(response, { includeHidden = false } = {}) {
 }
 
 export function codexPermissionConfig(mode = 'auto') {
-  switch (mode) {
-    case 'plan':
-      return { approvalPolicy: 'untrusted', sandbox: 'read-only', execArgs: ['--sandbox', 'read-only'] };
-    case 'bypass':
-      return { approvalPolicy: 'never', sandbox: 'danger-full-access', execArgs: ['--dangerously-bypass-approvals-and-sandbox'] };
-    case 'manual':
-    case 'accept-edits':
-    case 'auto':
-    default:
-      return { approvalPolicy: 'on-request', sandbox: 'danger-full-access', execArgs: ['--sandbox', 'danger-full-access'] };
-  }
+  // Keep approval RPCs enabled even in bypass so a live switch can tighten policy.
+  return { approvalPolicy: 'untrusted', sandbox: 'danger-full-access', execArgs: ['--sandbox', 'read-only'] };
 }
 
 export function generateCodexRules(mode = 'auto') {
+  // Rules must not cache the old auto/bypass mode in a running app-server.
   const basicReadAllow = [
     'prefix_rule(pattern = ["pwd"], decision = "allow")',
     'prefix_rule(pattern = ["ls"], decision = "allow")',
@@ -74,72 +66,6 @@ export function generateCodexRules(mode = 'auto') {
     'prefix_rule(pattern = ["wc"], decision = "allow")',
     'prefix_rule(pattern = ["which"], decision = "allow")',
     'prefix_rule(pattern = ["echo"], decision = "allow")'
-  ];
-  const standardReadAllow = [
-    'prefix_rule(pattern = ["rg"], decision = "allow")',
-    'prefix_rule(pattern = ["grep"], decision = "allow")',
-    'prefix_rule(pattern = ["find"], decision = "allow")',
-    'prefix_rule(pattern = ["sort"], decision = "allow")',
-    'prefix_rule(pattern = ["uniq"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "status"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "diff"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "log"], decision = "allow")'
-  ];
-  const expandedAutoAllow = [
-    'prefix_rule(pattern = ["date"], decision = "allow")',
-    'prefix_rule(pattern = ["uname"], decision = "allow")',
-    'prefix_rule(pattern = ["whoami"], decision = "allow")',
-    'prefix_rule(pattern = ["id"], decision = "allow")',
-    'prefix_rule(pattern = ["hostname"], decision = "allow")',
-    'prefix_rule(pattern = ["df"], decision = "allow")',
-    'prefix_rule(pattern = ["du"], decision = "allow")',
-    'prefix_rule(pattern = ["free"], decision = "allow")',
-    'prefix_rule(pattern = ["ps"], decision = "allow")',
-    'prefix_rule(pattern = ["top"], decision = "allow")',
-    'prefix_rule(pattern = ["env"], decision = "allow")',
-    'prefix_rule(pattern = ["printenv"], decision = "allow")',
-    'prefix_rule(pattern = ["realpath"], decision = "allow")',
-    'prefix_rule(pattern = ["dirname"], decision = "allow")',
-    'prefix_rule(pattern = ["basename"], decision = "allow")',
-    'prefix_rule(pattern = ["stat"], decision = "allow")',
-    'prefix_rule(pattern = ["file"], decision = "allow")',
-    'prefix_rule(pattern = ["md5sum"], decision = "allow")',
-    'prefix_rule(pattern = ["sha256sum"], decision = "allow")',
-    'prefix_rule(pattern = ["xxd"], decision = "allow")',
-    'prefix_rule(pattern = ["jq"], decision = "allow")',
-    'prefix_rule(pattern = ["yq"], decision = "allow")',
-    'prefix_rule(pattern = ["sed", "-n"], decision = "allow")',
-    'prefix_rule(pattern = ["awk"], decision = "allow")',
-    'prefix_rule(pattern = ["cut"], decision = "allow")',
-    'prefix_rule(pattern = ["tr"], decision = "allow")',
-    'prefix_rule(pattern = ["tee"], decision = "allow")',
-    'prefix_rule(pattern = ["xargs"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "show"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "rev-parse"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "branch"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "remote"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "tag"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "config", "--get"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "config", "--list"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "ls-files"], decision = "allow")',
-    'prefix_rule(pattern = ["git", "blame"], decision = "allow")',
-    'prefix_rule(pattern = ["npm", "test"], decision = "allow")',
-    'prefix_rule(pattern = ["npm", "run"], decision = "allow")',
-    'prefix_rule(pattern = ["npx"], decision = "allow")',
-    'prefix_rule(pattern = ["node", "--test"], decision = "allow")',
-    'prefix_rule(pattern = ["node", "-v"], decision = "allow")',
-    'prefix_rule(pattern = ["node", "--version"], decision = "allow")',
-    'prefix_rule(pattern = ["node", "-p"], decision = "allow")',
-    'prefix_rule(pattern = ["node", "-e"], decision = "allow")',
-    'prefix_rule(pattern = ["python3", "-c"], decision = "allow")',
-    'prefix_rule(pattern = ["python3", "-m", "py_compile"], decision = "allow")',
-    'prefix_rule(pattern = ["python3", "-m", "unittest"], decision = "allow")',
-    'prefix_rule(pattern = ["pytest"], decision = "allow")',
-    'prefix_rule(pattern = ["cargo", "check"], decision = "allow")',
-    'prefix_rule(pattern = ["cargo", "test"], decision = "allow")',
-    'prefix_rule(pattern = ["go", "test"], decision = "allow")',
-    'prefix_rule(pattern = ["go", "vet"], decision = "allow")',
-    'prefix_rule(pattern = ["tsc"], decision = "allow")'
   ];
   const promptRules = [
     'prefix_rule(pattern = ["rm"], decision = "prompt")',
@@ -190,21 +116,7 @@ export function generateCodexRules(mode = 'auto') {
     'prefix_rule(pattern = ["rm", "-rf", "/home/thanh"], decision = "forbidden")'
   ];
 
-  let allows = basicReadAllow;
-  let prompts = promptRules;
-  if (mode === 'manual') {
-    allows = basicReadAllow;
-    prompts = [...promptRules, ...manualExtraPrompts];
-  } else if (mode === 'plan') {
-    allows = [...basicReadAllow, ...standardReadAllow];
-    prompts = promptRules;
-  } else {
-    // auto, accept-edits, bypass
-    allows = [...basicReadAllow, ...standardReadAllow, ...expandedAutoAllow];
-    prompts = promptRules;
-  }
-
-  return [...allows, '', ...prompts, '', ...forbiddenRules, ''].join('\n');
+  return [...basicReadAllow, '', ...promptRules, ...manualExtraPrompts, '', ...forbiddenRules, ''].join('\n');
 }
 
 export function codexConfigArgs(configPath, options = {}) {
@@ -322,12 +234,9 @@ export function createCodexAdapter(ctx) {
     let decision = policy.decision;
     if (decision === 'deny') {
       ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary });
-    } else if (mode === 'bypass' && decision === 'allow') {
-      decision = 'allow';
-    } else if (!command && (mode === 'accept-edits' || mode === 'auto') && decision === 'allow') {
+    } else if (decision === 'allow') {
       decision = 'allow';
     } else {
-      // An explicit server escalation must be shown even when the command looks read-only.
       const resolution = await ctx.requestUserApproval(s, { tool, input, summary: summarizeToolUse(tool, input), risk: policy.risk || 'medium' });
       decision = resolution.decision;
     }
@@ -388,6 +297,7 @@ export function createCodexAdapter(ctx) {
     if (st.stopped || st.closed) return;
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
     if (!msg.method && msg.id !== undefined && st.pending.has(msg.id)) {
       const pending = st.pending.get(msg.id); st.pending.delete(msg.id); clearTimeout(pending.timer);
       if (msg.error) pending.reject(new Error(msg.error.message || 'Codex RPC thất bại'));
@@ -491,7 +401,7 @@ export function createCodexAdapter(ctx) {
     const id = s.vendorSessionIds.codex;
     const args = id ? ['exec', 'resume', '--json', '--skip-git-repo-check', id, '-'] : ['exec', '--json', ...perm.execArgs, '--skip-git-repo-check', '-'];
     // Approval policy never prevents exec from blocking on an unavailable UI.
-    const child = launch(s, st, ['-c', 'approval_policy="never"', ...args]);
+    const child = launch(s, st, ['-c', 'approval_policy="never"', '-c', 'sandbox_mode="read-only"', ...args]);
     child.stdin.end(text);
   }
   function buildRespawnSig(s) {

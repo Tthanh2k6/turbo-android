@@ -157,7 +157,7 @@ rl.on('line', async (raw) => {
         toolCallId: 'call_hang',
         name: 'run_command',
         kind: 'execute',
-        args: { CommandLine: 'sleep 60' }
+        args: { CommandLine: 'git push origin main' }
       });
       return;
     }

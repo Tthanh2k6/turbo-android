@@ -1,3 +1,6 @@
+import { normalizeToolName } from './tool-names.mjs';
+export { normalizeToolName } from './tool-names.mjs';
+import { parseShell, shellRisk } from './bash-risk.mjs';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -37,7 +40,9 @@ export const AUTO_ALLOW_CLAUDE_TOOLS = new Set([
 export const READ_LIKE_CLAUDE_TOOLS = new Set([
   ...AUTO_ALLOW_CLAUDE_TOOLS,
   'Task',
-  'TodoRead'
+  'TodoRead', 'ToolSearch', 'Skill', 'TaskOutput', 'BashOutput',
+  'KillShell', 'KillBash', 'Monitor', 'ExitPlanMode', 'AskUserQuestion',
+  'ListMcpResourcesTool', 'ReadMcpResourceTool'
 ]);
 
 export const READ_ONLY_ANDROID_TOOLS = new Set([
@@ -124,7 +129,7 @@ export function oneLine(str, maxLen = 160) {
 }
 
 export function summarizeToolUse(tool, input = {}) {
-  const rawName = String(tool || '');
+  const rawName = normalizeToolName(tool);
   const shortAndroid = rawName.startsWith('mcp__android__')
     ? rawName.slice('mcp__android__'.length)
     : null;
@@ -1385,7 +1390,7 @@ function findDenyZonePackageInText(text) {
 export function evaluatePolicy(tool, input = {}, options = {}) {
   const cwd = options.cwd || THANH_HOME;
   const mode = normalizePermissionMode(options.mode);
-  const rawName = String(tool || '');
+  const rawName = normalizeToolName(tool);
   const shortAndroid = rawName.startsWith('mcp__android__')
     ? rawName.slice('mcp__android__'.length)
     : null;
@@ -1444,7 +1449,9 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
         };
       }
     }
-    const hardShellReason = findHardDeniedShellReason(cmdText, cwd);
+    const parsedShell = parseShell(cmdText);
+    const nestedDeny = parsedShell && shellRisk(parsedShell, { cwd, home: THANH_HOME, inside: isPathInsideCwd, hardDeny: findHardDeniedShellReason }) === 'deny';
+    const hardShellReason = findHardDeniedShellReason(cmdText, cwd) || (nestedDeny ? 'nested shell command' : null);
     if (hardShellReason) {
       return {
         decision: 'deny',
@@ -1475,7 +1482,7 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
     if (Array.isArray(args.changes)) {
       for (const ch of args.changes) {
         const p = String(ch?.path || '');
-        if (p && !p.startsWith('/outside/') && isWriteOutsideAllowedRoots(p, cwd, cwd)) {
+        if (p && isWriteOutsideAllowedRoots(p, cwd, cwd)) {
           return {
             decision: 'deny',
             by: 'policy',
@@ -1486,6 +1493,9 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
       }
     }
   }
+
+  // Bypass never asks; all immutable hard-deny checks above still apply.
+  if (mode === 'bypass') return { decision: 'allow', by: 'policy', summary };
 
   // 2. Android tools
   if (androidName === 'root_shell' || androidName === 'settings_put') {
@@ -1597,8 +1607,11 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
         summary
       };
     }
-    // mode === 'auto'
-    if (isSafeBashCommand(command, cwd)) {
+    // Parse failures retain the old conservative check.
+    const parsed = parseShell(command);
+    const result = parsed ? shellRisk(parsed, { cwd, home: THANH_HOME, inside: isPathInsideCwd, hardDeny: findHardDeniedShellReason }) : 'unknown';
+    if (result === 'deny') return { decision: 'deny', by: 'policy', summary, reason: 'Hard-denied nested shell command' };
+    if (result === 'allow' || result === 'unknown' && isSafeBashCommand(command, cwd)) {
       return {
         decision: 'allow',
         by: 'policy',
@@ -1607,7 +1620,7 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
     }
     return {
       decision: 'ask',
-      risk: 'medium',
+      risk: 'high',
       summary
     };
   }
@@ -1667,6 +1680,14 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
       risk: 'medium',
       summary
     };
+  }
+
+  if (mode === 'auto' && /^mcp[_]/.test(rawName)) {
+    const action = rawName.replace(/^mcp__[^_]+__|^mcp_[^_]+_/, '').replace(/([a-z])([A-Z])/g, '$1_$2');
+    if (/(?:^|[_./-])(submit|send|publish|delete|pay|upload)(?:[_./-]|$)/i.test(action)) {
+      return { decision: 'ask', risk: 'high', summary };
+    }
+    return { decision: 'allow', by: 'policy', summary };
   }
 
   // 7. Any other unknown tool

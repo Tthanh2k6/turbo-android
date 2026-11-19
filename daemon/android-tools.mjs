@@ -1,3 +1,4 @@
+import { normalizeToolName } from './tool-names.mjs';
 import { execFile } from 'node:child_process';
 import { promises as fs } from 'node:fs';
 import path from 'node:path';
@@ -986,7 +987,7 @@ export function createAndroidTools(customRunner) {
   }
 
   async function executeTool(rawName, args = {}) {
-    const name = String(rawName || '').replace(/^mcp__android__/, '');
+    const name = normalizeToolName(rawName).replace(/^mcp__android__/, '');
     try {
       switch (name) {
         case 'ui_tree':

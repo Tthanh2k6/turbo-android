@@ -69,13 +69,13 @@ for (const decision of ['allow','deny']) test(`Codex RPC full turn, ${decision} 
   assert.ok(c.args.includes('mcp_servers.android.env_vars=["TURBO_ANDROID_TOKEN","TURBO_SESSION_ID"]'));
   c.receive({method:'item/agentMessage/delta',params:{delta:'Xin '}});
   c.receive({method:'item/completed',params:{item:{type:'agentMessage',id:'msg',text:'Xin chào'}}});
-  c.receive({method:'item/started',params:{item:{type:'commandExecution',id:'cmd',command:'touch hello'}}});
-  c.receive({id:'approval-7',method:'item/commandExecution/requestApproval',params:{itemId:'cmd',command:'touch hello'}});
+  c.receive({method:'item/started',params:{item:{type:'commandExecution',id:'cmd',command:'git push origin main'}}});
+  c.receive({id:'approval-7',method:'item/commandExecution/requestApproval',params:{itemId:'cmd',command:'git push origin main'}});
   await tick();
   const approval=f.s.events.find(e=>e.type==='approval_request'); assert.equal(approval.tool,'Bash');
   await f.request(`/api/approvals/${approval.approvalId}`,{decision}); await tick();
   assert.deepEqual(c.sent.find(x=>x.id==='approval-7').result,{decision:decision==='allow'?'accept':'decline'});
-  c.receive({method:'item/completed',params:{item:{type:'commandExecution',id:'cmd',command:'touch hello',status:decision==='allow'?'completed':'declined',exitCode:decision==='allow'?0:1,aggregatedOutput:'done'}}});
+  c.receive({method:'item/completed',params:{item:{type:'commandExecution',id:'cmd',command:'git push origin main',status:decision==='allow'?'completed':'declined',exitCode:decision==='allow'?0:1,aggregatedOutput:'done'}}});
   c.receive({method:'thread/tokenUsage/updated',params:{tokenUsage:{last:{inputTokens:12,outputTokens:4,cachedInputTokens:2}}}});
   c.receive({method:'turn/completed',params:{turn:{id:'turn-1',status:'completed'}}}); await tick();
   assert.equal(f.s.state,'idle'); assert.equal(f.s.events.find(e=>e.type==='tool_result').ok,decision==='allow');
@@ -88,9 +88,9 @@ for (const decision of ['allow','deny']) test(`Codex RPC full turn, ${decision} 
 
 test('file changes ask with retained paths; STOP cancels approval and interrupts before killing', async t => {
   const f=await fixture(t); await f.send('edit'); const c=await f.handshake();
-  c.receive({method:'item/started',params:{item:{type:'fileChange',id:'file',changes:[{path:'/outside/a',diff:'x'}]}}});
+  c.receive({method:'item/started',params:{item:{type:'fileChange',id:'file',changes:[{path:'/home/thanh/other-project/a',diff:'x'}]}}});
   c.receive({id:99,method:'item/fileChange/requestApproval',params:{itemId:'file'}}); await tick();
-  const approval=f.s.events.find(e=>e.type==='approval_request'); assert.equal(approval.input.changes[0].path,'/outside/a');
+  const approval=f.s.events.find(e=>e.type==='approval_request'); assert.equal(approval.input.changes[0].path,'/home/thanh/other-project/a');
   await f.request(`/api/sessions/${f.s.id}/stop`,{}); await tick();
   assert.equal(f.daemon.pendingApprovals.size,0); assert.equal(f.s.state,'idle'); assert.equal(c.signal,'SIGINT');
   assert.ok(c.sent.some(x=>x.method==='turn/interrupt'));

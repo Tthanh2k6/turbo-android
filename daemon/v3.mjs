@@ -115,7 +115,7 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
       return reply(await (read ? call(request) : mutate(request)));
     }
     if (route === '/api/terminals') {
-      if (method === 'GET') return reply(terminals.list());
+      if (method === 'GET') return reply(terminals.list({ all: url.searchParams.get('all') === '1' }));
       if (method === 'POST') {
         const values = await readBody(req), scoped = scope(values, 'cwd'), size = terminalSize(values.cols, values.rows);
         const { cwd } = await call({ kind: 'directory', root: scoped.root, path: scoped.cwd });

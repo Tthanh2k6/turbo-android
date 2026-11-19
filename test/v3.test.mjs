@@ -239,7 +239,8 @@ test('terminals: idle expiry, bounded replay gap and shutdown stop children', as
   const child = f.children[0];
   for (let i = 0; i < 1100; i++) child.stdout.write('x');
   await delay(120);
-  assert.equal((await f.request('/api/terminals')).body[0].state, 'exited'); assert.ok(child.signal);
+  assert.deepEqual((await f.request('/api/terminals')).body, []);
+  assert.equal((await f.request('/api/terminals?all=1')).body[0].state, 'exited'); assert.ok(child.signal);
   const stream = await fetch(`${f.base}/api/terminals/${id}/stream`, { headers: f.headers });
   assert.match(await stream.text(), /"type":"reset"/);
   await f.request('/api/terminals', 'POST', { root: f.root }); f.daemon.shutdown(); assert.ok(f.children[1].signal);

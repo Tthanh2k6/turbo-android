@@ -42,7 +42,7 @@ export function spawnAsThanh(bin, args, session, token, spawnImpl = spawn, extra
   // privilege-dropping utility provisioned by the Debian installation is absent.
   throw new Error('runuser is required to run agent processes as thanh');
  }
- return spawnImpl(bin,args,opts);
+ return spawnImpl(bin,args,{...opts,detached:process.platform !== 'win32'});
 }
 // Signal the whole process group when the child leads one (spawned detached); fall back to the child itself.
 function signalTree(proc, sig) {

@@ -199,7 +199,7 @@ for (const decision of ['allow', 'deny']) {
 
     const sendRes = await f.send('Xin chào OpenCode');
     assert.equal(sendRes.status, 202);
-    await tick(40);
+    for (let i = 0; i < 200 && !oc.requests.some(r => r.pathname === '/session/ses_test_1/prompt_async'); i++) await tick(10);
 
     assert.equal(f.children.length, 1);
     const srvChild = f.children[0];

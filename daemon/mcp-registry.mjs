@@ -89,6 +89,7 @@ export async function testMcpServer(server, { spawn, home = THANH_HOME, timeoutM
     return obj.result;
   }
   async function call(method, params, notification = false) {
+    if (controller.signal.aborted) throw new Error('MCP test timed out');
     const message = { jsonrpc: '2.0', ...(!notification ? { id: ++nextId } : {}), method, params };
     if (server.url) return httpCall(message);
     if (notification) { child.stdin.write(`${JSON.stringify(message)}\n`); return; }
@@ -106,6 +107,7 @@ export async function testMcpServer(server, { spawn, home = THANH_HOME, timeoutM
       rl.on('error', () => {});
       child.stderr?.resume();
       const fail = err => { for (const p of pending.values()) p.reject(err); pending.clear(); };
+      child.stdin?.on('error', fail);
       child.on('error', fail);
       child.on('close', () => fail(new Error('MCP process exited')));
     }
@@ -114,10 +116,13 @@ export async function testMcpServer(server, { spawn, home = THANH_HOME, timeoutM
     await call('notifications/initialized', {}, true);
     const names = [];
     let cursor;
+    const cursors = new Set();
     do {
       const result = await call('tools/list', cursor ? { cursor } : {});
       names.push(...(result?.tools || []).map(tool => tool.name));
       cursor = result?.nextCursor;
+      if (cursor && cursors.has(cursor)) throw new Error('MCP tools/list repeated a pagination cursor');
+      if (cursor) cursors.add(cursor);
     } while (cursor && names.length < 10000);
     return { ok: true, tools: names };
   } catch (err) { return { ok: false, error: err.message }; }

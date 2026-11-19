@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
-import { evaluatePolicy, summarizeToolUse, oneLine } from '../agent-policy.mjs';
+import { evaluatePolicy, summarizeToolUse, oneLine, normalizeToolName } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Antigravity chưa đăng nhập, mở terminal chạy `agy` bằng user thanh để đăng nhập rồi thử lại.';
 export const DEFAULT_AGY_MODEL = 'gemini-4-argon-medium';
@@ -51,15 +51,7 @@ const AGY_BASE_METADATA = {
 };
 
 export function agyModeForPermissionMode(mode = 'auto') {
-  switch (mode) {
-    case 'manual': return 'default';
-    case 'accept-edits': return 'accept-edits';
-    case 'plan': return 'plan';
-    case 'bypass': return 'auto';
-    case 'auto':
-    default:
-      return 'auto';
-  }
+  return 'default';
 }
 
 export function splitAgyModelId(modelId) {
@@ -254,7 +246,8 @@ export function normalizeAgyToolCall(tc = {}) {
     || (tc.rawInput && typeof tc.rawInput === 'object' ? tc.rawInput : null)
     || (tc.input && typeof tc.input === 'object' ? tc.input : null)
     || {};
-  const rawName = String(tc.name || tc.tool || tc.title || '');
+  const rawName = normalizeToolName(tc.name || tc.tool || tc.title || '');
+  if (/^mcp_/.test(rawName)) return { tool: rawName, rawName, input: rawArgs };
   const kind = String(tc.kind || '').toLowerCase();
   const locPath = Array.isArray(tc.locations) && tc.locations[0]?.path ? String(tc.locations[0].path) : '';
   const targetPath = String(rawArgs.file_path ?? rawArgs.Path ?? rawArgs.path ?? rawArgs.TargetFile ?? locPath ?? '');
@@ -557,6 +550,7 @@ export function createAgyAdapter(ctx) {
     if (st.stopped || st.closed) return;
     let msg;
     try { msg = JSON.parse(raw); } catch { return; }
+    if (!msg || typeof msg !== 'object' || Array.isArray(msg)) return;
 
     if (!msg.method && msg.id !== undefined && st.pending.has(msg.id)) {
       const pending = st.pending.get(msg.id);
@@ -653,9 +647,7 @@ export function createAgyAdapter(ctx) {
         })
       );
     }
-    const targetMode = (s.mode && s.mode !== 'default')
-      ? s.mode
-      : agyModeForPermissionMode(effectiveMode(s));
+    const targetMode = agyModeForPermissionMode(effectiveMode(s));
     if (targetMode && targetMode !== st.currentMode) {
       st.currentMode = targetMode;
       tasks.push(
