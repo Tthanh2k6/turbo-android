@@ -52,7 +52,7 @@ val AccentSwatches = listOf(
     AccentSwatch("theme", "Theo theme", Color(0xFF9CA3AF)),
     AccentSwatch("amber", "Đồng Claude", Color(0xFFE57C48)),
     AccentSwatch("emerald", "Lục bảo Codex", Color(0xFF34D399)),
-    AccentSwatch("blue", "Lam Gemini", Color(0xFF60A5FA)),
+    AccentSwatch("blue", "Lam Antigravity", Color(0xFF60A5FA)),
     AccentSwatch("violet", "Tím khói", Color(0xFFA78BFA)),
     AccentSwatch("rose", "Hồng ngọc", Color(0xFFF43F5E)),
     AccentSwatch("cyan", "Xanh ngọc", Color(0xFF06B6D4)),
@@ -298,7 +298,7 @@ val AppPrimaryDestinations = listOf(
     NavDestination("files", "Tệp", Ic.FOLDER),
     NavDestination("git", "Git", Ic.GIT_BRANCH),
     NavDestination("terminal", "Terminal", Ic.TERMINAL),
-    NavDestination("usage", "Mức dùng", Ic.CHART),
+    NavDestination("usage", "Thống kê", Ic.CHART),
 )
 
 val AppSettingsDestination = NavDestination("settings", "Cài đặt", Ic.SETTINGS)

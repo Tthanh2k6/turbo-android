@@ -67,6 +67,9 @@ import java.util.Locale
 fun UsageScreen(
     daemonUrl: String,
     daemonToken: String,
+    sessionTitle: String = "",
+    sessionAgent: String = "",
+    sessionTurns: List<TimelineItem.TurnResult> = emptyList(),
     onOpenCommandPalette: () -> Unit = {},
 ) {
     val context = LocalContext.current
@@ -147,7 +150,7 @@ fun UsageScreen(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "Mức dùng & Hệ thống",
+                    text = "Thống kê",
                     color = TextPrimary,
                     fontSize = 16.sp,
                     fontWeight = FontWeight.Bold,
@@ -299,9 +302,11 @@ fun UsageScreen(
                     }
                 }
 
-                // ───────────────────────────── 1. THẺ MỨC DÙNG TỪNG AGENT ─────────────────────────────
+                SessionStatsPanel(title = sessionTitle, agentId = sessionAgent, turns = sessionTurns)
+
+                // ───────────────────────────── 2. THẺ MỨC DÙNG TỪNG AGENT ─────────────────────────────
                 Text(
-                    text = "1. HẠN MỨC & THỐNG KÊ TOKEN THEO TÁC NHÂN (ĐỌC CỤC BỘ)",
+                    text = "2. HẠN MỨC GÓI & TOKEN THEO AGENT",
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -337,7 +342,7 @@ fun UsageScreen(
 
                 // ───────────────────────────── 2. BẢNG MINI HỆ THỐNG (CPU, RAM, BỘ NHỚ, PIN) ─────────────────────────────
                 Text(
-                    text = "2. BẢNG MINI HỆ THỐNG (CHỈ ĐỌC · /PROC & DUMPSYS BATTERY)",
+                    text = "3. HỆ THỐNG",
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -350,7 +355,7 @@ fun UsageScreen(
 
                 // ───────────────────────────── 3. CỔNG TCP ĐANG LẮNG NGHE (PORT PREVIEW) ─────────────────────────────
                 Text(
-                    text = "3. CỔNG TCP ĐANG MỞ CỦA USER THANH (SS -LTNP · XEM NHANH DEV SERVER)",
+                    text = "4. CỔNG ĐANG MỞ (DEV SERVER)",
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.Bold,
@@ -1268,14 +1273,14 @@ private fun defaultFallbackUsageCards(): List<AgentUsageCardData> {
             note = "Gói Max: giới hạn không đọc được từ máy, xem trên claude.ai",
         ),
         AgentUsageCardData(
-            id = "gemini",
-            name = "Gemini CLI",
-            source = "~/.gemini/tmp/**",
+            id = "agy",
+            name = "Antigravity (agy)",
+            source = "turbo-android session JSONL",
             limits = emptyList(),
             tokens = UsageTokenTotals(),
             costUsd = null,
             byDay = emptyList(),
-            note = "Chưa có dữ liệu",
+            note = "Token từ lịch sử phiên Turbo Android; không có % hạn mức gói",
         ),
         AgentUsageCardData(
             id = "opencode",
@@ -1298,4 +1303,139 @@ private fun defaultFallbackUsageCards(): List<AgentUsageCardData> {
             note = "Tổng hợp số lượt, token và chi phí từ các phiên chạy trên thiết bị.",
         ),
     )
+}
+
+// ───────────────────────────── 1. PHIÊN ĐANG MỞ ─────────────────────────────
+
+private fun fmtDuration(ms: Long): String {
+    val sec = ms / 1000.0
+    return when {
+        sec < 60 -> String.format("%.1f s", sec)
+        sec < 3600 -> "${(sec / 60).toInt()} ph ${(sec % 60).toInt()} s"
+        else -> "${(sec / 3600).toInt()} giờ ${((sec % 3600) / 60).toInt()} ph"
+    }
+}
+
+private fun fmtTokens(n: Long): String = when {
+    n >= 1_000_000 -> String.format("%.2fM", n / 1_000_000.0)
+    n >= 1_000 -> String.format("%.1fk", n / 1_000.0)
+    else -> n.toString()
+}
+
+@Composable
+private fun SessionStatsPanel(title: String, agentId: String, turns: List<TimelineItem.TurnResult>) {
+    // Bỏ các "lượt" rỗng (0 bước, 0 token) mà CLI báo khi mở lại phiên.
+    val real = turns.filter { it.numTurns > 0 || it.inputTokens > 0 || it.outputTokens > 0 }
+    Text(
+        text = "1. PHIÊN ĐANG MỞ" + if (title.isNotBlank()) " · ${title.uppercase()}" else "",
+        color = TextMuted,
+        fontSize = 11.sp,
+        fontWeight = FontWeight.Bold,
+        letterSpacing = 0.6.sp,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .surfaceCard(radius = CardRadius, bg = CardSurface)
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        if (real.isEmpty()) {
+            Text(
+                text = if (title.isBlank()) "Chưa mở phiên nào. Mở một phiên ở tab Chat để xem thống kê từng lượt."
+                else "Phiên này chưa có lượt nào hoàn tất từ khi mở app.",
+                color = TextSecondary,
+                fontSize = 13.sp,
+            )
+            return@Column
+        }
+        val last = real.last()
+        val totalMs = real.sumOf { it.durationMs }
+        val steps = real.sumOf { it.numTurns }
+        val tin = real.sumOf { it.inputTokens.toLong() }
+        val tout = real.sumOf { it.outputTokens.toLong() }
+        val cost = real.sumOf { it.costUsd }
+        val tiles = listOf(
+            "Số lượt" to real.size.toString(),
+            "Tổng thời gian" to fmtDuration(totalMs),
+            "Số bước" to steps.toString(),
+            "Token vào → ra" to "${fmtTokens(tin)} → ${fmtTokens(tout)}",
+            "Chi phí quy đổi" to String.format("$%.2f", cost),
+            "Ngữ cảnh hiện tại" to if (last.contextWindow > 0) "${fmtTokens(last.contextTokens)}/${fmtTokens(last.contextWindow)} (${last.contextTokens * 100 / last.contextWindow}%)" else "—",
+        )
+        tiles.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                row.forEach { (label, value) ->
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .surfaceCard(radius = 10.dp, bg = CodeSurface)
+                            .padding(horizontal = 12.dp, vertical = 10.dp),
+                    ) {
+                        Text(label, color = TextMuted, fontSize = 11.sp)
+                        Spacer(Modifier.height(4.dp))
+                        Text(
+                            value,
+                            color = TextPrimary,
+                            fontSize = 16.sp,
+                            fontWeight = FontWeight.Bold,
+                            fontFamily = FontFamily.Monospace,
+                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        if (last.contextWindow > 0) {
+            val frac = (last.contextTokens.toFloat() / last.contextWindow).coerceIn(0f, 1f)
+            Box(
+                Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(Hairline),
+            ) {
+                Box(
+                    Modifier.fillMaxWidth(frac).height(6.dp).clip(RoundedCornerShape(3.dp))
+                        .background(if (frac > 0.8f) DangerRed else if (frac > 0.5f) StatusAmber else ClaudeAmber),
+                )
+            }
+        }
+        Text("Các lượt gần nhất", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+        val header = listOf("Lúc", "Thời gian", "Bước", "Token vào → ra", "Chi phí", "Ngữ cảnh")
+        Row(Modifier.fillMaxWidth()) {
+            header.forEach { Text(it, color = TextMuted, fontSize = 11.sp, modifier = Modifier.weight(1f)) }
+        }
+        real.takeLast(12).reversed().forEach { t ->
+            val at = runCatching {
+                java.time.Instant.parse(t.ts).atZone(java.time.ZoneId.systemDefault()).toLocalTime().toString().take(5)
+            }.getOrElse { t.ts.substringAfter('T').take(5).ifEmpty { "—" } }
+            val cells = listOf(
+                at,
+                fmtDuration(t.durationMs),
+                t.numTurns.toString(),
+                "${fmtTokens(t.inputTokens.toLong())} → ${fmtTokens(t.outputTokens.toLong())}",
+                String.format("$%.3f", t.costUsd),
+                if (t.contextWindow > 0) "${fmtTokens(t.contextTokens)} (${t.contextTokens * 100 / t.contextWindow}%)" else "—",
+            )
+            Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {
+                cells.forEach {
+                    Text(
+                        it,
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        modifier = Modifier.weight(1f),
+                        maxLines = 1,
+                    )
+                }
+            }
+        }
+        Text(
+            text = "Chi phí là giá API quy đổi do CLI báo; dùng gói thuê bao thì không bị tính thêm tiền.",
+            color = TextMuted,
+            fontSize = 10.5.sp,
+        )
+    }
 }

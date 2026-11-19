@@ -1130,7 +1130,7 @@ private fun TimelineRow(
         )
         is TimelineItem.ToolStep -> ToolStepRow(item)
         is TimelineItem.ApprovalNotice -> ApprovalNoticeRow(item)
-        is TimelineItem.TurnResult -> TurnResultRow(item)
+        is TimelineItem.TurnResult -> Unit // thống kê lượt nằm ở tab Thống kê
         is TimelineItem.ErrorNotice -> ErrorNoticeRow(item)
     }
 }

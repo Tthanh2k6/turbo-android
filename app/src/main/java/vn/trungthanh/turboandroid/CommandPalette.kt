@@ -224,8 +224,8 @@ fun CommandPalette(
                 id = "cmd-open-usage",
                 category = "command",
                 categoryBadge = "ĐIỀU HƯỚNG",
-                title = "Đi tới Mức dùng & Cổng TCP",
-                subtitle = "Hạn mức Claude/Codex/Gemini, RAM/Pin & Port Preview",
+                title = "Đi tới Thống kê & Cổng TCP",
+                subtitle = "Hạn mức Claude/Codex/Antigravity, RAM/Pin & Port Preview",
                 icon = Ic.CHART,
                 tint = ClaudeAmber,
                 action = {

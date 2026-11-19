@@ -284,6 +284,9 @@ class MainActivity : ComponentActivity() {
                                         "usage" -> UsageScreen(
                                             daemonUrl = daemonUrl,
                                             daemonToken = daemonToken,
+                                            sessionTitle = sessions.find { it.id == activeSessionId }?.title ?: "",
+                                            sessionAgent = sessions.find { it.id == activeSessionId }?.agent ?: "",
+                                            sessionTurns = timeline.filterIsInstance<TimelineItem.TurnResult>(),
                                             onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
