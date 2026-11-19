@@ -3,6 +3,13 @@ package vn.trungthanh.turboandroid
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -95,11 +102,14 @@ data class OpenEditorTab(
     val savedText: String = "",
     val currentText: String = "",
     val markdownPreview: Boolean = false,
+    val forceTextEditor: Boolean = false,
     val imageBitmap: ImageBitmap? = null,
     val svgRawText: String? = null,
     val error: String? = null,
 ) {
     val isDirty: Boolean get() = encoding == "utf8" && !isImage && currentText != savedText
+    val isRichDocument: Boolean
+        get() = !forceTextEditor && (isImage || extension.lowercase() in SupportedDocumentViewerExtensions)
 }
 
 private data class FlatTreeNode(
@@ -109,7 +119,7 @@ private data class FlatTreeNode(
     val isLoading: Boolean,
 )
 
-private val ImageExtensions = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico")
+private val ImageExtensions = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "heic", "heif")
 private val MarkdownExtensions = setOf("md", "markdown", "mdx")
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -125,6 +135,8 @@ fun ExplorerScreen(
     onOpenTerminalAt: (cwd: String) -> Unit,
     onAskAgentAboutFile: (filePath: String) -> Unit,
     onOpenCommandPalette: () -> Unit = {},
+    sidePanelCollapsed: Boolean = false,
+    onToggleSidePanel: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -276,6 +288,7 @@ fun ExplorerScreen(
                     )
                 }
             } else {
+                val isDocViewerExt = ext in SupportedDocumentViewerExtensions
                 val res = withContext(Dispatchers.IO) {
                     DaemonApi.fetchFileContent(daemonUrl, daemonToken, cleanPath, root = projectRoot)
                 }
@@ -294,10 +307,18 @@ fun ExplorerScreen(
                             error = null,
                         )
                     }.onFailure { err ->
-                        openTabs[idx] = openTabs[idx].copy(
-                            loading = false,
-                            error = err.message ?: "Không đọc được tệp",
-                        )
+                        if (isDocViewerExt) {
+                            openTabs[idx] = openTabs[idx].copy(
+                                loading = false,
+                                encoding = "binary",
+                                error = null,
+                            )
+                        } else {
+                            openTabs[idx] = openTabs[idx].copy(
+                                loading = false,
+                                error = err.message ?: "Không đọc được tệp",
+                            )
+                        }
                     }
                 }
             }
@@ -445,6 +466,7 @@ fun ExplorerScreen(
             },
     ) {
         val isWide = maxWidth >= 680.dp
+        val effectiveShowTree = if (isWide) !sidePanelCollapsed else (showTreeOnCompact && !sidePanelCollapsed)
 
         Column(Modifier.fillMaxSize()) {
             // Top bar của màn Tệp
@@ -452,9 +474,22 @@ fun ExplorerScreen(
                 projectName = projectName,
                 projectRoot = projectRoot,
                 isWide = isWide,
-                showTreeOnCompact = showTreeOnCompact,
+                showTreePane = effectiveShowTree,
                 statusNotice = statusNotice,
-                onToggleTreeOnCompact = { showTreeOnCompact = !showTreeOnCompact },
+                onToggleTreePane = {
+                    if (isWide && onToggleSidePanel != null) {
+                        onToggleSidePanel()
+                    } else if (!isWide) {
+                        if (sidePanelCollapsed && onToggleSidePanel != null) {
+                            onToggleSidePanel()
+                            showTreeOnCompact = true
+                        } else {
+                            showTreeOnCompact = !showTreeOnCompact
+                        }
+                    } else {
+                        showTreeOnCompact = !showTreeOnCompact
+                    }
+                },
                 onClickProjectChip = { showProjectSwitcher = true },
                 onNewFileAtRoot = {
                     createDialogTargetDir = projectRoot
@@ -497,65 +532,78 @@ fun ExplorerScreen(
                 HDivider()
             }
 
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                if (isWide || showTreeOnCompact) {
-                    ExplorerTreePane(
-                        projectRoot = projectRoot,
-                        flatNodes = flatNodes,
-                        rootLoading = loadingDirs[projectRoot] == true,
-                        activeFilePath = activeTab?.path,
-                        searchQuery = searchQuery,
-                        searchMode = searchMode,
-                        searching = searching,
-                        searchHits = searchHits,
-                        onSearchQueryChange = {
-                            searchQuery = it
-                            if (it.isBlank()) searchHits = null
-                        },
-                        onSearchModeChange = { mode ->
-                            searchMode = mode
-                            if (searchQuery.isNotBlank()) runSearch()
-                        },
-                        onRunSearch = { runSearch() },
-                        onClearSearch = {
-                            searchQuery = ""
-                            searchHits = null
-                        },
-                        onClickEntry = { entry ->
-                            if (entry.type == "dir") {
-                                val nextExp = !(expandedDirs[entry.path] == true)
-                                expandedDirs[entry.path] = nextExp
-                                if (nextExp && !childrenByDir.containsKey(entry.path)) {
-                                    loadDirectory(entry.path, forceExpand = true)
-                                }
-                            } else {
-                                openFileInTab(entry.path)
-                            }
-                        },
-                        onLongPressEntry = { entry ->
-                            contextMenuTarget = entry
-                        },
-                        onClickSearchHit = { hit ->
-                            if (hit.type == "dir") {
-                                loadDirectory(hit.path, forceExpand = true)
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth()
+                    .animateContentSize(animationSpec = tween(180)),
+            ) {
+                AnimatedVisibility(
+                    visible = effectiveShowTree,
+                    enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                    exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
+                ) {
+                    Row(Modifier.fillMaxHeight()) {
+                        ExplorerTreePane(
+                            projectRoot = projectRoot,
+                            flatNodes = flatNodes,
+                            rootLoading = loadingDirs[projectRoot] == true,
+                            activeFilePath = activeTab?.path,
+                            searchQuery = searchQuery,
+                            searchMode = searchMode,
+                            searching = searching,
+                            searchHits = searchHits,
+                            onSearchQueryChange = {
+                                searchQuery = it
+                                if (it.isBlank()) searchHits = null
+                            },
+                            onSearchModeChange = { mode ->
+                                searchMode = mode
+                                if (searchQuery.isNotBlank()) runSearch()
+                            },
+                            onRunSearch = { runSearch() },
+                            onClearSearch = {
+                                searchQuery = ""
                                 searchHits = null
+                            },
+                            onClickEntry = { entry ->
+                                if (entry.type == "dir") {
+                                    val nextExp = !(expandedDirs[entry.path] == true)
+                                    expandedDirs[entry.path] = nextExp
+                                    if (nextExp && !childrenByDir.containsKey(entry.path)) {
+                                        loadDirectory(entry.path, forceExpand = true)
+                                    }
+                                } else {
+                                    openFileInTab(entry.path)
+                                }
+                            },
+                            onLongPressEntry = { entry ->
+                                contextMenuTarget = entry
+                            },
+                            onClickSearchHit = { hit ->
+                                if (hit.type == "dir") {
+                                    loadDirectory(hit.path, forceExpand = true)
+                                    searchHits = null
+                                } else {
+                                    openFileInTab(hit.path)
+                                }
+                            },
+                            modifier = if (isWide) {
+                                Modifier.width(288.dp).fillMaxHeight()
                             } else {
-                                openFileInTab(hit.path)
-                            }
-                        },
-                        modifier = if (isWide) {
-                            Modifier.width(288.dp).fillMaxHeight()
-                        } else {
-                            Modifier.fillMaxSize()
-                        },
-                    )
-                    if (isWide) {
-                        VDivider()
+                                Modifier.fillMaxSize()
+                            },
+                        )
+                        if (isWide) {
+                            VDivider()
+                        }
                     }
                 }
 
-                if (isWide || !showTreeOnCompact) {
+                if (isWide || !effectiveShowTree) {
                     ExplorerEditorPane(
+                        daemonUrl = daemonUrl,
+                        daemonToken = daemonToken,
                         projectRoot = projectRoot,
                         openTabs = openTabs,
                         activeTab = activeTab,
@@ -580,6 +628,12 @@ fun ExplorerScreen(
                             val idx = openTabs.indexOfFirst { it.path == tab.path }
                             if (idx >= 0) {
                                 openTabs[idx] = openTabs[idx].copy(markdownPreview = !openTabs[idx].markdownPreview)
+                            }
+                        },
+                        onToggleForceTextEditor = { tab ->
+                            val idx = openTabs.indexOfFirst { it.path == tab.path }
+                            if (idx >= 0) {
+                                openTabs[idx] = openTabs[idx].copy(forceTextEditor = !openTabs[idx].forceTextEditor)
                             }
                         },
                         onSaveTab = { tab -> saveTab(tab) },
@@ -830,9 +884,9 @@ private fun ExplorerTopBar(
     projectName: String,
     projectRoot: String,
     isWide: Boolean,
-    showTreeOnCompact: Boolean,
+    showTreePane: Boolean,
     statusNotice: String?,
-    onToggleTreeOnCompact: () -> Unit,
+    onToggleTreePane: () -> Unit,
     onClickProjectChip: () -> Unit,
     onNewFileAtRoot: () -> Unit,
     onNewFolderAtRoot: () -> Unit,
@@ -848,22 +902,11 @@ private fun ExplorerTopBar(
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!isWide) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = if (showTreeOnCompact) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                        borderColor = if (showTreeOnCompact) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                    )
-                    .clickable(onClick = onToggleTreeOnCompact),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.SIDEBAR, if (showTreeOnCompact) ClaudeAmber else TextPrimary, size = 16.dp)
-            }
-            Spacer(Modifier.width(8.dp))
-        }
+        HeaderSidebarToggleButton(
+            isPanelVisible = showTreePane,
+            onToggle = onToggleTreePane,
+        )
+        Spacer(Modifier.width(8.dp))
 
         // Chip Dự án hiện tại (đồng bộ với Chat, Git, Terminal)
         Row(
@@ -1337,6 +1380,8 @@ private fun ExplorerTreePane(
 
 @Composable
 private fun ExplorerEditorPane(
+    daemonUrl: String,
+    daemonToken: String,
     projectRoot: String,
     openTabs: List<OpenEditorTab>,
     activeTab: OpenEditorTab?,
@@ -1345,6 +1390,7 @@ private fun ExplorerEditorPane(
     onCloseTab: (OpenEditorTab) -> Unit,
     onTextChanged: (OpenEditorTab, String) -> Unit,
     onToggleMarkdownPreview: (OpenEditorTab) -> Unit,
+    onToggleForceTextEditor: (OpenEditorTab) -> Unit,
     onSaveTab: (OpenEditorTab) -> Unit,
     onReloadTab: (OpenEditorTab) -> Unit,
     onAskAgent: (OpenEditorTab) -> Unit,
@@ -1519,7 +1565,32 @@ private fun ExplorerEditorPane(
                 )
             }
 
-            if (activeTab.encoding == "utf8" && !activeTab.isImage) {
+            if ((activeTab.extension == "csv" || activeTab.extension == "tsv") && activeTab.forceTextEditor) {
+                Spacer(Modifier.width(6.dp))
+                Row(
+                    modifier = Modifier
+                        .height(30.dp)
+                        .surfaceCard(
+                            radius = 8.dp,
+                            bg = ClaudeAmber.copy(alpha = 0.16f),
+                            borderColor = ClaudeAmber.copy(alpha = 0.5f),
+                        )
+                        .clickable { onToggleForceTextEditor(activeTab) }
+                        .padding(horizontal = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    LineIcon(Ic.EYE, ClaudeAmber, size = 14.dp)
+                    Spacer(Modifier.width(5.dp))
+                    Text(
+                        text = "Xem dạng bảng",
+                        color = ClaudeAmber,
+                        fontSize = 11.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+
+            if (activeTab.encoding == "utf8" && !activeTab.isImage && !activeTab.isRichDocument) {
                 Spacer(Modifier.width(6.dp))
                 val canSave = activeTab.isDirty && !isSaving
                 Row(
@@ -1593,8 +1664,19 @@ private fun ExplorerEditorPane(
                 }
             }
 
-            activeTab.isImage -> {
-                ImageViewerContent(tab = activeTab)
+            activeTab.isRichDocument -> {
+                DocumentViewerPane(
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    projectRoot = projectRoot,
+                    tab = activeTab,
+                    onReload = { onReloadTab(activeTab) },
+                    onSwitchToTextEditor = if (activeTab.extension in setOf("csv", "tsv")) {
+                        { onToggleForceTextEditor(activeTab) }
+                    } else {
+                        null
+                    },
+                )
             }
 
             activeTab.encoding == "binary" -> {

@@ -95,17 +95,32 @@ fun SettingsScreen(
 
     fun patchServerSettings(
         approvalLevel: String? = null,
+        permissionMode: String? = null,
         browserEnabled: Boolean? = null,
         defaultAgent: String? = null,
         defaultCwd: String? = null,
         notifyOnDone: Boolean? = null,
+        autoCompact: AutoCompactConfig? = null,
+        autoCompactByAgent: Map<String, AutoCompactConfig?>? = null,
     ) {
+        val mergedByAgent = if (autoCompactByAgent != null) {
+            val next = daemonSettings.autoCompactByAgent.toMutableMap()
+            for ((k, v) in autoCompactByAgent) {
+                if (v == null) next.remove(k) else next[k] = v
+            }
+            next
+        } else {
+            daemonSettings.autoCompactByAgent
+        }
         val optimistic = daemonSettings.copy(
             approvalLevel = approvalLevel ?: daemonSettings.approvalLevel,
+            permissionMode = permissionMode ?: daemonSettings.permissionMode,
             browserEnabled = browserEnabled ?: daemonSettings.browserEnabled,
             defaultAgent = defaultAgent ?: daemonSettings.defaultAgent,
             defaultCwd = defaultCwd ?: daemonSettings.defaultCwd,
             notifyOnDone = notifyOnDone ?: daemonSettings.notifyOnDone,
+            autoCompact = autoCompact ?: daemonSettings.autoCompact,
+            autoCompactByAgent = mergedByAgent,
         )
         onUpdateDaemonSettings(optimistic)
         settingsError = null
@@ -115,10 +130,13 @@ fun SettingsScreen(
                     baseUrl = urlInput.ifBlank { initialUrl },
                     token = tokenInput.ifBlank { initialToken },
                     approvalLevel = approvalLevel,
+                    permissionMode = permissionMode,
                     browserEnabled = browserEnabled,
                     defaultAgent = defaultAgent,
                     defaultCwd = defaultCwd,
                     notifyOnDone = notifyOnDone,
+                    autoCompact = autoCompact,
+                    autoCompactByAgent = autoCompactByAgent,
                 )
             }
             res.onSuccess { updated ->
@@ -443,7 +461,7 @@ fun SettingsScreen(
                 }
             }
 
-            // ───────────────────────────── 2. AN TOÀN (APPROVAL LEVEL & DEFAULTS) ─────────────────────────────
+            // ───────────────────────────── 2. AN TOÀN (PERMISSION MODES & HARD RULES) ─────────────────────────────
             if (showSafety) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
@@ -452,7 +470,7 @@ fun SettingsScreen(
                     .padding(18.dp),
             ) {
                 Text(
-                    text = "2. AN TOÀN & MỨC ĐỘ PHÊ DUYỆT (/VAR/LIB/TURBO-ANDROID/SETTINGS.JSON)",
+                    text = "2. AN TOÀN & CHẾ ĐỘ PHÊ DUYỆT (/VAR/LIB/TURBO-ANDROID/SETTINGS.JSON)",
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
@@ -460,93 +478,16 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(12.dp))
 
-                val isEasy = daemonSettings.approvalLevel != "strict"
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    // Option 1: Easy
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 12.dp,
-                                bg = if (isEasy) ElevatedSurface else CodeSurface,
-                                borderColor = if (isEasy) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                            )
-                            .clickable { patchServerSettings(approvalLevel = "easy") }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconTile(
-                            d = Ic.SHIELD_ALERT,
-                            color = if (isEasy) ClaudeAmber else TextMuted,
-                            boxSize = 36.dp,
-                            radius = 10.dp,
-                            iconSize = 18.dp,
+                SafetyPermissionModesSection(
+                    selectedModeId = daemonSettings.permissionMode,
+                    onSelectMode = { modeId ->
+                        val legacyLevel = if (modeId == "manual") "strict" else "easy"
+                        patchServerSettings(
+                            permissionMode = modeId,
+                            approvalLevel = legacyLevel,
                         )
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = "Dễ — Chỉ hỏi thao tác rủi ro cao (easy)",
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "Tự động cho phép đọc cây giao diện, chụp màn hình, chạm/vuốt thường. Luôn hỏi xác nhận khi chạy root_shell, settings_put hoặc lệnh hệ thống nguy hiểm.",
-                                color = TextSecondary,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                            )
-                        }
-                        if (isEasy) {
-                            Spacer(Modifier.width(8.dp))
-                            LineIcon(Ic.CHECK, ClaudeAmber, size = 18.dp, stroke = 2.2.dp)
-                        }
-                    }
-
-                    // Option 2: Strict
-                    val isStrict = !isEasy
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 12.dp,
-                                bg = if (isStrict) ElevatedSurface else CodeSurface,
-                                borderColor = if (isStrict) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                            )
-                            .clickable { patchServerSettings(approvalLevel = "strict") }
-                            .padding(14.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        IconTile(
-                            d = Ic.LOCK,
-                            color = if (isStrict) ClaudeAmber else TextMuted,
-                            boxSize = 36.dp,
-                            radius = 10.dp,
-                            iconSize = 18.dp,
-                        )
-                        Spacer(Modifier.width(12.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = "Nghiêm ngặt — Hỏi trước mọi thao tác điều khiển (strict)",
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = "Yêu cầu bạn bấm Cho phép trên hộp thoại phê duyệt trước khi Agent chạm, nhập chữ, mở ứng dụng hoặc chạy lệnh hệ thống.",
-                                color = TextSecondary,
-                                fontSize = 12.sp,
-                                lineHeight = 17.sp,
-                            )
-                        }
-                        if (isStrict) {
-                            Spacer(Modifier.width(8.dp))
-                            LineIcon(Ic.CHECK, ClaudeAmber, size = 18.dp, stroke = 2.2.dp)
-                        }
-                    }
-                }
+                    },
+                )
 
                 Spacer(Modifier.height(14.dp))
 

@@ -2,6 +2,12 @@ package vn.trungthanh.turboandroid
 
 import android.content.ClipboardManager
 import android.content.Context
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -13,6 +19,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -81,6 +88,8 @@ fun TerminalScreen(
     daemonToken: String,
     selectedProjectPath: String,
     projects: List<ProjectItem>,
+    sidePanelCollapsed: Boolean = true,
+    onToggleSidePanel: (() -> Unit)? = null,
     pendingTerminalCwd: String? = null,
     onConsumePendingTerminalCwd: () -> Unit = {},
     onSelectProjectPath: (String) -> Unit,
@@ -384,6 +393,13 @@ fun TerminalScreen(
                 .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (onToggleSidePanel != null) {
+                HeaderSidebarToggleButton(
+                    isPanelVisible = !sidePanelCollapsed,
+                    onToggle = onToggleSidePanel,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             // Project Chip
             val projName = projectRoot.trimEnd('/').substringAfterLast('/').ifEmpty { projectRoot }
             Row(
@@ -612,12 +628,125 @@ fun TerminalScreen(
             HDivider()
         }
 
-        // Vùng hiển thị màn hình VT100 (hỗ trợ pinch-to-zoom cỡ chữ & cuộn ngược 5,000 dòng)
-        Box(
+        // Vùng hiển thị màn hình VT100 (hỗ trợ pinch-to-zoom cỡ chữ & cuộn ngược 5,000 dòng) + Bảng danh sách phiên bên trái
+        Row(
             modifier = Modifier
                 .weight(1f)
-                .fillMaxWidth()
-                .background(Color(0xFF090A0D))
+                .fillMaxWidth(),
+        ) {
+            AnimatedVisibility(
+                visible = !sidePanelCollapsed,
+                enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
+            ) {
+                Row(Modifier.fillMaxHeight()) {
+                    Column(
+                        modifier = Modifier
+                            .width(220.dp)
+                            .fillMaxHeight()
+                            .background(PanelBg)
+                            .padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                        ) {
+                            Text(
+                                text = "PHIÊN TERMINAL",
+                                color = TextMuted,
+                                fontSize = 10.5.sp,
+                                fontWeight = FontWeight.Bold,
+                                letterSpacing = 0.7.sp,
+                            )
+                            Text(
+                                text = "${terminals.count { it.alive }}/$MAX_TERMINALS",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        terminals.forEachIndexed { idx, term ->
+                            val selected = term.id == activeTerminal?.id
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .surfaceCard(
+                                        radius = 8.dp,
+                                        bg = if (selected) ClaudeAmber.copy(alpha = 0.14f) else CardSurface,
+                                        borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                                    )
+                                    .clickable { activeTerminalId = term.id }
+                                    .padding(horizontal = 10.dp, vertical = 8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                StatusDot(if (term.alive) StatusGreen else TextMuted, size = 7.dp)
+                                Spacer(Modifier.width(7.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text(
+                                        text = "#${idx + 1} ${term.title}",
+                                        color = if (selected) TextPrimary else TextSecondary,
+                                        fontSize = 12.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                    Text(
+                                        text = term.cwd,
+                                        color = TextMuted,
+                                        fontSize = 10.5.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                Box(
+                                    modifier = Modifier
+                                        .size(22.dp)
+                                        .clip(CircleShape)
+                                        .clickable { closeTerminalTab(term) },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    LineIcon(Ic.CLOSE, TextMuted, size = 11.dp)
+                                }
+                            }
+                        }
+                        val canSpawn = terminals.count { it.alive } < MAX_TERMINALS && !spawning
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp)
+                                .surfaceCard(
+                                    radius = 8.dp,
+                                    bg = if (canSpawn) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
+                                    borderColor = if (canSpawn) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
+                                )
+                                .clickable(enabled = canSpawn) { spawnNewTerminal(projectRoot) }
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            LineIcon(Ic.PLUS, if (canSpawn) ClaudeAmber else TextMuted, size = 13.dp)
+                            Spacer(Modifier.width(6.dp))
+                            Text(
+                                text = "Mở phiên mới",
+                                color = if (canSpawn) ClaudeAmber else TextMuted,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                    VDivider()
+                }
+            }
+
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxHeight()
+                    .background(Color(0xFF090A0D))
                 .pointerInput(Unit) {
                     var accumZoom = 1f
                     detectTransformGestures { _, _, zoom, _ ->
@@ -723,6 +852,7 @@ fun TerminalScreen(
                     }
                 }
             }
+        }
         }
 
         HDivider()

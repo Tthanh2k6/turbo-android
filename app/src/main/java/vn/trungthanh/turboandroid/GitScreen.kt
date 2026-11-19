@@ -1,5 +1,12 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -75,6 +82,8 @@ fun GitScreen(
     onOpenFileInExplorer: (filePath: String) -> Unit,
     onOpenJob: (job: JobStatus, title: String) -> Unit,
     onOpenCommandPalette: () -> Unit = {},
+    sidePanelCollapsed: Boolean = false,
+    onToggleSidePanel: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val projectRoot = selectedProjectPath.trim().ifEmpty { "/home/thanh" }
@@ -514,6 +523,7 @@ fun GitScreen(
             .background(ObsidianBg),
     ) {
         val isWide = maxWidth >= 680.dp
+        val effectiveShowLeft = if (isWide) !sidePanelCollapsed else (showLeftOnCompact && !sidePanelCollapsed)
 
         Column(Modifier.fillMaxSize()) {
             // Top bar Git
@@ -522,11 +532,23 @@ fun GitScreen(
                 discoveredRepos = discoveredRepos,
                 gitStatus = gitStatus,
                 subTab = subTab,
-                isWide = isWide,
-                showLeftOnCompact = showLeftOnCompact,
+                showLeftPane = effectiveShowLeft,
                 busy = busyGitAction || loadingStatus,
                 statusNotice = statusNotice,
-                onToggleLeftOnCompact = { showLeftOnCompact = !showLeftOnCompact },
+                onToggleLeftPane = {
+                    if (isWide && onToggleSidePanel != null) {
+                        onToggleSidePanel()
+                    } else if (!isWide) {
+                        if (sidePanelCollapsed && onToggleSidePanel != null) {
+                            onToggleSidePanel()
+                            showLeftOnCompact = true
+                        } else {
+                            showLeftOnCompact = !showLeftOnCompact
+                        }
+                    } else {
+                        showLeftOnCompact = !showLeftOnCompact
+                    }
+                },
                 onClickProjectOrRepo = { showProjectSwitcher = true },
                 onSelectRepoPath = { repoPath ->
                     activeRepoPath = repoPath
@@ -610,7 +632,7 @@ fun GitScreen(
                     commitLog = commitLog,
                     branches = branchesResp.branches,
                     isWide = isWide,
-                    showLeftOnCompact = showLeftOnCompact,
+                    showLeftOnCompact = effectiveShowLeft,
                     refreshTrigger = refreshTrigger + prRefreshCounter,
                     onRequestShowDetailOnCompact = { showLeftOnCompact = false },
                     onRequestShowListOnCompact = { showLeftOnCompact = true },
@@ -625,53 +647,64 @@ fun GitScreen(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
             } else {
-                Row(Modifier.weight(1f).fillMaxWidth()) {
-                    if (isWide || showLeftOnCompact) {
-                        Box(
-                            modifier = if (isWide) {
-                                Modifier.width(320.dp).fillMaxHeight()
-                            } else {
-                                Modifier.fillMaxSize()
-                            },
-                        ) {
-                            when (subTab) {
-                                "log" -> GitLogListPane(
-                                    commits = commitLog,
-                                    loading = loadingLog,
-                                    selectedHash = selectedCommitEntry?.hash,
-                                    onSelectCommit = { commit -> loadCommitDiff(commit) },
-                                )
-                                "branches" -> GitBranchesPane(
-                                    branchesResp = branchesResp,
-                                    loading = loadingBranches,
-                                    busy = busyGitAction,
-                                    onCheckout = { br -> performCheckout(br.name, createNew = false) },
-                                    onOpenCreateBranch = { showCreateBranchDialog = true },
-                                )
-                                else -> GitChangesLeftPane(
-                                    gitStatus = gitStatus,
-                                    commitMessage = commitMessage,
-                                    onCommitMessageChange = { commitMessage = it },
-                                    busy = busyGitAction,
-                                    generatingCommitMsg = generatingCommitMsg,
-                                    selectedFilePath = selectedDiffFilePath,
-                                    selectedIsStaged = selectedDiffIsStaged,
-                                    collapsedSections = collapsedSections,
-                                    onCommit = { performCommit() },
-                                    onGenerateCommitMessage = { generateCommitMessageWithAgent() },
-                                    onSelectFile = { file, staged -> loadFileDiff(file.path, staged) },
-                                    onStageFiles = { paths -> performStage(paths) },
-                                    onUnstageFiles = { paths -> performUnstage(paths) },
-                                    onRequestDiscardFiles = { paths -> confirmDiscardPaths = paths },
-                                )
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth()
+                        .animateContentSize(animationSpec = tween(180)),
+                ) {
+                    AnimatedVisibility(
+                        visible = effectiveShowLeft,
+                        enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                        exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
+                    ) {
+                        Row(Modifier.fillMaxHeight()) {
+                            Box(
+                                modifier = if (isWide) {
+                                    Modifier.width(320.dp).fillMaxHeight()
+                                } else {
+                                    Modifier.fillMaxSize()
+                                },
+                            ) {
+                                when (subTab) {
+                                    "log" -> GitLogListPane(
+                                        commits = commitLog,
+                                        loading = loadingLog,
+                                        selectedHash = selectedCommitEntry?.hash,
+                                        onSelectCommit = { commit -> loadCommitDiff(commit) },
+                                    )
+                                    "branches" -> GitBranchesPane(
+                                        branchesResp = branchesResp,
+                                        loading = loadingBranches,
+                                        busy = busyGitAction,
+                                        onCheckout = { br -> performCheckout(br.name, createNew = false) },
+                                        onOpenCreateBranch = { showCreateBranchDialog = true },
+                                    )
+                                    else -> GitChangesLeftPane(
+                                        gitStatus = gitStatus,
+                                        commitMessage = commitMessage,
+                                        onCommitMessageChange = { commitMessage = it },
+                                        busy = busyGitAction,
+                                        generatingCommitMsg = generatingCommitMsg,
+                                        selectedFilePath = selectedDiffFilePath,
+                                        selectedIsStaged = selectedDiffIsStaged,
+                                        collapsedSections = collapsedSections,
+                                        onCommit = { performCommit() },
+                                        onGenerateCommitMessage = { generateCommitMessageWithAgent() },
+                                        onSelectFile = { file, staged -> loadFileDiff(file.path, staged) },
+                                        onStageFiles = { paths -> performStage(paths) },
+                                        onUnstageFiles = { paths -> performUnstage(paths) },
+                                        onRequestDiscardFiles = { paths -> confirmDiscardPaths = paths },
+                                    )
+                                }
                             }
-                        }
-                        if (isWide) {
-                            VDivider()
+                            if (isWide) {
+                                VDivider()
+                            }
                         }
                     }
 
-                    if (isWide || !showLeftOnCompact) {
+                    if (isWide || !effectiveShowLeft) {
                         GitDiffViewerPane(
                             repoPath = activeRepoPath,
                             title = selectedDiffTitle,
@@ -762,11 +795,10 @@ private fun GitTopBar(
     discoveredRepos: List<GitRepoItem>,
     gitStatus: GitStatusResponse,
     subTab: String,
-    isWide: Boolean,
-    showLeftOnCompact: Boolean,
+    showLeftPane: Boolean,
     busy: Boolean,
     statusNotice: String?,
-    onToggleLeftOnCompact: () -> Unit,
+    onToggleLeftPane: () -> Unit,
     onClickProjectOrRepo: () -> Unit,
     onSelectRepoPath: (String) -> Unit,
     onSelectSubTab: (String) -> Unit,
@@ -785,22 +817,11 @@ private fun GitTopBar(
             .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (!isWide) {
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = if (showLeftOnCompact) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                        borderColor = if (showLeftOnCompact) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                    )
-                    .clickable(onClick = onToggleLeftOnCompact),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.SIDEBAR, if (showLeftOnCompact) ClaudeAmber else TextPrimary, size = 16.dp)
-            }
-            Spacer(Modifier.width(8.dp))
-        }
+        HeaderSidebarToggleButton(
+            isPanelVisible = showLeftPane,
+            onToggle = onToggleLeftPane,
+        )
+        Spacer(Modifier.width(8.dp))
 
         // Repo / Project Picker Chip
         Row(

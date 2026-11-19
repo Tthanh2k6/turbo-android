@@ -9,6 +9,12 @@ import android.os.BatteryManager
 import android.os.Environment
 import android.os.StatFs
 import android.os.SystemClock
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -70,6 +76,9 @@ fun UsageScreen(
     sessionTitle: String = "",
     sessionAgent: String = "",
     sessionTurns: List<TimelineItem.TurnResult> = emptyList(),
+    sessionAutoCompactThresholdPercent: Int? = 75,
+    sidePanelCollapsed: Boolean = true,
+    onToggleSidePanel: (() -> Unit)? = null,
     onOpenPreview: (port: Int, path: String) -> Unit = { _, _ -> },
     onOpenCommandPalette: () -> Unit = {},
 ) {
@@ -145,9 +154,16 @@ fun UsageScreen(
                 .fillMaxWidth()
                 .height(56.dp)
                 .background(PanelBg)
-                .padding(horizontal = 18.dp),
+                .padding(horizontal = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
+            if (onToggleSidePanel != null) {
+                HeaderSidebarToggleButton(
+                    isPanelVisible = !sidePanelCollapsed,
+                    onToggle = onToggleSidePanel,
+                )
+                Spacer(Modifier.width(8.dp))
+            }
             IconTile(Ic.CHART, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -264,47 +280,142 @@ fun UsageScreen(
         }
         HDivider()
 
-        BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
-            val twoColumnGrid = maxWidth >= 780.dp
-
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 20.dp, vertical = 16.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+        Row(Modifier.weight(1f).fillMaxWidth()) {
+            AnimatedVisibility(
+                visible = !sidePanelCollapsed,
+                enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
             ) {
-                if (errorNotice != null) {
-                    Row(
+                Row(Modifier.fillMaxHeight()) {
+                    Column(
                         modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 11.dp,
-                                bg = DangerRed.copy(alpha = 0.12f),
-                                borderColor = DangerRed.copy(alpha = 0.45f),
-                            )
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
+                            .width(230.dp)
+                            .fillMaxHeight()
+                            .background(PanelBg)
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 16.dp)
-                        Spacer(Modifier.width(8.dp))
                         Text(
-                            text = errorNotice.orEmpty(),
-                            color = DangerRed,
-                            fontSize = 12.5.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "Đóng",
-                            color = TextSecondary,
-                            fontSize = 11.sp,
+                            text = "MỤC THỐNG KÊ",
+                            color = TextMuted,
+                            fontSize = 10.5.sp,
                             fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable { errorNotice = null },
+                            letterSpacing = 0.7.sp,
                         )
+                        val realTurns = sessionTurns.filter { it.numTurns > 0 || it.inputTokens > 0 || it.outputTokens > 0 }
+                        val knownSessionCosts = realTurns.mapNotNull { it.costUsd }
+                        val sessionCostSummary = if (knownSessionCosts.isEmpty()) "—" else String.format(Locale.US, "$%.2f", knownSessionCosts.sum())
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text("1. Phiên đang mở", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "${realTurns.size} lượt · Chi phí: $sessionCostSummary",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                        ) {
+                            Text("2. Hạn mức theo Agent", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            agentCards.forEach { c ->
+                                val vis = agentVisualFor(c.id)
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Row(verticalAlignment = Alignment.CenterVertically) {
+                                        StatusDot(vis.tint, size = 7.dp)
+                                        Spacer(Modifier.width(6.dp))
+                                        Text(c.name.ifEmpty { vis.displayName }, color = TextSecondary, fontSize = 11.5.sp, maxLines = 1)
+                                    }
+                                    Text(
+                                        text = c.costUsd?.let { String.format(Locale.US, "$%.2f", it) } ?: "—",
+                                        color = TextPrimary,
+                                        fontSize = 11.sp,
+                                        fontFamily = FontFamily.Monospace,
+                                    )
+                                }
+                            }
+                        }
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                                .padding(10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
+                            Text("3. Hệ thống & Cổng", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                            Text(
+                                text = "${ports.size} cổng TCP đang mở",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                            )
+                        }
                     }
+                    VDivider()
                 }
+            }
 
-                SessionStatsPanel(title = sessionTitle, agentId = sessionAgent, turns = sessionTurns)
+            BoxWithConstraints(Modifier.weight(1f).fillMaxHeight()) {
+                val twoColumnGrid = maxWidth >= 780.dp
+
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 20.dp, vertical = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    if (errorNotice != null) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .surfaceCard(
+                                    radius = 11.dp,
+                                    bg = DangerRed.copy(alpha = 0.12f),
+                                    borderColor = DangerRed.copy(alpha = 0.45f),
+                                )
+                                .padding(horizontal = 14.dp, vertical = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 16.dp)
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = errorNotice.orEmpty(),
+                                color = DangerRed,
+                                fontSize = 12.5.sp,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "Đóng",
+                                color = TextSecondary,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                                modifier = Modifier.clickable { errorNotice = null },
+                            )
+                        }
+                    }
+
+                    SessionStatsPanel(
+                        title = sessionTitle,
+                        agentId = sessionAgent,
+                        turns = sessionTurns,
+                        autoCompactThresholdPercent = sessionAutoCompactThresholdPercent,
+                    )
 
                 // ───────────────────────────── 2. THẺ MỨC DÙNG TỪNG AGENT ─────────────────────────────
                 Text(
@@ -373,6 +484,7 @@ fun UsageScreen(
                 )
             }
         }
+        }
     }
 }
 
@@ -434,27 +546,25 @@ private fun AgentUsageCard(
                 Spacer(Modifier.width(6.dp))
             }
 
-            if (card.costUsd != null) {
-                val costStr = if (card.costUsd == 0.0 && card.id.equals("opencode", ignoreCase = true)) {
-                    "$0.00 (Free)"
-                } else {
-                    String.format(Locale.US, "$%.4f", card.costUsd)
-                }
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(vis.tint.copy(alpha = 0.16f))
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = costStr,
-                        color = vis.tint,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
-                    )
-                }
+            val costStr = when {
+                card.costUsd == null -> "—"
+                card.costUsd == 0.0 && card.id.equals("opencode", ignoreCase = true) -> "$0.00 (Free)"
+                else -> String.format(Locale.US, "$%.4f", card.costUsd)
+            }
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(if (card.costUsd != null) vis.tint.copy(alpha = 0.16f) else CodeSurface)
+                    .padding(horizontal = 8.dp, vertical = 3.dp),
+            ) {
+                Text(
+                    text = costStr,
+                    color = if (card.costUsd != null) vis.tint else TextMuted,
+                    fontSize = 11.5.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                    style = TextStyle(fontFeatureSettings = "tnum"),
+                )
             }
         }
 
@@ -1366,7 +1476,12 @@ private fun fmtTokens(n: Long): String = when {
 }
 
 @Composable
-private fun SessionStatsPanel(title: String, agentId: String, turns: List<TimelineItem.TurnResult>) {
+private fun SessionStatsPanel(
+    title: String,
+    agentId: String,
+    turns: List<TimelineItem.TurnResult>,
+    autoCompactThresholdPercent: Int? = 75,
+) {
     // Bỏ các "lượt" rỗng (0 bước, 0 token) mà CLI báo khi mở lại phiên.
     val real = turns.filter { it.numTurns > 0 || it.inputTokens > 0 || it.outputTokens > 0 }
     Text(
@@ -1399,13 +1514,20 @@ private fun SessionStatsPanel(title: String, agentId: String, turns: List<Timeli
         val steps = real.sumOf { it.numTurns }
         val tin = real.sumOf { it.inputTokens.toLong() }
         val tout = real.sumOf { it.outputTokens.toLong() }
-        val cost = real.sumOf { it.costUsd }
+        val knownCosts = real.mapNotNull { it.costUsd }
+        val costText = if (knownCosts.isEmpty()) {
+            "—"
+        } else {
+            val totalCost = knownCosts.sum()
+            if (totalCost > 0.0 && totalCost < 0.01) String.format(Locale.US, "$%.4f", totalCost)
+            else String.format(Locale.US, "$%.2f", totalCost)
+        }
         val tiles = listOf(
             "Số lượt" to real.size.toString(),
             "Tổng thời gian" to fmtDuration(totalMs),
             "Số bước" to steps.toString(),
             "Token vào → ra" to "${fmtTokens(tin)} → ${fmtTokens(tout)}",
-            "Chi phí quy đổi" to String.format("$%.2f", cost),
+            "Chi phí quy đổi" to costText,
             "Ngữ cảnh hiện tại" to if (last.contextWindow > 0) "${fmtTokens(last.contextTokens)}/${fmtTokens(last.contextWindow)} (${last.contextTokens * 100 / last.contextWindow}%)" else "—",
         )
         tiles.chunked(3).forEach { row ->
@@ -1435,13 +1557,53 @@ private fun SessionStatsPanel(title: String, agentId: String, turns: List<Timeli
         }
         if (last.contextWindow > 0) {
             val frac = (last.contextTokens.toFloat() / last.contextWindow).coerceIn(0f, 1f)
-            Box(
-                Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(Hairline),
-            ) {
-                Box(
-                    Modifier.fillMaxWidth(frac).height(6.dp).clip(RoundedCornerShape(3.dp))
-                        .background(if (frac > 0.8f) DangerRed else if (frac > 0.5f) StatusAmber else ClaudeAmber),
-                )
+            val thresholdPct = autoCompactThresholdPercent?.takeIf { it in 50..95 }
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                BoxWithConstraints(
+                    modifier = Modifier.fillMaxWidth().height(12.dp),
+                    contentAlignment = Alignment.CenterStart,
+                ) {
+                    val barWidth = maxWidth
+                    Box(
+                        Modifier.fillMaxWidth().height(6.dp).clip(RoundedCornerShape(3.dp)).background(Hairline),
+                    ) {
+                        Box(
+                            Modifier.fillMaxWidth(frac).height(6.dp).clip(RoundedCornerShape(3.dp))
+                                .background(if (frac > 0.8f) DangerRed else if (frac > 0.5f) StatusAmber else ClaudeAmber),
+                        )
+                    }
+                    if (thresholdPct != null) {
+                        val tickOffset = (barWidth * (thresholdPct / 100f) - 1.dp).coerceAtLeast(0.dp)
+                        Box(
+                            Modifier
+                                .padding(start = tickOffset)
+                                .width(2.dp)
+                                .height(12.dp)
+                                .clip(RoundedCornerShape(1.dp))
+                                .background(TextPrimary),
+                        )
+                    }
+                }
+                if (thresholdPct != null) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Text(
+                            text = "Đã dùng ${(frac * 100).toInt()}% ngữ cảnh",
+                            color = TextMuted,
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                        )
+                        Text(
+                            text = "Mốc tự thu gọn: $thresholdPct%",
+                            color = ClaudeAmber,
+                            fontSize = 10.5.sp,
+                            fontFamily = FontFamily.Monospace,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                }
             }
         }
         Text("Các lượt gần nhất", color = TextSecondary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
@@ -1453,12 +1615,13 @@ private fun SessionStatsPanel(title: String, agentId: String, turns: List<Timeli
             val at = runCatching {
                 java.time.Instant.parse(t.ts).atZone(java.time.ZoneId.systemDefault()).toLocalTime().toString().take(5)
             }.getOrElse { t.ts.substringAfter('T').take(5).ifEmpty { "—" } }
+            val turnCostStr = t.costUsd?.let { String.format(Locale.US, "$%.3f", it) } ?: "—"
             val cells = listOf(
                 at,
                 fmtDuration(t.durationMs),
                 t.numTurns.toString(),
                 "${fmtTokens(t.inputTokens.toLong())} → ${fmtTokens(t.outputTokens.toLong())}",
-                String.format("$%.3f", t.costUsd),
+                turnCostStr,
                 if (t.contextWindow > 0) "${fmtTokens(t.contextTokens)} (${t.contextTokens * 100 / t.contextWindow}%)" else "—",
             )
             Row(Modifier.fillMaxWidth().padding(vertical = 2.dp)) {

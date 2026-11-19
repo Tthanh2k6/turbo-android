@@ -12,7 +12,13 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -37,6 +43,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.isCtrlPressed
 import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
@@ -119,6 +126,19 @@ class MainActivity : ComponentActivity() {
     private var fileChangeReloadTick by mutableIntStateOf(0)
     private var currentTurnHasFileChanges by mutableStateOf(false)
 
+    // ───────────────────────────── v6 UI State (Thanh bên thu gọn, Chế độ quyền, Model/Effort, Tự thu gọn) ─────────────────────────────
+    private var railHidden by mutableStateOf(false)
+    private var sidePanelCollapsedByTab by mutableStateOf(
+        mapOf(
+            "chat" to false,
+            "files" to false,
+            "git" to false,
+            "terminal" to true,
+            "usage" to true,
+            "settings" to false,
+        ),
+    )
+
     private val postNotificationsPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission(),
     ) { _ ->
@@ -138,6 +158,15 @@ class MainActivity : ComponentActivity() {
         selectedAgent = DaemonConfig.loadSelectedAgent(this)
         selectedProjectPath = DaemonConfig.loadSelectedProjectPath(this)
         canDrawOverlays = Settings.canDrawOverlays(this)
+        railHidden = SidebarLayoutPreferences.isRailHidden(this)
+        sidePanelCollapsedByTab = mapOf(
+            "chat" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "chat", defaultCollapsed = false),
+            "files" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "files", defaultCollapsed = false),
+            "git" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "git", defaultCollapsed = false),
+            "terminal" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "terminal", defaultCollapsed = true),
+            "usage" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "usage", defaultCollapsed = true),
+            "settings" to SidebarLayoutPreferences.isTabSidebarCollapsed(this, "settings", defaultCollapsed = false),
+        )
 
         handleNotificationIntent(intent)
         requestPostNotificationsPermissionOnFirstUse()
@@ -206,6 +235,11 @@ class MainActivity : ComponentActivity() {
                 val activeSessionAgent = activeSession?.agent?.ifEmpty { selectedAgent } ?: selectedAgent
                 val activeSessionCwd = activeSession?.cwd?.ifEmpty { selectedProjectPath } ?: selectedProjectPath
                 val activeSessionModel = activeSession?.model.orEmpty()
+                val activeSessionEffort = activeSession?.effort.orEmpty()
+                val activeSessionPermissionMode = activeSession?.permissionMode
+                val activeSessionAutoCompact = activeSession?.autoCompact
+                    ?: daemonSettings.autoCompactByAgent[activeSessionAgent]
+                    ?: daemonSettings.autoCompact
                 val activeTitle = activeSession?.title
                     ?: if (activeSessionId != null) {
                         "Phiên #${activeSessionId!!.take(6)}"
@@ -223,14 +257,30 @@ class MainActivity : ComponentActivity() {
                         .navigationBarsPadding()
                         .imePadding()
                         .onPreviewKeyEvent { event ->
-                            if (event.type == KeyEventType.KeyDown &&
-                                (event.isCtrlPressed || event.isMetaPressed) &&
-                                event.key == Key.K
-                            ) {
-                                showCommandPalette = !showCommandPalette
-                                true
-                            } else {
-                                false
+                            if (event.type != KeyEventType.KeyDown) {
+                                return@onPreviewKeyEvent false
+                            }
+                            val ctrlOrMeta = event.isCtrlPressed || event.isMetaPressed
+                            when {
+                                ctrlOrMeta && event.key == Key.K -> {
+                                    showCommandPalette = !showCommandPalette
+                                    true
+                                }
+                                ctrlOrMeta && event.isShiftPressed && event.key == Key.B -> {
+                                    setRailHiddenState(!railHidden)
+                                    true
+                                }
+                                ctrlOrMeta && !event.isShiftPressed && event.key == Key.B -> {
+                                    toggleSidePanelForScreen(currentScreen)
+                                    true
+                                }
+                                !ctrlOrMeta && event.isShiftPressed && event.key == Key.Tab && currentScreen == "chat" -> {
+                                    val effectiveMode = activeSessionPermissionMode ?: daemonSettings.permissionMode
+                                    val nextMode = cycleNextPermissionMode(effectiveMode)
+                                    applySessionPermissionMode(nextMode)
+                                    true
+                                }
+                                else -> false
                             }
                         },
                 ) {
@@ -239,14 +289,28 @@ class MainActivity : ComponentActivity() {
                     Column(Modifier.fillMaxSize()) {
                         Row(Modifier.weight(1f).fillMaxWidth()) {
                             if (showLeftRail) {
-                                AppNavigationRail(
-                                    currentScreen = currentScreen,
-                                    healthOk = healthStatus?.ok == true,
-                                    runningCount = runningCount,
-                                    onNavigate = { dest -> currentScreen = dest },
-                                    onOpenCommandPalette = { showCommandPalette = true },
-                                )
-                                VDivider()
+                                AnimatedVisibility(
+                                    visible = !railHidden,
+                                    enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                                    exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
+                                ) {
+                                    Row(Modifier.fillMaxHeight()) {
+                                        AppNavigationRail(
+                                            currentScreen = currentScreen,
+                                            healthOk = healthStatus?.ok == true,
+                                            runningCount = runningCount,
+                                            onNavigate = { dest -> handleRailNavigate(dest) },
+                                            onOpenCommandPalette = { showCommandPalette = true },
+                                            onLongPressActiveItem = { setRailHiddenState(true) },
+                                        )
+                                        VDivider()
+                                    }
+                                }
+                                if (railHidden) {
+                                    HiddenRailEdgeHandle(
+                                        onRestoreRail = { setRailHiddenState(false) },
+                                    )
+                                }
                             }
 
                             Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -257,6 +321,8 @@ class MainActivity : ComponentActivity() {
                                             daemonToken = daemonToken,
                                             selectedProjectPath = selectedProjectPath,
                                             projects = projects,
+                                            sidePanelCollapsed = isSidePanelCollapsed("files"),
+                                            onToggleSidePanel = { toggleSidePanelForScreen("files") },
                                             pendingOpenFilePath = pendingOpenFilePath,
                                             onConsumePendingOpenFile = { pendingOpenFilePath = null },
                                             onSelectProjectPath = { path -> switchSharedProject(path) },
@@ -271,6 +337,8 @@ class MainActivity : ComponentActivity() {
                                             selectedProjectPath = selectedProjectPath,
                                             projects = projects,
                                             selectedAgentId = selectedAgent,
+                                            sidePanelCollapsed = isSidePanelCollapsed("git"),
+                                            onToggleSidePanel = { toggleSidePanelForScreen("git") },
                                             refreshTrigger = jobRefreshCounter,
                                             onSelectProjectPath = { path -> switchSharedProject(path) },
                                             onOpenFileInExplorer = { filePath ->
@@ -289,6 +357,8 @@ class MainActivity : ComponentActivity() {
                                             daemonToken = daemonToken,
                                             selectedProjectPath = selectedProjectPath,
                                             projects = projects,
+                                            sidePanelCollapsed = isSidePanelCollapsed("terminal"),
+                                            onToggleSidePanel = { toggleSidePanelForScreen("terminal") },
                                             pendingTerminalCwd = pendingTerminalCwd,
                                             onConsumePendingTerminalCwd = { pendingTerminalCwd = null },
                                             onSelectProjectPath = { path -> switchSharedProject(path) },
@@ -302,6 +372,13 @@ class MainActivity : ComponentActivity() {
                                             sessionTitle = sessions.find { it.id == activeSessionId }?.title ?: "",
                                             sessionAgent = sessions.find { it.id == activeSessionId }?.agent ?: "",
                                             sessionTurns = timeline.filterIsInstance<TimelineItem.TurnResult>(),
+                                            sessionAutoCompactThresholdPercent = if (activeSessionAutoCompact.enabled) {
+                                                activeSessionAutoCompact.thresholdPercent
+                                            } else {
+                                                null
+                                            },
+                                            sidePanelCollapsed = isSidePanelCollapsed("usage"),
+                                            onToggleSidePanel = { toggleSidePanelForScreen("usage") },
                                             onOpenPreview = { port, path -> openPreviewAt(port, path) },
                                             onOpenCommandPalette = { showCommandPalette = true },
                                         )
@@ -343,6 +420,7 @@ class MainActivity : ComponentActivity() {
                                                 activeSessionId = activeSessionId,
                                                 sessions = sessions,
                                                 projects = projects,
+                                                sidePanelCollapsed = isSidePanelCollapsed("settings"),
                                                 onOpenSession = { targetSessionId ->
                                                     openSessionByIdFromSchedule(targetSessionId)
                                                 },
@@ -411,6 +489,11 @@ class MainActivity : ComponentActivity() {
                                             activeSessionCwd = activeSessionCwd,
                                             activeSessionAgentId = activeSessionAgent,
                                             activeSessionModel = activeSessionModel,
+                                            activeSessionEffort = activeSessionEffort,
+                                            activeSessionPermissionMode = activeSessionPermissionMode,
+                                            defaultPermissionMode = daemonSettings.permissionMode,
+                                            sidePanelCollapsed = isSidePanelCollapsed("chat"),
+                                            onToggleSidePanel = { toggleSidePanelForScreen("chat") },
                                             selectedProjectPath = selectedProjectPath,
                                             selectedAgentId = selectedAgent,
                                             sessionState = sessionState,
@@ -468,6 +551,24 @@ class MainActivity : ComponentActivity() {
                                             onChangeModelFromSlash = { agId, newModel ->
                                                 applySlashModelSelection(agId, newModel)
                                             },
+                                            onSelectSessionPermissionMode = { modeOrNull ->
+                                                applySessionPermissionMode(modeOrNull)
+                                            },
+                                            onApplySessionModelEffort = { agId, modId, eff ->
+                                                applySessionModelAndEffort(agId, modId, eff)
+                                            },
+                                            onSetAgentDefaultModelEffort = { agId, modId, eff ->
+                                                applyAgentDefaultModelAndEffort(agId, modId, eff)
+                                            },
+                                            onRefreshAgentModels = { agId ->
+                                                refreshSingleAgentModels(agId)
+                                            },
+                                            onCompactSession = { sess ->
+                                                compactTargetSession(sess.id)
+                                            },
+                                            onCompactActiveSession = {
+                                                activeSessionId?.let { compactTargetSession(it) }
+                                            },
                                             queueState = sessionQueueState,
                                             queueBusy = queueBusy,
                                             onEnqueueMessage = { text, attachments ->
@@ -504,7 +605,7 @@ class MainActivity : ComponentActivity() {
                             AppCompactNavigationBar(
                                 currentScreen = currentScreen,
                                 runningCount = runningCount,
-                                onNavigate = { dest -> currentScreen = dest },
+                                onNavigate = { dest -> handleRailNavigate(dest) },
                                 onOpenCommandPalette = { showCommandPalette = true },
                             )
                         }
@@ -739,6 +840,191 @@ class MainActivity : ComponentActivity() {
                     agentId = agentId,
                     model = cleanModel,
                 )
+            }
+        }
+    }
+
+    // ───────────────────────────── v6: Thanh bên thu gọn, Chế độ quyền, Model/Effort & Tự thu gọn ─────────────────────────────
+
+    private fun normalizeSidebarTabKey(screen: String): String = when (screen) {
+        "settings", "agents", "mcp", "skills", "plugins", "github", "schedules" -> "settings"
+        else -> screen
+    }
+
+    private fun isSidePanelCollapsed(screen: String): Boolean {
+        val key = normalizeSidebarTabKey(screen)
+        val defaultCollapsed = key == "terminal" || key == "usage"
+        return sidePanelCollapsedByTab[key] ?: defaultCollapsed
+    }
+
+    private fun setSidePanelCollapsed(screen: String, collapsed: Boolean) {
+        val key = normalizeSidebarTabKey(screen)
+        sidePanelCollapsedByTab = sidePanelCollapsedByTab.toMutableMap().apply { put(key, collapsed) }
+        SidebarLayoutPreferences.setTabSidebarCollapsed(this, key, collapsed)
+    }
+
+    private fun toggleSidePanelForScreen(screen: String = currentScreen) {
+        setSidePanelCollapsed(screen, !isSidePanelCollapsed(screen))
+    }
+
+    private fun setRailHiddenState(hidden: Boolean) {
+        railHidden = hidden
+        SidebarLayoutPreferences.setRailHidden(this, hidden)
+    }
+
+    private fun handleRailNavigate(dest: String) {
+        val currentGroup = normalizeSidebarTabKey(currentScreen)
+        val destGroup = normalizeSidebarTabKey(dest)
+        if (currentGroup == destGroup) {
+            toggleSidePanelForScreen(destGroup)
+        } else {
+            currentScreen = dest
+            setSidePanelCollapsed(destGroup, false)
+        }
+    }
+
+    private fun applySessionPermissionMode(modeOrNull: String?) {
+        val sid = activeSessionId
+        val url = daemonUrl
+        val token = daemonToken
+        if (sid != null) {
+            updateSessionInLocalLists(sid) { it.copy(permissionMode = modeOrNull) }
+            ioScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    DaemonApi.updateSession(
+                        baseUrl = url,
+                        token = token,
+                        sessionId = sid,
+                        permissionMode = modeOrNull,
+                        clearPermissionMode = modeOrNull == null,
+                    )
+                }
+                res.onFailure { err ->
+                    appendLocalError("Không đổi được chế độ quyền của phiên: ${err.message}")
+                    refreshProjectsAndSessions()
+                }
+            }
+        } else if (modeOrNull != null) {
+            val updated = daemonSettings.copy(permissionMode = modeOrNull)
+            daemonSettings = updated
+            ioScope.launch {
+                withContext(Dispatchers.IO) {
+                    DaemonApi.updateSettings(url, token, permissionMode = modeOrNull)
+                }
+            }
+        }
+    }
+
+    private fun applySessionModelAndEffort(agentId: String, modelId: String, effort: String) {
+        val cleanAgent = agentId.trim().lowercase().ifEmpty { selectedAgent }
+        val cleanModel = modelId.trim()
+        val cleanEffort = effort.trim().lowercase()
+        val url = daemonUrl
+        val token = daemonToken
+
+        selectDefaultAgent(cleanAgent)
+        val current = sessions.find { it.id == activeSessionId }
+        if (current != null && current.agent.equals(cleanAgent, ignoreCase = true)) {
+            updateSessionInLocalLists(current.id) {
+                it.copy(
+                    model = cleanModel.ifEmpty { it.model },
+                    effort = cleanEffort.ifEmpty { it.effort },
+                )
+            }
+            ioScope.launch {
+                val res = withContext(Dispatchers.IO) {
+                    DaemonApi.updateSession(
+                        baseUrl = url,
+                        token = token,
+                        sessionId = current.id,
+                        model = cleanModel.takeIf { it.isNotEmpty() },
+                        effort = cleanEffort.takeIf { it.isNotEmpty() },
+                    )
+                }
+                res.onFailure { err ->
+                    appendLocalError("Không áp dụng được model/mức suy nghĩ cho phiên: ${err.message}")
+                }
+            }
+        } else {
+            createNewSessionAndSwitch(
+                cwd = selectedProjectPath,
+                agentId = cleanAgent,
+                model = cleanModel,
+                effort = cleanEffort,
+            )
+        }
+    }
+
+    private fun applyAgentDefaultModelAndEffort(agentId: String, modelId: String, effort: String) {
+        val cleanAgent = agentId.trim().lowercase()
+        val cleanModel = modelId.trim()
+        val cleanEffort = effort.trim().lowercase()
+        if (cleanAgent.isEmpty()) return
+        val url = daemonUrl
+        val token = daemonToken
+
+        agentDetails = agentDetails.map { ag ->
+            if (ag.id.equals(cleanAgent, ignoreCase = true)) {
+                ag.copy(
+                    defaultModel = cleanModel.ifEmpty { ag.defaultModel },
+                    defaultEffort = cleanEffort.ifEmpty { ag.defaultEffort },
+                )
+            } else {
+                ag
+            }
+        }
+
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.updateAgentDefaultModel(
+                    baseUrl = url,
+                    token = token,
+                    agentId = cleanAgent,
+                    defaultModel = cleanModel,
+                    defaultEffort = cleanEffort.takeIf { it.isNotEmpty() },
+                )
+            }
+            res.onSuccess {
+                refreshAgentsDetail()
+            }.onFailure { err ->
+                appendLocalError("Không lưu được model mặc định cho $cleanAgent: ${err.message}")
+            }
+        }
+    }
+
+    private fun refreshSingleAgentModels(agentId: String) {
+        val cleanAgent = agentId.trim().lowercase()
+        if (cleanAgent.isEmpty()) return
+        val url = daemonUrl
+        val token = daemonToken
+        loadingAgents = true
+        ioScope.launch {
+            withContext(Dispatchers.IO) {
+                DaemonApi.refreshAgentModels(url, token, cleanAgent)
+            }
+            refreshAgentsDetail()
+        }
+    }
+
+    private fun compactTargetSession(sessionId: String) {
+        val cleanId = sessionId.trim()
+        if (cleanId.isEmpty()) return
+        val url = daemonUrl
+        val token = daemonToken
+        if (cleanId == activeSessionId) {
+            sessionState = "compacting"
+            sessionStatusDetail = "Đang thu gọn ngữ cảnh…"
+        }
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.compactSession(url, token, cleanId)
+            }
+            res.onFailure { err ->
+                if (cleanId == activeSessionId && sessionState == "compacting") {
+                    sessionState = "idle"
+                    sessionStatusDetail = ""
+                }
+                appendLocalError("Không thu gọn được ngữ cảnh: ${err.message}")
             }
         }
     }
@@ -1307,14 +1593,19 @@ class MainActivity : ComponentActivity() {
         cwd: String = selectedProjectPath,
         agentId: String = selectedAgent,
         model: String = "",
+        effort: String = "",
         onCreated: ((String) -> Unit)? = null,
     ) {
         val url = daemonUrl
         val token = daemonToken
         val chosenAgent = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
         val chosenCwd = cwd.trim().ifEmpty { "/home/thanh" }
+        val matchedAgentDetail = agentDetails.find { it.id.equals(chosenAgent, ignoreCase = true) }
         val chosenModel = model.trim().ifEmpty {
-            agentDetails.find { it.id.equals(chosenAgent, ignoreCase = true) }?.defaultModel.orEmpty()
+            matchedAgentDetail?.defaultModel.orEmpty()
+        }
+        val chosenEffort = effort.trim().lowercase().ifEmpty {
+            matchedAgentDetail?.defaultEffort.orEmpty()
         }
 
         selectedProjectPath = chosenCwd
@@ -1328,6 +1619,7 @@ class MainActivity : ComponentActivity() {
                     agent = chosenAgent,
                     cwd = chosenCwd,
                     model = chosenModel,
+                    effort = chosenEffort,
                 )
             }
             res.onSuccess { newId ->
@@ -1343,6 +1635,7 @@ class MainActivity : ComponentActivity() {
                     pinned = false,
                     messageCount = 0,
                     model = chosenModel,
+                    effort = chosenEffort,
                 )
                 sessions = listOf(newSummary) + sessions.filterNot { it.id == newId }
                 val hasProj = projects.any { it.path == chosenCwd }
@@ -1938,8 +2231,47 @@ class MainActivity : ComponentActivity() {
                 }
             }
 
+            "compacted" -> {
+                val beforeTokens = when {
+                    json.has("before") && !json.isNull("before") ->
+                        json.optLong("before", 0L).coerceAtLeast(0L)
+                    json.has("beforeTokens") && !json.isNull("beforeTokens") ->
+                        json.optLong("beforeTokens", 0L).coerceAtLeast(0L)
+                    else -> 0L
+                }
+                val afterTokens = when {
+                    json.has("after") && !json.isNull("after") ->
+                        json.optLong("after", 0L).coerceAtLeast(0L)
+                    json.has("afterTokens") && !json.isNull("afterTokens") ->
+                        json.optLong("afterTokens", 0L).coerceAtLeast(0L)
+                    else -> 0L
+                }
+                val detail = json.optString("detail", "").trim()
+                if (sessionState == "compacting") {
+                    sessionState = "idle"
+                    sessionStatusDetail = ""
+                }
+                timeline = timeline + TimelineItem.CompactedNotice(
+                    id = "compact-$seq-${System.currentTimeMillis()}",
+                    seq = seq,
+                    ts = ts,
+                    beforeTokens = beforeTokens,
+                    afterTokens = afterTokens,
+                    detail = detail,
+                )
+            }
+
             "result" -> {
-                val costUsd = json.optDouble("costUsd", 0.0).let { if (it.isNaN()) 0.0 else it }
+                val costUsd: Double? = if (json.has("costUsd") && !json.isNull("costUsd")) {
+                    json.optDouble("costUsd", Double.NaN).takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
+                val costCumulative: Double? = if (json.has("costCumulative") && !json.isNull("costCumulative")) {
+                    json.optDouble("costCumulative", Double.NaN).takeIf { !it.isNaN() }
+                } else {
+                    null
+                }
                 val durationMs = json.optLong("durationMs", 0L)
                 val numTurns = json.optInt("numTurns", 1)
                 val inputTokens = json.optInt("inputTokens", 0)
@@ -1957,6 +2289,7 @@ class MainActivity : ComponentActivity() {
                     seq = seq,
                     ts = ts,
                     costUsd = costUsd,
+                    costCumulative = costCumulative,
                     durationMs = durationMs,
                     numTurns = numTurns,
                     inputTokens = inputTokens,

@@ -71,6 +71,7 @@ fun ProjectsSidebar(
     onRenameSession: (SessionSummary, String) -> Unit,
     onTogglePinSession: (SessionSummary) -> Unit,
     onDeleteSession: (SessionSummary) -> Unit,
+    onCompactSession: (SessionSummary) -> Unit = {},
     onSearchContent: (String) -> Unit,
     onClearSearchContent: () -> Unit,
     onOpenTerminalAtProject: (path: String) -> Unit = {},
@@ -620,6 +621,10 @@ fun ProjectsSidebar(
         val sess = menuSession!!
         SessionActionDialog(
             session = sess,
+            onCompactNow = {
+                menuSession = null
+                onCompactSession(sess)
+            },
             onRename = {
                 menuSession = null
                 renameTargetSession = sess
@@ -899,8 +904,9 @@ private fun ProjectActionDialog(
 }
 
 @Composable
-private fun SessionActionDialog(
+internal fun SessionActionDialog(
     session: SessionSummary,
+    onCompactNow: (() -> Unit)? = null,
     onRename: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
@@ -940,6 +946,14 @@ private fun SessionActionDialog(
 
             Spacer(Modifier.height(4.dp))
 
+            if (onCompactNow != null) {
+                MenuActionItem(
+                    icon = Ic.SPARKLES,
+                    label = "Thu gọn ngay",
+                    tint = ClaudeAmber,
+                    onClick = onCompactNow,
+                )
+            }
             MenuActionItem(
                 icon = Ic.EDIT,
                 label = "Đổi tên phiên",

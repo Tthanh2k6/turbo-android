@@ -53,6 +53,8 @@ fun AgentsScreen(
     agents: List<AgentDetail>,
     loading: Boolean,
     selectedDefaultAgentId: String,
+    daemonSettings: DaemonSettings = DaemonSettings(),
+    onUpdateDaemonSettings: ((DaemonSettings) -> Unit)? = null,
     onRefresh: () -> Unit,
     onAgentsUpdated: (List<AgentDetail>) -> Unit,
     onSelectDefaultAgent: (String) -> Unit,
@@ -63,6 +65,8 @@ fun AgentsScreen(
     var statusNotice by remember { mutableStateOf<String?>(null) }
     var errorNotice by remember { mutableStateOf<String?>(null) }
     var busyAgentId by remember { mutableStateOf<String?>(null) }
+    var pickerTargetAgentId by rememberSaveable { mutableStateOf<String?>(null) }
+    var refreshingAgentModels by remember { mutableStateOf(false) }
 
     LaunchedEffect(Unit) {
         onRefresh()
@@ -95,16 +99,22 @@ fun AgentsScreen(
         }
     }
 
-    fun saveDefaultModel(agent: AgentDetail, newModel: String) {
+    fun saveDefaultModelAndEffort(agentId: String, newModel: String, newEffort: String) {
         val clean = newModel.trim()
         if (clean.isEmpty()) return
+        val cleanEffort = newEffort.trim().lowercase()
+        val agentName = agents.firstOrNull { it.id.equals(agentId, ignoreCase = true) }?.name ?: agentId
         errorNotice = null
         // Cập nhật lạc quan
         onAgentsUpdated(
             agents.map {
-                if (it.id == agent.id) {
+                if (it.id.equals(agentId, ignoreCase = true)) {
                     val mergedModels = if (clean in it.models) it.models else (listOf(clean) + it.models)
-                    it.copy(defaultModel = clean, models = mergedModels)
+                    it.copy(
+                        defaultModel = clean,
+                        defaultEffort = cleanEffort.ifEmpty { it.defaultEffort },
+                        models = mergedModels,
+                    )
                 } else {
                     it
                 }
@@ -112,13 +122,56 @@ fun AgentsScreen(
         )
         scope.launch {
             val res = withContext(Dispatchers.IO) {
-                DaemonApi.updateAgentDefaultModel(daemonUrl, daemonToken, agent.id, clean)
+                DaemonApi.updateAgentDefaultModel(
+                    baseUrl = daemonUrl,
+                    token = daemonToken,
+                    agentId = agentId,
+                    defaultModel = clean,
+                    defaultEffort = cleanEffort.takeIf { it.isNotEmpty() },
+                )
             }
             res.onSuccess {
-                statusNotice = "Đã đặt model mặc định cho ${agent.name}: $clean"
+                val effLabel = if (cleanEffort.isNotEmpty()) " · ${effortLabelVi(cleanEffort)}" else ""
+                statusNotice = "Đã đặt mặc định cho $agentName: $clean$effLabel"
                 onRefresh()
             }.onFailure { err ->
                 errorNotice = "Lưu model thất bại: ${err.message}"
+            }
+        }
+    }
+
+    fun patchAutoCompactSettings(
+        newGlobal: AutoCompactConfig? = null,
+        newByAgent: Map<String, AutoCompactConfig?>? = null,
+    ) {
+        val mergedByAgent = if (newByAgent != null) {
+            val map = daemonSettings.autoCompactByAgent.toMutableMap()
+            for ((k, v) in newByAgent) {
+                if (v == null) map.remove(k) else map[k] = v
+            }
+            map
+        } else {
+            daemonSettings.autoCompactByAgent
+        }
+        val optimistic = daemonSettings.copy(
+            autoCompact = newGlobal ?: daemonSettings.autoCompact,
+            autoCompactByAgent = mergedByAgent,
+        )
+        onUpdateDaemonSettings?.invoke(optimistic)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.updateSettings(
+                    baseUrl = daemonUrl,
+                    token = daemonToken,
+                    autoCompact = newGlobal,
+                    autoCompactByAgent = newByAgent,
+                )
+            }
+            res.onSuccess { updated ->
+                onUpdateDaemonSettings?.invoke(updated)
+                statusNotice = "Đã lưu cấu hình tự động thu gọn ngữ cảnh"
+            }.onFailure { err ->
+                errorNotice = "Không lưu được cài đặt tự thu gọn: ${err.message}"
             }
         }
     }
@@ -214,33 +267,81 @@ fun AgentsScreen(
                 }
             }
 
+            // v6 Section 5: Auto-compact card in Settings hub > Agent
+            AutoCompactSettingsCard(
+                globalConfig = daemonSettings.autoCompact,
+                byAgentConfig = daemonSettings.autoCompactByAgent,
+                onUpdateGlobal = { cfg -> patchAutoCompactSettings(newGlobal = cfg) },
+                onUpdateByAgent = { map -> patchAutoCompactSettings(newByAgent = map) },
+                modifier = Modifier.widthIn(max = 820.dp),
+            )
+
             val displayAgents = agents.ifEmpty { DaemonApi.defaultAgentDetails }
             displayAgents.forEach { agent ->
                 AgentProviderCard(
                     agent = agent,
+                    allAgents = displayAgents,
                     isPreferredDefault = agent.id.equals(selectedDefaultAgentId, ignoreCase = true),
                     isBusy = busyAgentId == agent.id,
                     onInstall = { launchAgentJob(agent, "install") },
                     onUpdate = { launchAgentJob(agent, "update") },
                     onLogin = { launchAgentJob(agent, "login") },
-                    onSelectModel = { model -> saveDefaultModel(agent, model) },
+                    onSelectModelAndEffort = { model, effort ->
+                        saveDefaultModelAndEffort(agent.id, model, effort)
+                    },
+                    onOpenModelEffortPicker = {
+                        pickerTargetAgentId = agent.id
+                    },
                     onSetPreferredAgent = { onSelectDefaultAgent(agent.id) },
                     onStartSession = { onStartSessionWithAgent(agent.id, agent.defaultModel) },
                 )
             }
         }
     }
+
+    val targetAgentId = pickerTargetAgentId
+    if (targetAgentId != null) {
+        val targetAgent = agents.firstOrNull { it.id.equals(targetAgentId, ignoreCase = true) }
+            ?: DaemonApi.defaultAgentDetails.firstOrNull { it.id.equals(targetAgentId, ignoreCase = true) }
+        ModelEffortPickerSheet(
+            initialAgentId = targetAgentId,
+            initialModelId = targetAgent?.defaultModel.orEmpty(),
+            initialEffort = targetAgent?.defaultEffort.orEmpty(),
+            agentDetails = agents.ifEmpty { DaemonApi.defaultAgentDetails },
+            showApplyToSessionButton = false,
+            refreshingModels = refreshingAgentModels,
+            onRefreshAgentModels = { agId ->
+                refreshingAgentModels = true
+                scope.launch {
+                    withContext(Dispatchers.IO) {
+                        DaemonApi.refreshAgentModels(daemonUrl, daemonToken, agId)
+                    }
+                    refreshingAgentModels = false
+                    onRefresh()
+                }
+            },
+            onApplyToSession = { agId, modId, eff ->
+                saveDefaultModelAndEffort(agId, modId, eff)
+            },
+            onSetAsDefault = { agId, modId, eff ->
+                saveDefaultModelAndEffort(agId, modId, eff)
+            },
+            onDismiss = { pickerTargetAgentId = null },
+        )
+    }
 }
 
 @Composable
 private fun AgentProviderCard(
     agent: AgentDetail,
+    allAgents: List<AgentDetail>,
     isPreferredDefault: Boolean,
     isBusy: Boolean,
     onInstall: () -> Unit,
     onUpdate: () -> Unit,
     onLogin: () -> Unit,
-    onSelectModel: (String) -> Unit,
+    onSelectModelAndEffort: (model: String, effort: String) -> Unit,
+    onOpenModelEffortPicker: () -> Unit,
     onSetPreferredAgent: () -> Unit,
     onStartSession: () -> Unit,
 ) {
@@ -384,15 +485,49 @@ private fun AgentProviderCard(
         HDivider()
         Spacer(Modifier.height(12.dp))
 
-        // Default model picker
-        Text(
-            text = "MODEL MẶC ĐỊNH",
-            color = TextMuted,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.5.sp,
-        )
-        Spacer(Modifier.height(6.dp))
+        // Default model & thinking effort picker (v6 Section 4)
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "MODEL & MỨC SUY NGHĨ MẶC ĐỊNH",
+                color = TextMuted,
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.5.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Row(
+                modifier = Modifier
+                    .height(34.dp)
+                    .surfaceCard(
+                        radius = 9.dp,
+                        bg = vis.tint.copy(alpha = 0.16f),
+                        borderColor = vis.tint.copy(alpha = 0.55f),
+                    )
+                    .clickable(onClick = onOpenModelEffortPicker)
+                    .padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(vis.tint, size = 6.dp)
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = formatAgentModelEffortChipText(
+                        agentId = agent.id,
+                        modelId = agent.defaultModel,
+                        effort = agent.defaultEffort,
+                        agentDetails = allAgents,
+                    ),
+                    color = vis.tint,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+                Spacer(Modifier.width(6.dp))
+                LineIcon(Ic.CHEVRON_DOWN, vis.tint, size = 13.dp)
+            }
+        }
+        Spacer(Modifier.height(8.dp))
 
         if (agent.models.isNotEmpty()) {
             Row(
@@ -403,6 +538,7 @@ private fun AgentProviderCard(
             ) {
                 agent.models.forEach { modelName ->
                     val isSelected = modelName == agent.defaultModel
+                    val opt = agent.modelOptions.firstOrNull { it.id == modelName }
                     Box(
                         modifier = Modifier
                             .clip(RoundedCornerShape(8.dp))
@@ -414,16 +550,62 @@ private fun AgentProviderCard(
                             )
                             .clickable {
                                 customModelInput = modelName
-                                onSelectModel(modelName)
+                                val nextEffort = opt?.defaultEffort?.ifEmpty { agent.defaultEffort } ?: agent.defaultEffort
+                                onSelectModelAndEffort(modelName, nextEffort)
                             }
                             .padding(horizontal = 10.dp, vertical = 6.dp),
                     ) {
                         Text(
-                            text = modelName,
+                            text = opt?.label ?: modelName,
                             color = if (isSelected) vis.tint else TextSecondary,
                             fontSize = 12.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
+                        )
+                    }
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        // Segmented effort row for the current default model if it supports efforts
+        val currentDefaultOption = agent.modelOptions.firstOrNull { it.id == agent.defaultModel }
+        val defaultSupportedEfforts = currentDefaultOption?.efforts.orEmpty()
+        if (defaultSupportedEfforts.isNotEmpty()) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "Mức suy nghĩ:",
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                val ordered = CanonicalEffortOrder.filter { it in defaultSupportedEfforts } +
+                    defaultSupportedEfforts.filterNot { it in CanonicalEffortOrder }
+                ordered.forEach { eff ->
+                    val active = agent.defaultEffort.equals(eff, ignoreCase = true)
+                    Box(
+                        modifier = Modifier
+                            .height(32.dp)
+                            .surfaceCard(
+                                radius = 8.dp,
+                                bg = if (active) vis.tint.copy(alpha = 0.18f) else CodeSurface,
+                                borderColor = if (active) vis.tint.copy(alpha = 0.6f) else Hairline,
+                            )
+                            .clickable {
+                                onSelectModelAndEffort(agent.defaultModel, eff)
+                            }
+                            .padding(horizontal = 10.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = effortLabelVi(eff),
+                            color = if (active) vis.tint else TextSecondary,
+                            fontSize = 11.5.sp,
+                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         )
                     }
                 }
@@ -466,7 +648,7 @@ private fun AgentProviderCard(
                     keyboardActions = KeyboardActions(
                         onDone = {
                             if (customModelInput.trim().isNotEmpty()) {
-                                onSelectModel(customModelInput.trim())
+                                onSelectModelAndEffort(customModelInput.trim(), agent.defaultEffort)
                             }
                         },
                     ),
@@ -482,7 +664,7 @@ private fun AgentProviderCard(
                     .background(if (modelChanged) vis.tint else ElevatedSurface)
                     .border(1.dp, if (modelChanged) vis.tint else Hairline, RoundedCornerShape(9.dp))
                     .clickable(enabled = customModelInput.trim().isNotEmpty()) {
-                        onSelectModel(customModelInput.trim())
+                        onSelectModelAndEffort(customModelInput.trim(), agent.defaultEffort)
                     }
                     .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.Center,

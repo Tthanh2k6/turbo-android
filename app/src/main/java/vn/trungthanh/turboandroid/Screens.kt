@@ -2,6 +2,13 @@ package vn.trungthanh.turboandroid
 
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -137,6 +144,19 @@ fun ChatWorkspaceScreen(
     onChangeReverted: (changeId: String) -> Unit = {},
     onOpenFileInExplorer: (filePath: String) -> Unit = {},
     onOpenSchedules: () -> Unit = {},
+    // v6: Collapsible side panel, Permission modes, Model + Effort picker, Auto-compact
+    sidePanelCollapsed: Boolean = false,
+    onToggleSidePanel: (() -> Unit)? = null,
+    activeSessionEffort: String = "",
+    activeSessionPermissionMode: String? = null,
+    defaultPermissionMode: String = "auto",
+    onSelectSessionPermissionMode: (String?) -> Unit = {},
+    refreshingAgentModels: Boolean = false,
+    onRefreshAgentModels: ((String) -> Unit)? = null,
+    onApplySessionModelEffort: (agentId: String, modelId: String, effort: String) -> Unit = { _, _, _ -> },
+    onSetAgentDefaultModelEffort: (agentId: String, modelId: String, effort: String) -> Unit = { _, _, _ -> },
+    onCompactSession: (SessionSummary) -> Unit = {},
+    onCompactActiveSession: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -145,6 +165,8 @@ fun ChatWorkspaceScreen(
     var queueModeEnabled by rememberSaveable { mutableStateOf(false) }
     var showDrawer by rememberSaveable { mutableStateOf(false) }
     var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
+    var showModelEffortSheet by rememberSaveable { mutableStateOf(false) }
+    var showActiveSessionMenu by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
     var thumbMinimized by rememberSaveable { mutableStateOf(true) } // thu nhỏ mặc định để chat dùng hết bề ngang
 
@@ -290,52 +312,77 @@ fun ChatWorkspaceScreen(
             .background(ObsidianBg),
     ) {
         val isWideTablet = maxWidth >= 660.dp
+        val isPanelVisible = if (isWideTablet) !sidePanelCollapsed else showDrawer
 
-        Row(Modifier.fillMaxSize()) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .animateContentSize(animationSpec = tween(180)),
+        ) {
             if (isWideTablet) {
-                ProjectsSidebar(
-                    daemonUrl = daemonUrl,
-                    daemonToken = daemonToken,
-                    projects = projects,
-                    activeSessionId = activeSessionId,
-                    activeSessionState = sessionState,
-                    selectedProjectPath = selectedProjectPath,
-                    selectedAgentId = selectedAgentId,
-                    agentDetails = agentDetails,
-                    searchResults = searchResults,
-                    searchingContent = searchingContent,
-                    onSelectSession = onSelectSession,
-                    onSelectProjectPath = onSelectProjectPath,
-                    onCreateSession = onCreateSession,
-                    onAddProject = onAddProject,
-                    onTogglePinProject = onTogglePinProject,
-                    onRemoveProject = onRemoveProject,
-                    onRenameSession = onRenameSession,
-                    onTogglePinSession = onTogglePinSession,
-                    onDeleteSession = onDeleteSession,
-                    onSearchContent = onSearchContent,
-                    onClearSearchContent = onClearSearchContent,
-                    onOpenTerminalAtProject = onOpenTerminalAtProject,
-                    modifier = Modifier.width(268.dp).fillMaxHeight(),
-                )
-                VDivider()
+                AnimatedVisibility(
+                    visible = !sidePanelCollapsed,
+                    enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                    exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
+                ) {
+                    Row(Modifier.fillMaxHeight()) {
+                        ProjectsSidebar(
+                            daemonUrl = daemonUrl,
+                            daemonToken = daemonToken,
+                            projects = projects,
+                            activeSessionId = activeSessionId,
+                            activeSessionState = sessionState,
+                            selectedProjectPath = selectedProjectPath,
+                            selectedAgentId = selectedAgentId,
+                            agentDetails = agentDetails,
+                            searchResults = searchResults,
+                            searchingContent = searchingContent,
+                            onSelectSession = onSelectSession,
+                            onSelectProjectPath = onSelectProjectPath,
+                            onCreateSession = onCreateSession,
+                            onAddProject = onAddProject,
+                            onTogglePinProject = onTogglePinProject,
+                            onRemoveProject = onRemoveProject,
+                            onRenameSession = onRenameSession,
+                            onTogglePinSession = onTogglePinSession,
+                            onDeleteSession = onDeleteSession,
+                            onCompactSession = onCompactSession,
+                            onSearchContent = onSearchContent,
+                            onClearSearchContent = onClearSearchContent,
+                            onOpenTerminalAtProject = onOpenTerminalAtProject,
+                            modifier = Modifier.width(268.dp).fillMaxHeight(),
+                        )
+                        VDivider()
+                    }
+                }
             }
 
             Column(Modifier.weight(1f).fillMaxHeight()) {
                 ChatTopBar(
-                    showMenuButton = !isWideTablet,
+                    isPanelVisible = isPanelVisible,
                     activeSessionTitle = activeSessionTitle,
                     activeSessionCwd = activeSessionCwd,
                     activeSessionAgentId = activeSessionAgentId,
                     activeSessionModel = activeSessionModel,
+                    activeSessionEffort = activeSessionEffort,
+                    activeSessionPermissionMode = activeSessionPermissionMode,
+                    defaultPermissionMode = defaultPermissionMode,
                     sessionState = sessionState,
                     sessionStatusDetail = sessionStatusDetail,
                     sseConnected = sseConnected,
                     sseReconnecting = sseReconnecting,
                     healthOk = healthOk,
-                    agents = agents,
-                    onToggleDrawer = { showDrawer = !showDrawer },
-                    onOpenNewSessionDialog = { showNewSessionDialog = true },
+                    agentDetails = agentDetails,
+                    onToggleSidePanel = {
+                        if (isWideTablet && onToggleSidePanel != null) {
+                            onToggleSidePanel()
+                        } else {
+                            showDrawer = !showDrawer
+                        }
+                    },
+                    onOpenModelEffortPicker = { showModelEffortSheet = true },
+                    onSelectSessionPermissionMode = onSelectSessionPermissionMode,
+                    onOpenSessionMenu = { showActiveSessionMenu = true },
                     onOpenSchedules = onOpenSchedules,
                     onOpenSettings = onOpenSettings,
                     onOpenCommandPalette = onOpenCommandPalette,
@@ -499,7 +546,12 @@ fun ChatWorkspaceScreen(
                                     "model" -> {
                                         draftText = ""
                                         dismissedTriggerSignature = null
-                                        showSlashModelDialog = true
+                                        showModelEffortSheet = true
+                                    }
+                                    "compact" -> {
+                                        draftText = ""
+                                        dismissedTriggerSignature = null
+                                        onCompactActiveSession()
                                     }
                                     "status" -> {
                                         draftText = ""
@@ -659,6 +711,10 @@ fun ChatWorkspaceScreen(
                         onRenameSession = onRenameSession,
                         onTogglePinSession = onTogglePinSession,
                         onDeleteSession = onDeleteSession,
+                        onCompactSession = { s ->
+                            showDrawer = false
+                            onCompactSession(s)
+                        },
                         onSearchContent = onSearchContent,
                         onClearSearchContent = onClearSearchContent,
                         onOpenTerminalAtProject = { path ->
@@ -783,24 +839,90 @@ fun ChatWorkspaceScreen(
         )
     }
 
-    if (showSlashModelDialog) {
-        SlashModelPickerDialog(
-            activeAgentId = activeSessionAgentId,
-            currentModel = activeSessionModel,
+    if (showModelEffortSheet || showSlashModelDialog) {
+        ModelEffortPickerSheet(
+            initialAgentId = activeSessionAgentId,
+            initialModelId = activeSessionModel,
+            initialEffort = activeSessionEffort,
             agentDetails = agentDetails,
-            onSelectModel = { chosenModel ->
-                if (onChangeModelFromSlash != null) {
-                    onChangeModelFromSlash(activeSessionAgentId, chosenModel)
-                } else {
-                    onCreateSession(
-                        activeSessionCwd.ifEmpty { selectedProjectPath },
-                        activeSessionAgentId,
-                        chosenModel,
-                    )
-                }
+            showApplyToSessionButton = true,
+            refreshingModels = refreshingAgentModels,
+            onRefreshAgentModels = onRefreshAgentModels,
+            onApplyToSession = { agId, modId, eff ->
+                onApplySessionModelEffort(agId, modId, eff)
             },
-            onDismiss = { showSlashModelDialog = false },
+            onSetAsDefault = { agId, modId, eff ->
+                onSetAgentDefaultModelEffort(agId, modId, eff)
+            },
+            onDismiss = {
+                showModelEffortSheet = false
+                showSlashModelDialog = false
+            },
         )
+    }
+
+    if (showActiveSessionMenu) {
+        val currentSummary = projects.flatMap { it.sessions }.firstOrNull { it.id == activeSessionId }
+            ?: SessionSummary(
+                id = activeSessionId ?: "active",
+                agent = activeSessionAgentId,
+                title = activeSessionTitle,
+                cwd = activeSessionCwd,
+                state = sessionState,
+                createdAt = "",
+                model = activeSessionModel,
+                effort = activeSessionEffort,
+                permissionMode = activeSessionPermissionMode,
+            )
+        var showQuickRename by remember { mutableStateOf(false) }
+        var showQuickDelete by remember { mutableStateOf(false) }
+        SessionActionDialog(
+            session = currentSummary,
+            onCompactNow = {
+                showActiveSessionMenu = false
+                onCompactActiveSession()
+            },
+            onRename = {
+                showActiveSessionMenu = false
+                showQuickRename = true
+            },
+            onTogglePin = {
+                showActiveSessionMenu = false
+                onTogglePinSession(currentSummary)
+            },
+            onDelete = {
+                showActiveSessionMenu = false
+                showQuickDelete = true
+            },
+            onDismiss = { showActiveSessionMenu = false },
+        )
+        if (showQuickRename) {
+            TextPromptDialog(
+                title = "Đổi tên phiên trò chuyện",
+                subtitle = "${currentSummary.cwd} · #${currentSummary.id.take(6)}",
+                initialValue = currentSummary.title,
+                placeholder = "Nhập tiêu đề phiên…",
+                confirmLabel = "Lưu tên",
+                onConfirm = { newTitle ->
+                    showQuickRename = false
+                    onRenameSession(currentSummary, newTitle)
+                },
+                onDismiss = { showQuickRename = false },
+            )
+        }
+        if (showQuickDelete) {
+            ConfirmActionDialog(
+                title = "Xoá lịch sử phiên này?",
+                message = "Phiên \"${currentSummary.title}\" sẽ bị dừng nếu đang chạy và xoá khỏi danh sách.",
+                confirmLabel = "Xoá phiên",
+                isDanger = true,
+                onConfirm = {
+                    showQuickDelete = false
+                    onDeleteSession(currentSummary)
+                },
+                onDismiss = { showQuickDelete = false },
+            )
+        }
     }
 
     if (showSlashStatusDialog) {
@@ -824,50 +946,53 @@ fun ChatWorkspaceScreen(
 
 @Composable
 private fun ChatTopBar(
-    showMenuButton: Boolean,
+    isPanelVisible: Boolean,
     activeSessionTitle: String,
     activeSessionCwd: String,
     activeSessionAgentId: String,
     activeSessionModel: String,
+    activeSessionEffort: String,
+    activeSessionPermissionMode: String?,
+    defaultPermissionMode: String,
     sessionState: String,
     sessionStatusDetail: String,
     sseConnected: Boolean,
     sseReconnecting: Boolean,
     healthOk: Boolean,
-    agents: List<AgentInfo>,
-    onToggleDrawer: () -> Unit,
-    onOpenNewSessionDialog: () -> Unit,
+    agentDetails: List<AgentDetail>,
+    onToggleSidePanel: () -> Unit,
+    onOpenModelEffortPicker: () -> Unit,
+    onSelectSessionPermissionMode: (String?) -> Unit,
+    onOpenSessionMenu: () -> Unit,
     onOpenSchedules: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenCommandPalette: () -> Unit = {},
 ) {
     val activeVis = agentVisualFor(activeSessionAgentId)
-    val matchedAgent = agents.find { it.id.equals(activeSessionAgentId, ignoreCase = true) }
-    val displayName = matchedAgent?.name?.ifEmpty { activeVis.displayName } ?: activeVis.displayName
-    val versionTag = matchedAgent?.version?.takeIf { it.isNotEmpty() }?.let { "v$it" }.orEmpty()
+    val chipLabel = remember(activeSessionAgentId, activeSessionModel, activeSessionEffort, agentDetails) {
+        formatAgentModelEffortChipText(
+            agentId = activeSessionAgentId,
+            modelId = activeSessionModel,
+            effort = activeSessionEffort,
+            agentDetails = agentDetails,
+        )
+    }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(58.dp)
             .background(PanelBg)
-            .padding(horizontal = 16.dp),
+            .padding(horizontal = 14.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        if (showMenuButton) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable(onClick = onToggleDrawer),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.SIDEBAR, TextPrimary, size = 18.dp)
-            }
-            Spacer(Modifier.width(10.dp))
-        }
+        HeaderSidebarToggleButton(
+            isPanelVisible = isPanelVisible,
+            onToggle = onToggleSidePanel,
+        )
+        Spacer(Modifier.width(8.dp))
 
-        // Agent & Model chip (chạm để tạo phiên mới hoặc đổi thư mục/agent/model)
+        // Agent · Model · Effort chip (vd: "Claude · Opus 5.5 · Cao")
         Row(
             modifier = Modifier
                 .height(36.dp)
@@ -876,69 +1001,87 @@ private fun ChatTopBar(
                     bg = CardSurface,
                     borderColor = activeVis.tint.copy(alpha = 0.45f),
                 )
-                .clickable(onClick = onOpenNewSessionDialog)
+                .clickable(onClick = onOpenModelEffortPicker)
                 .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusDot(activeVis.tint, size = 7.dp)
             Spacer(Modifier.width(7.dp))
             Text(
-                text = displayName,
+                text = chipLabel,
                 color = TextPrimary,
-                fontSize = 13.sp,
+                fontSize = 12.5.sp,
                 fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
             )
-            if (activeSessionModel.isNotEmpty()) {
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "· ${activeSessionModel.substringAfterLast('/')}",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                )
-            } else if (versionTag.isNotEmpty()) {
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = versionTag,
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
             Spacer(Modifier.width(6.dp))
-            LineIcon(Ic.CHEVRON_DOWN, TextMuted, size = 14.dp)
+            LineIcon(Ic.CHEVRON_DOWN, TextMuted, size = 13.dp)
         }
 
-        Spacer(Modifier.width(12.dp))
+        Spacer(Modifier.width(8.dp))
 
-        // Session title & working directory + running state
+        // Permission Mode chip ("Hỏi từng bước", "Tự sửa tệp", "Lập kế hoạch", "Tự động", "Bỏ qua hỏi")
+        ChatPermissionModeChip(
+            sessionPermissionMode = activeSessionPermissionMode,
+            defaultPermissionMode = defaultPermissionMode,
+            onSelectPermissionMode = onSelectSessionPermissionMode,
+        )
+
+        Spacer(Modifier.width(10.dp))
+
+        // Session title & working directory + running/compacting state
         Column(Modifier.weight(1f)) {
             Text(
                 text = activeSessionTitle,
                 color = TextPrimary,
-                fontSize = 15.sp,
+                fontSize = 14.5.sp,
                 fontWeight = FontWeight.SemiBold,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             val stateText = when (sessionState) {
+                "compacting" -> sessionStatusDetail.ifEmpty { "Đang thu gọn ngữ cảnh…" }
                 "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trong $activeSessionCwd…" }
                 "stopping" -> sessionStatusDetail.ifEmpty { "Đang gửi tín hiệu dừng…" }
                 "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy · $activeSessionCwd" }
                 else -> "Thư mục: $activeSessionCwd"
             }
-            Text(
-                text = stateText,
-                color = if (sessionState == "running") activeVis.tint else TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            val stateColor = when (sessionState) {
+                "compacting" -> StatusAmber
+                "running" -> activeVis.tint
+                "error" -> DangerRed
+                else -> TextMuted
+            }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                if (sessionState == "compacting") {
+                    SpinningRing(color = StatusAmber, size = 10.dp, stroke = 1.5.dp)
+                    Spacer(Modifier.width(5.dp))
+                }
+                Text(
+                    text = stateText,
+                    color = stateColor,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
 
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(8.dp))
+
+        // Menu phiên ("Thu gọn ngay", Đổi tên, Ghim, Xoá)
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                .clickable(onClick = onOpenSessionMenu),
+            contentAlignment = Alignment.Center,
+        ) {
+            LineIcon(Ic.MORE_VERT, TextSecondary, size = 16.dp)
+        }
+
+        Spacer(Modifier.width(6.dp))
 
         // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
         Box(
@@ -1208,6 +1351,7 @@ private fun TimelineRow(
             onOpenFileInExplorer = onOpenFileInExplorer,
         )
         is TimelineItem.TurnResult -> Unit // thống kê lượt nằm ở tab Thống kê
+        is TimelineItem.CompactedNotice -> CompactedContextDividerRow(item)
         is TimelineItem.ErrorNotice -> ErrorNoticeRow(item)
     }
 }
@@ -1565,7 +1709,7 @@ private fun ApprovalNoticeRow(item: TimelineItem.ApprovalNotice) {
 @Composable
 private fun TurnResultRow(item: TimelineItem.TurnResult) {
     val sec = String.format(Locale.US, "%.1fs", item.durationMs / 1000.0)
-    val cost = String.format(Locale.US, "$%.4f", item.costUsd)
+    val cost = item.costUsd?.let { String.format(Locale.US, "$%.4f", it) } ?: "—"
     Row(
         modifier = Modifier
             .clip(RoundedCornerShape(9.dp))

@@ -1,9 +1,11 @@
 package vn.trungthanh.turboandroid
 
 import android.content.Context
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
@@ -323,6 +325,7 @@ fun AppNavigationRail(
     runningCount: Int,
     onNavigate: (String) -> Unit,
     onOpenCommandPalette: (() -> Unit)? = null,
+    onLongPressActiveItem: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val compact = AppThemeState.settings.compactDensity
@@ -395,6 +398,11 @@ fun AppNavigationRail(
                     compact = compact,
                     showRunningBadge = dest.id == "chat" && runningCount > 0,
                     onClick = { onNavigate(dest.id) },
+                    onLongClick = {
+                        if (selected) {
+                            onLongPressActiveItem?.invoke()
+                        }
+                    },
                 )
             }
         }
@@ -410,10 +418,16 @@ fun AppNavigationRail(
             compact = compact,
             showRunningBadge = false,
             onClick = { onNavigate(AppSettingsDestination.id) },
+            onLongClick = {
+                if (settingsSelected) {
+                    onLongPressActiveItem?.invoke()
+                }
+            },
         )
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun RailNavItem(
     dest: NavDestination,
@@ -421,6 +435,7 @@ private fun RailNavItem(
     compact: Boolean,
     showRunningBadge: Boolean,
     onClick: () -> Unit,
+    onLongClick: (() -> Unit)? = null,
 ) {
     val tint = if (selected) ClaudeAmber else TextSecondary
     val bg = if (selected) ClaudeAmber.copy(alpha = 0.15f) else Color.Transparent
@@ -432,7 +447,10 @@ private fun RailNavItem(
             .clip(RoundedCornerShape(11.dp))
             .background(bg)
             .border(1.dp, border, RoundedCornerShape(11.dp))
-            .clickable(onClick = onClick)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick,
+            )
             .padding(vertical = if (compact) 6.dp else 8.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {

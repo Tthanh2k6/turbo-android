@@ -12,6 +12,7 @@ import org.json.JSONObject
 import java.io.BufferedReader
 import java.io.File
 import java.io.InputStreamReader
+import java.util.Locale
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
@@ -24,6 +25,17 @@ data class AgentInfo(
     val version: String = "",
 )
 
+data class AgentModelOption(
+    val id: String,
+    val label: String,
+    val efforts: List<String> = emptyList(),
+    val defaultEffort: String = "",
+    val isDefault: Boolean = false,
+    val hidden: Boolean = false,
+    val description: String = "",
+    val family: String = "",
+)
+
 data class AgentDetail(
     val id: String,
     val name: String,
@@ -33,6 +45,8 @@ data class AgentDetail(
     val authKind: String, // "subscription" | "free" | "none"
     val models: List<String>,
     val defaultModel: String,
+    val modelOptions: List<AgentModelOption> = emptyList(),
+    val defaultEffort: String = "",
 ) {
     fun toAgentInfo(): AgentInfo = AgentInfo(
         id = id,
@@ -41,6 +55,21 @@ data class AgentDetail(
         loggedIn = loggedIn || authKind == "free",
         version = version,
     )
+}
+
+val AutoCompactStops = listOf(50, 60, 70, 75, 80, 85, 90, 95)
+
+fun snapToAutoCompactStop(rawPercent: Int): Int {
+    if (rawPercent in AutoCompactStops) return rawPercent
+    return AutoCompactStops.minByOrNull { kotlin.math.abs(it - rawPercent) } ?: 75
+}
+
+data class AutoCompactConfig(
+    val enabled: Boolean = true,
+    val percent: Int = 75,
+) {
+    val thresholdPercent: Int
+        get() = percent
 }
 
 data class HealthStatus(
@@ -61,6 +90,9 @@ data class SessionSummary(
     val pinned: Boolean = false,
     val messageCount: Int = 0,
     val model: String = "",
+    val effort: String = "",
+    val permissionMode: String? = null,
+    val autoCompact: AutoCompactConfig? = null,
 )
 
 data class ProjectItem(
@@ -141,10 +173,13 @@ data class PluginItem(
 
 data class DaemonSettings(
     val approvalLevel: String = "easy", // "easy" | "strict"
+    val permissionMode: String = "auto", // "manual" | "accept-edits" | "plan" | "auto" | "bypass"
     val browserEnabled: Boolean = false,
     val defaultAgent: String = "claude",
     val defaultCwd: String = "/home/thanh",
     val notifyOnDone: Boolean = true,
+    val autoCompact: AutoCompactConfig = AutoCompactConfig(enabled = true, percent = 75),
+    val autoCompactByAgent: Map<String, AutoCompactConfig> = emptyMap(),
 )
 
 data class ApprovalItem(
@@ -555,13 +590,23 @@ sealed class TimelineItem {
         override val id: String,
         override val seq: Int,
         override val ts: String,
-        val costUsd: Double,
+        val costUsd: Double?,
+        val costCumulative: Double? = null,
         val durationMs: Long,
         val numTurns: Int,
         val inputTokens: Int,
         val outputTokens: Int,
         val contextTokens: Long = 0L,
         val contextWindow: Long = 0L,
+    ) : TimelineItem()
+
+    data class CompactedNotice(
+        override val id: String,
+        override val seq: Int,
+        override val ts: String,
+        val beforeTokens: Long = 0L,
+        val afterTokens: Long = 0L,
+        val detail: String = "",
     ) : TimelineItem()
 
     data class ErrorNotice(
@@ -706,8 +751,84 @@ object DaemonApi {
             version = "2.1.312",
             loggedIn = true,
             authKind = "subscription",
-            models = listOf("claude-opus-4-6", "claude-sonnet-4-6", "claude-haiku-4-5"),
-            defaultModel = "claude-sonnet-4-6",
+            models = listOf(
+                "default",
+                "opus",
+                "sonnet",
+                "haiku",
+                "claude-opus-5-5",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "claude-fable-5-2",
+            ),
+            defaultModel = "opus",
+            modelOptions = listOf(
+                AgentModelOption(
+                    id = "default",
+                    label = "Mặc định CLI",
+                    efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                    defaultEffort = "high",
+                    isDefault = false,
+                    family = "Cấu hình nhanh",
+                ),
+                AgentModelOption(
+                    id = "opus",
+                    label = "Opus 5.5",
+                    efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                    defaultEffort = "high",
+                    isDefault = true,
+                    family = "Claude 5.5",
+                ),
+                AgentModelOption(
+                    id = "sonnet",
+                    label = "Sonnet 5.5",
+                    efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Claude 5.5",
+                ),
+                AgentModelOption(
+                    id = "haiku",
+                    label = "Haiku 5.5",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Claude 5.5",
+                ),
+                AgentModelOption(
+                    id = "claude-opus-5-5",
+                    label = "Claude Opus 5.5 (ID đầy đủ)",
+                    efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                    defaultEffort = "high",
+                    isDefault = false,
+                    family = "Claude 5.5",
+                ),
+                AgentModelOption(
+                    id = "claude-sonnet-5-5",
+                    label = "Claude Sonnet 5.5 (ID đầy đủ)",
+                    efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Claude 5.5",
+                ),
+                AgentModelOption(
+                    id = "claude-haiku-5-5",
+                    label = "Claude Haiku 5.5 (ID đầy đủ)",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Claude 5.5",
+                ),
+                AgentModelOption(
+                    id = "claude-fable-5-2",
+                    label = "Claude Fable 5.2",
+                    efforts = listOf("medium", "high", "xhigh", "max"),
+                    defaultEffort = "high",
+                    isDefault = false,
+                    family = "Claude Fable",
+                ),
+            ),
+            defaultEffort = "high",
         ),
         AgentDetail(
             id = "codex",
@@ -718,6 +839,33 @@ object DaemonApi {
             authKind = "none",
             models = listOf("gpt-5-codex", "o3", "o4-mini"),
             defaultModel = "gpt-5-codex",
+            modelOptions = listOf(
+                AgentModelOption(
+                    id = "gpt-5-codex",
+                    label = "GPT-5 Codex",
+                    efforts = listOf("low", "medium", "high", "xhigh"),
+                    defaultEffort = "medium",
+                    isDefault = true,
+                    family = "GPT / Codex",
+                ),
+                AgentModelOption(
+                    id = "o3",
+                    label = "OpenAI o3",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "O-Series",
+                ),
+                AgentModelOption(
+                    id = "o4-mini",
+                    label = "OpenAI o4-mini",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "O-Series",
+                ),
+            ),
+            defaultEffort = "medium",
         ),
         AgentDetail(
             id = "agy",
@@ -727,15 +875,65 @@ object DaemonApi {
             loggedIn = false,
             authKind = "none",
             models = listOf(
-                "gemini-4-argon-medium",
-                "gemini-4-neon-high",
-                "gemini-4-carbon-medium",
-                "gemini-4-hydrogen-medium",
-                "claude-sonnet-5-5-medium",
-                "claude-opus-5-5-high",
-                "gpt-oss-120b-medium",
+                "gemini-4-argon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "claude-sonnet-5-5",
+                "claude-opus-5-5",
+                "gpt-oss-120b",
             ),
-            defaultModel = "gemini-4-argon-medium",
+            defaultModel = "gemini-4-argon",
+            modelOptions = listOf(
+                AgentModelOption(
+                    id = "gemini-4-argon",
+                    label = "Gemini 4 Argon",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = true,
+                    family = "Gemini 4",
+                ),
+                AgentModelOption(
+                    id = "gemini-4-carbon",
+                    label = "Gemini 4 Carbon",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Gemini 4",
+                ),
+                AgentModelOption(
+                    id = "gemini-4-hydrogen",
+                    label = "Gemini 4 Hydrogen",
+                    efforts = listOf("low", "medium", "high", "xhigh"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Gemini 4",
+                ),
+                AgentModelOption(
+                    id = "claude-sonnet-5-5",
+                    label = "Claude Sonnet 5.5 (Antigravity)",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "Claude trên Antigravity",
+                ),
+                AgentModelOption(
+                    id = "claude-opus-5-5",
+                    label = "Claude Opus 5.5 (Antigravity)",
+                    efforts = listOf("low", "medium", "high"),
+                    defaultEffort = "high",
+                    isDefault = false,
+                    family = "Claude trên Antigravity",
+                ),
+                AgentModelOption(
+                    id = "gpt-oss-120b",
+                    label = "GPT-OSS 120B",
+                    efforts = listOf("medium"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "GPT-OSS",
+                ),
+            ),
+            defaultEffort = "medium",
         ),
         AgentDetail(
             id = "opencode",
@@ -746,8 +944,155 @@ object DaemonApi {
             authKind = "free",
             models = listOf("opencode/deepseek-v4.1-flash-free", "opencode/glm-5.3-flash-free", "opencode/big-pickle"),
             defaultModel = "opencode/deepseek-v4.1-flash-free",
+            modelOptions = listOf(
+                AgentModelOption(
+                    id = "opencode/deepseek-v4.1-flash-free",
+                    label = "DeepSeek v4.1 Flash (Free)",
+                    efforts = listOf("minimal", "low", "medium", "high", "max"),
+                    defaultEffort = "medium",
+                    isDefault = true,
+                    family = "OpenCode Zen",
+                ),
+                AgentModelOption(
+                    id = "opencode/glm-5.3-flash-free",
+                    label = "GLM 5.3 Flash (Free)",
+                    efforts = listOf("minimal", "low", "medium", "high", "max"),
+                    defaultEffort = "medium",
+                    isDefault = false,
+                    family = "OpenCode Zen",
+                ),
+                AgentModelOption(
+                    id = "opencode/big-pickle",
+                    label = "Big Pickle (Free)",
+                    efforts = emptyList(),
+                    defaultEffort = "",
+                    isDefault = false,
+                    family = "OpenCode Zen",
+                ),
+            ),
+            defaultEffort = "medium",
         ),
     )
+
+    fun prettifyModelLabel(rawId: String): String {
+        val clean = rawId.trim()
+        if (clean.isEmpty()) return "Mặc định"
+        return when (clean.lowercase()) {
+            "default" -> "Mặc định CLI"
+            "opus", "claude-opus-5-5" -> "Opus 5.5"
+            "sonnet", "claude-sonnet-5-5" -> "Sonnet 5.5"
+            "haiku", "claude-haiku-5-5" -> "Haiku 5.5"
+            "claude-fable-5-2", "fable" -> "Fable 5.2"
+            "claude-opus-4-6" -> "Opus 4.6"
+            "claude-sonnet-4-6" -> "Sonnet 4.6"
+            "claude-haiku-4-5" -> "Haiku 4.5"
+            "gemini-4-argon" -> "Gemini 4 Argon"
+            "gemini-4-carbon" -> "Gemini 4 Carbon"
+            "gemini-4-hydrogen" -> "Gemini 4 Hydrogen"
+            "gemini-4-neon" -> "Gemini 4 Neon"
+            "gpt-5-codex" -> "GPT-5 Codex"
+            "gpt-6-astra" -> "GPT-6 Astra"
+            else -> {
+                val tail = clean.substringAfterLast('/')
+                tail.split('-', '_')
+                    .filter { it.isNotEmpty() }
+                    .joinToString(" ") { part ->
+                        when (part.lowercase()) {
+                            "gpt" -> "GPT"
+                            "oss" -> "OSS"
+                            "glm" -> "GLM"
+                            "cli" -> "CLI"
+                            else -> part.replaceFirstChar { ch ->
+                                if (ch.isLowerCase()) ch.titlecase(Locale.US) else ch.toString()
+                            }
+                        }
+                    }
+            }
+        }
+    }
+
+    fun inferModelFamily(agentId: String, modelId: String, label: String): String {
+        val lower = modelId.lowercase()
+        val labelLower = label.lowercase()
+        return when {
+            lower == "default" -> "Mặc định"
+            lower.contains("gemini-4") || labelLower.contains("gemini 4") -> "Gemini 4"
+            lower.contains("gemini") -> "Gemini"
+            lower.contains("fable") -> "Claude Fable"
+            lower.contains("opus") || lower.contains("sonnet") || lower.contains("haiku") || lower.startsWith("claude") -> {
+                if (agentId.equals("agy", ignoreCase = true)) "Claude trên Antigravity"
+                else if (lower.contains("5-5") || lower in setOf("opus", "sonnet", "haiku")) "Claude 5.5"
+                else "Claude"
+            }
+            lower.contains("codex") || lower.contains("astra") || lower.startsWith("gpt-5") || lower.startsWith("gpt-6") -> "GPT / Codex"
+            lower.startsWith("o1") || lower.startsWith("o3") || lower.startsWith("o4") -> "Dòng O-Series"
+            lower.contains("gpt-oss") -> "GPT-OSS"
+            lower.contains("/") -> {
+                val provider = modelId.substringBefore('/').trim()
+                when (provider.lowercase()) {
+                    "opencode" -> "OpenCode Zen"
+                    "anthropic" -> "Anthropic"
+                    "openai" -> "OpenAI"
+                    "google", "gemini" -> "Google Gemini"
+                    "deepseek" -> "DeepSeek"
+                    else -> provider.replaceFirstChar { if (it.isLowerCase()) it.titlecase(java.util.Locale.US) else it.toString() }
+                }
+            }
+            else -> when (agentId.lowercase()) {
+                "claude" -> "Claude"
+                "codex" -> "Codex"
+                "agy" -> "Antigravity"
+                "opencode" -> "OpenCode"
+                else -> "Khác"
+            }
+        }
+    }
+
+    private fun defaultEffortsForAgent(agentId: String, modelId: String): List<String> {
+        val lowerModel = modelId.lowercase()
+        return when (agentId.lowercase()) {
+            "claude" -> listOf("low", "medium", "high", "xhigh", "max")
+            "codex" -> listOf("low", "medium", "high", "xhigh")
+            "opencode" -> if (lowerModel.contains("big-pickle")) emptyList() else listOf("minimal", "low", "medium", "high", "max")
+            "agy" -> {
+                when {
+                    lowerModel.contains("orchestrator") -> emptyList()
+                    lowerModel.contains("hydrogen") -> listOf("low", "medium", "high", "xhigh")
+                    lowerModel.contains("gemini") || lowerModel.contains("claude") -> listOf("low", "medium", "high")
+                    else -> emptyList()
+                }
+            }
+            else -> emptyList()
+        }
+    }
+
+    fun parseAutoCompactObject(rawNode: Any?): AutoCompactConfig? {
+        return when (rawNode) {
+            is JSONObject -> {
+                val enabled = rawNode.optBoolean("enabled", true)
+                val pct = snapToAutoCompactStop(rawNode.optInt("percent", rawNode.optInt("threshold", 75)))
+                AutoCompactConfig(enabled = enabled, percent = pct)
+            }
+            is Boolean -> AutoCompactConfig(enabled = rawNode, percent = 75)
+            is Number -> AutoCompactConfig(enabled = true, percent = snapToAutoCompactStop(rawNode.toInt()))
+            else -> null
+        }
+    }
+
+    private fun parseAutoCompactByAgentMap(obj: JSONObject?): Map<String, AutoCompactConfig> {
+        if (obj == null) return emptyMap()
+        val result = LinkedHashMap<String, AutoCompactConfig>()
+        val keys = obj.keys()
+        while (keys.hasNext()) {
+            val k = keys.next().trim().lowercase()
+            if (k.isEmpty()) continue
+            val parsed = parseAutoCompactObject(obj.opt(k))
+            if (parsed != null) {
+                result[k] = parsed
+            }
+        }
+        return result
+    }
 
     private fun extractErrorMessage(code: Int, raw: String): String {
         val trimmed = raw.trim()
@@ -834,6 +1179,13 @@ object DaemonApi {
         if (id.isEmpty()) return null
         val createdAt = s.optString("createdAt", "")
         val updatedAt = s.optString("updatedAt", "").ifEmpty { createdAt }
+        val permMode = if (s.has("permissionMode") && !s.isNull("permissionMode")) {
+            s.optString("permissionMode", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val effort = s.optString("effort", s.optString("reasoningEffort", "")).trim()
+        val autoCompact = parseAutoCompactObject(s.opt("autoCompact"))
         return SessionSummary(
             id = id,
             agent = s.optString("agent", "claude"),
@@ -845,6 +1197,9 @@ object DaemonApi {
             pinned = s.optBoolean("pinned", false),
             messageCount = s.optInt("messageCount", 0),
             model = s.optString("model", ""),
+            effort = effort,
+            permissionMode = permMode,
+            autoCompact = autoCompact,
         )
     }
 
@@ -1103,12 +1458,20 @@ object DaemonApi {
         agent: String = "claude",
         cwd: String = "/home/thanh",
         model: String = "",
+        effort: String = "",
+        permissionMode: String? = null,
     ): Result<String> {
         val body = JSONObject()
             .put("agent", agent)
             .put("cwd", cwd)
         if (model.isNotBlank()) {
             body.put("model", model.trim())
+        }
+        if (effort.isNotBlank()) {
+            body.put("effort", effort.trim())
+        }
+        if (!permissionMode.isNullOrBlank()) {
+            body.put("permissionMode", permissionMode.trim())
         }
         return requestJson(baseUrl, "/api/sessions", token, method = "POST", bodyObj = body).mapCatching { raw ->
             val obj = JSONObject(raw)
@@ -1124,12 +1487,53 @@ object DaemonApi {
         sessionId: String,
         title: String? = null,
         pinned: Boolean? = null,
+        model: String? = null,
+        effort: String? = null,
+        permissionMode: String? = null,
+        clearPermissionMode: Boolean = false,
+        autoCompact: AutoCompactConfig? = null,
+        clearAutoCompact: Boolean = false,
     ): Result<Unit> {
         val encId = URLEncoder.encode(sessionId, "UTF-8")
         val body = JSONObject()
         if (title != null) body.put("title", title)
         if (pinned != null) body.put("pinned", pinned)
+        if (model != null) body.put("model", model.trim())
+        if (effort != null) {
+            if (effort.isBlank()) body.put("effort", JSONObject.NULL) else body.put("effort", effort.trim())
+        }
+        if (clearPermissionMode) {
+            body.put("permissionMode", JSONObject.NULL)
+        } else if (permissionMode != null) {
+            body.put("permissionMode", permissionMode.trim())
+        }
+        if (clearAutoCompact) {
+            body.put("autoCompact", JSONObject.NULL)
+        } else if (autoCompact != null) {
+            body.put(
+                "autoCompact",
+                JSONObject()
+                    .put("enabled", autoCompact.enabled)
+                    .put("percent", snapToAutoCompactStop(autoCompact.percent)),
+            )
+        }
         return requestJson(baseUrl, "/api/sessions/$encId", token, method = "PATCH", bodyObj = body).map { }
+    }
+
+    fun compactSession(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+    ): Result<Unit> {
+        val encId = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encId/compact",
+            token = token,
+            method = "POST",
+            bodyObj = JSONObject(),
+            readTimeoutMs = 45000,
+        ).map { }
     }
 
     fun deleteSession(baseUrl: String, token: String, sessionId: String): Result<Unit> {
@@ -1214,6 +1618,8 @@ object DaemonApi {
                 else -> JSONArray()
             }
             val list = mutableListOf<AgentDetail>()
+            val agyEffortSuffixRegex = Regex("^(.*)-(low|medium|high|xhigh)$", RegexOption.IGNORE_CASE)
+
             for (i in 0 until arr.length()) {
                 val a = arr.optJSONObject(i) ?: continue
                 val id = a.optString("id")
@@ -1230,21 +1636,196 @@ object DaemonApi {
                         else -> "none"
                     },
                 )
-                val models = mutableListOf<String>()
-                val mArr = a.optJSONArray("models")
+
+                val flatModels = mutableListOf<String>()
+                val parsedOptions = mutableListOf<AgentModelOption>()
+                val flatStringsForFallback = mutableListOf<String>()
+
+                val mArr = a.optJSONArray("models") ?: a.optJSONArray("modelIds")
                 if (mArr != null) {
                     for (j in 0 until mArr.length()) {
-                        val mItem = mArr.opt(j)
-                        when (mItem) {
+                        when (val mItem = mArr.opt(j)) {
                             is JSONObject -> {
-                                val mId = mItem.optString("id").ifEmpty { mItem.optString("name") }
-                                if (mId.isNotEmpty()) models.add(mId)
+                                val mId = mItem.optString("id")
+                                    .ifEmpty { mItem.optString("model") }
+                                    .ifEmpty { mItem.optString("name") }
+                                    .trim()
+                                if (mId.isEmpty()) continue
+                                val hidden = mItem.optBoolean("hidden", false)
+                                val label = mItem.optString("label")
+                                    .ifEmpty { mItem.optString("displayName") }
+                                    .ifEmpty { prettifyModelLabel(mId) }
+                                    .trim()
+                                val hasExplicitEffortsKey = mItem.has("efforts") ||
+                                    mItem.has("supportedReasoningEfforts") ||
+                                    mItem.has("variants")
+                                val effortsArr = mItem.optJSONArray("efforts")
+                                    ?: mItem.optJSONArray("supportedReasoningEfforts")
+                                    ?: mItem.optJSONArray("variants")
+                                val efforts = mutableListOf<String>()
+                                if (effortsArr != null) {
+                                    for (k in 0 until effortsArr.length()) {
+                                        when (val eItem = effortsArr.opt(k)) {
+                                            is String -> if (eItem.isNotBlank()) efforts.add(eItem.trim().lowercase())
+                                            is JSONObject -> {
+                                                val eId = eItem.optString("reasoningEffort")
+                                                    .ifEmpty { eItem.optString("id") }
+                                                    .ifEmpty { eItem.optString("level") }
+                                                    .ifEmpty { eItem.optString("name") }
+                                                    .trim()
+                                                    .lowercase()
+                                                if (eId.isNotEmpty()) efforts.add(eId)
+                                            }
+                                        }
+                                    }
+                                } else if (!hasExplicitEffortsKey) {
+                                    efforts.addAll(defaultEffortsForAgent(id, mId))
+                                }
+                                val defEffort = mItem.optString("defaultEffort")
+                                    .ifEmpty { mItem.optString("defaultReasoningEffort") }
+                                    .trim()
+                                    .lowercase()
+                                    .ifEmpty {
+                                        efforts.firstOrNull { it == "medium" } ?: efforts.firstOrNull().orEmpty()
+                                    }
+                                val isDef = mItem.optBoolean("isDefault", false)
+                                val desc = mItem.optString("description", "").trim()
+                                val family = mItem.optString("family", "").trim()
+                                    .ifEmpty { inferModelFamily(id, mId, label) }
+
+                                flatModels.add(mId)
+                                parsedOptions.add(
+                                    AgentModelOption(
+                                        id = mId,
+                                        label = label,
+                                        efforts = efforts.distinct(),
+                                        defaultEffort = defEffort,
+                                        isDefault = isDef,
+                                        hidden = hidden,
+                                        description = desc,
+                                        family = family,
+                                    ),
+                                )
                             }
-                            is String -> if (mItem.isNotBlank()) models.add(mItem.trim())
+                            is String -> {
+                                val cleanStr = mItem.trim()
+                                if (cleanStr.isNotEmpty()) {
+                                    flatModels.add(cleanStr)
+                                    flatStringsForFallback.add(cleanStr)
+                                }
+                            }
                         }
                     }
                 }
-                val defaultModel = a.optString("defaultModel", "").ifEmpty { models.firstOrNull().orEmpty() }
+
+                // Nếu models rỗng nhưng có modelIds dạng mảng chuỗi riêng
+                val modelIdsArr = a.optJSONArray("modelIds")
+                if (modelIdsArr != null) {
+                    for (j in 0 until modelIdsArr.length()) {
+                        val s = modelIdsArr.optString(j).trim()
+                        if (s.isNotEmpty() && s !in flatModels) {
+                            flatModels.add(s)
+                            if (parsedOptions.isEmpty()) {
+                                flatStringsForFallback.add(s)
+                            }
+                        }
+                    }
+                }
+
+                var rawDefaultModel = a.optString("defaultModel", "").trim()
+                var rawDefaultEffort = a.optString("defaultEffort", a.optString("defaultReasoningEffort", "")).trim().lowercase()
+
+                // Fallback: nếu daemon cũ chỉ trả danh sách chuỗi phẳng
+                if (parsedOptions.isEmpty() && flatStringsForFallback.isNotEmpty()) {
+                    if (id.equals("agy", ignoreCase = true) && flatStringsForFallback.any { agyEffortSuffixRegex.matches(it) }) {
+                        val grouped = LinkedHashMap<String, MutableList<String>>()
+                        for (rawId in flatStringsForFallback) {
+                            val m = agyEffortSuffixRegex.find(rawId)
+                            if (m != null) {
+                                val base = m.groupValues[1]
+                                val eff = m.groupValues[2].lowercase()
+                                grouped.getOrPut(base) { mutableListOf() }.add(eff)
+                            } else {
+                                grouped.getOrPut(rawId) { mutableListOf() }
+                            }
+                        }
+                        if (rawDefaultModel.isNotEmpty()) {
+                            val defMatch = agyEffortSuffixRegex.find(rawDefaultModel)
+                            if (defMatch != null) {
+                                rawDefaultModel = defMatch.groupValues[1]
+                                if (rawDefaultEffort.isEmpty()) {
+                                    rawDefaultEffort = defMatch.groupValues[2].lowercase()
+                                }
+                            }
+                        }
+                        for ((baseId, effList) in grouped) {
+                            val orderedEfforts = listOf("minimal", "low", "medium", "high", "xhigh", "max")
+                                .filter { it in effList }
+                            val label = prettifyModelLabel(baseId)
+                            val defEff = when {
+                                rawDefaultModel == baseId && rawDefaultEffort in orderedEfforts -> rawDefaultEffort
+                                "medium" in orderedEfforts -> "medium"
+                                else -> orderedEfforts.firstOrNull().orEmpty()
+                            }
+                            parsedOptions.add(
+                                AgentModelOption(
+                                    id = baseId,
+                                    label = label,
+                                    efforts = orderedEfforts,
+                                    defaultEffort = defEff,
+                                    isDefault = baseId == rawDefaultModel,
+                                    family = inferModelFamily(id, baseId, label),
+                                ),
+                            )
+                        }
+                    } else {
+                        for (mId in flatStringsForFallback) {
+                            val label = prettifyModelLabel(mId)
+                            val effs = defaultEffortsForAgent(id, mId)
+                            val defEff = effs.firstOrNull { it == "medium" } ?: effs.firstOrNull().orEmpty()
+                            parsedOptions.add(
+                                AgentModelOption(
+                                    id = mId,
+                                    label = label,
+                                    efforts = effs,
+                                    defaultEffort = defEff,
+                                    isDefault = mId == rawDefaultModel,
+                                    family = inferModelFamily(id, mId, label),
+                                ),
+                            )
+                        }
+                    }
+                }
+
+                val defaultModel = rawDefaultModel
+                    .ifEmpty { parsedOptions.firstOrNull { it.isDefault }?.id.orEmpty() }
+                    .ifEmpty { parsedOptions.firstOrNull()?.id.orEmpty() }
+                    .ifEmpty { flatModels.firstOrNull().orEmpty() }
+
+                val matchedDefaultOption = parsedOptions.firstOrNull { it.id == defaultModel }
+                    ?: parsedOptions.firstOrNull { it.isDefault }
+                val defaultEffort = rawDefaultEffort
+                    .ifEmpty { matchedDefaultOption?.defaultEffort.orEmpty() }
+                    .ifEmpty {
+                        when (id.lowercase()) {
+                            "claude" -> "high"
+                            "codex", "agy", "opencode" -> "medium"
+                            else -> ""
+                        }
+                    }
+
+                val normalizedOptions = parsedOptions
+                    .filterNot { it.hidden }
+                    .map { opt ->
+                        if (opt.id == defaultModel && !opt.isDefault) opt.copy(isDefault = true) else opt
+                    }
+
+                val effectiveModelsList = if (normalizedOptions.isNotEmpty()) {
+                    normalizedOptions.map { it.id }
+                } else {
+                    flatModels
+                }
+
                 list.add(
                     AgentDetail(
                         id = id,
@@ -1253,8 +1834,10 @@ object DaemonApi {
                         version = version,
                         loggedIn = loggedIn,
                         authKind = authKind,
-                        models = models,
+                        models = effectiveModelsList,
                         defaultModel = defaultModel,
+                        modelOptions = normalizedOptions,
+                        defaultEffort = defaultEffort,
                     ),
                 )
             }
@@ -1289,10 +1872,35 @@ object DaemonApi {
             )
     }
 
-    fun updateAgentDefaultModel(baseUrl: String, token: String, agentId: String, defaultModel: String): Result<Unit> {
+    fun updateAgentDefaultModel(
+        baseUrl: String,
+        token: String,
+        agentId: String,
+        defaultModel: String,
+        defaultEffort: String? = null,
+    ): Result<Unit> {
         val enc = URLEncoder.encode(agentId, "UTF-8")
         val body = JSONObject().put("defaultModel", defaultModel.trim())
+        if (defaultEffort != null) {
+            body.put("defaultEffort", defaultEffort.trim())
+        }
         return requestJson(baseUrl, "/api/agents/$enc", token, method = "PATCH", bodyObj = body).map { }
+    }
+
+    fun refreshAgentModels(
+        baseUrl: String,
+        token: String,
+        agentId: String,
+    ): Result<Unit> {
+        val enc = URLEncoder.encode(agentId, "UTF-8")
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/agents/$enc/models/refresh",
+            token = token,
+            method = "POST",
+            bodyObj = JSONObject(),
+            readTimeoutMs = 30000,
+        ).map { }
     }
 
     fun fetchJob(baseUrl: String, token: String, jobId: String): Result<JobStatus> {
@@ -1810,16 +2418,40 @@ object DaemonApi {
 
     // ───────────────────────────── Settings ─────────────────────────────
 
+    private fun parseDaemonSettingsObject(
+        obj: JSONObject,
+        fallback: DaemonSettings = DaemonSettings(),
+    ): DaemonSettings {
+        val rawApproval = obj.optString("approvalLevel", fallback.approvalLevel).ifEmpty { fallback.approvalLevel }
+        val rawPermMode = obj.optString("permissionMode", "").trim().lowercase()
+        val permMode = when {
+            rawPermMode in setOf("manual", "accept-edits", "plan", "auto", "bypass") -> rawPermMode
+            obj.has("approvalLevel") && rawApproval == "strict" -> "manual"
+            fallback.permissionMode.isNotEmpty() -> fallback.permissionMode
+            else -> "auto"
+        }
+        val autoCompact = parseAutoCompactObject(obj.opt("autoCompact")) ?: fallback.autoCompact
+        val byAgent = if (obj.has("autoCompactByAgent") && !obj.isNull("autoCompactByAgent")) {
+            parseAutoCompactByAgentMap(obj.optJSONObject("autoCompactByAgent"))
+        } else {
+            fallback.autoCompactByAgent
+        }
+        return DaemonSettings(
+            approvalLevel = rawApproval,
+            permissionMode = permMode,
+            browserEnabled = obj.optBoolean("browserEnabled", fallback.browserEnabled),
+            defaultAgent = obj.optString("defaultAgent", fallback.defaultAgent).ifEmpty { fallback.defaultAgent },
+            defaultCwd = obj.optString("defaultCwd", fallback.defaultCwd).ifEmpty { fallback.defaultCwd },
+            notifyOnDone = obj.optBoolean("notifyOnDone", fallback.notifyOnDone),
+            autoCompact = autoCompact,
+            autoCompactByAgent = byAgent,
+        )
+    }
+
     fun fetchSettings(baseUrl: String, token: String): Result<DaemonSettings> {
         return requestJson(baseUrl, "/api/settings", token).mapCatching { raw ->
             val obj = JSONObject(raw)
-            DaemonSettings(
-                approvalLevel = obj.optString("approvalLevel", "easy").ifEmpty { "easy" },
-                browserEnabled = obj.optBoolean("browserEnabled", false),
-                defaultAgent = obj.optString("defaultAgent", "claude").ifEmpty { "claude" },
-                defaultCwd = obj.optString("defaultCwd", "/home/thanh").ifEmpty { "/home/thanh" },
-                notifyOnDone = obj.optBoolean("notifyOnDone", true),
-            )
+            parseDaemonSettingsObject(obj)
         }
     }
 
@@ -1827,26 +2459,58 @@ object DaemonApi {
         baseUrl: String,
         token: String,
         approvalLevel: String? = null,
+        permissionMode: String? = null,
         browserEnabled: Boolean? = null,
         defaultAgent: String? = null,
         defaultCwd: String? = null,
         notifyOnDone: Boolean? = null,
+        autoCompact: AutoCompactConfig? = null,
+        autoCompactByAgent: Map<String, AutoCompactConfig?>? = null,
     ): Result<DaemonSettings> {
         val body = JSONObject()
         if (approvalLevel != null) body.put("approvalLevel", approvalLevel)
+        if (permissionMode != null) body.put("permissionMode", permissionMode)
         if (browserEnabled != null) body.put("browserEnabled", browserEnabled)
         if (defaultAgent != null) body.put("defaultAgent", defaultAgent)
         if (defaultCwd != null) body.put("defaultCwd", defaultCwd)
         if (notifyOnDone != null) body.put("notifyOnDone", notifyOnDone)
+        if (autoCompact != null) {
+            body.put(
+                "autoCompact",
+                JSONObject()
+                    .put("enabled", autoCompact.enabled)
+                    .put("percent", snapToAutoCompactStop(autoCompact.percent)),
+            )
+        }
+        if (autoCompactByAgent != null) {
+            val mapObj = JSONObject()
+            for ((ag, cfg) in autoCompactByAgent) {
+                if (cfg == null) {
+                    mapObj.put(ag, JSONObject.NULL)
+                } else {
+                    mapObj.put(
+                        ag,
+                        JSONObject()
+                            .put("enabled", cfg.enabled)
+                            .put("percent", snapToAutoCompactStop(cfg.percent)),
+                    )
+                }
+            }
+            body.put("autoCompactByAgent", mapObj)
+        }
+        val fallback = DaemonSettings(
+            approvalLevel = approvalLevel ?: "easy",
+            permissionMode = permissionMode ?: "auto",
+            browserEnabled = browserEnabled ?: false,
+            defaultAgent = defaultAgent ?: "claude",
+            defaultCwd = defaultCwd ?: "/home/thanh",
+            notifyOnDone = notifyOnDone ?: true,
+            autoCompact = autoCompact ?: AutoCompactConfig(),
+            autoCompactByAgent = autoCompactByAgent?.mapNotNull { (k, v) -> v?.let { k to it } }?.toMap().orEmpty(),
+        )
         return requestJson(baseUrl, "/api/settings", token, method = "PATCH", bodyObj = body).mapCatching { raw ->
             val obj = JSONObject(raw.ifBlank { "{}" })
-            DaemonSettings(
-                approvalLevel = obj.optString("approvalLevel", approvalLevel ?: "easy"),
-                browserEnabled = obj.optBoolean("browserEnabled", browserEnabled ?: false),
-                defaultAgent = obj.optString("defaultAgent", defaultAgent ?: "claude"),
-                defaultCwd = obj.optString("defaultCwd", defaultCwd ?: "/home/thanh"),
-                notifyOnDone = obj.optBoolean("notifyOnDone", notifyOnDone ?: true),
-            )
+            parseDaemonSettingsObject(obj, fallback = fallback)
         }
     }
 
@@ -2076,7 +2740,7 @@ object DaemonApi {
                 path = "/api/files/raw?path=$encPath$rootQuery",
                 token = token,
                 connectTimeoutMs = 5000,
-                readTimeoutMs = 15000,
+                readTimeoutMs = 30000,
             )
             conn.setRequestProperty("Accept", "*/*")
             if (conn.responseCode !in 200..299) return null

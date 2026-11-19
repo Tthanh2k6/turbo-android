@@ -1,5 +1,12 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.animateContentSize
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandHorizontally
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
@@ -87,6 +94,7 @@ fun SettingsHubScreen(
     onOpenOverlayPermission: () -> Unit,
     onSaveAndCheckHealth: (url: String, token: String) -> Unit,
     onReloadFileToken: () -> String,
+    sidePanelCollapsed: Boolean = false,
 ) {
     val activeSectionId = SettingsHubSections.firstOrNull { it.id == selectedTabId }?.id ?: "agents"
 
@@ -98,16 +106,28 @@ fun SettingsHubScreen(
         val isWide = maxWidth >= 660.dp
 
         if (isWide) {
-            Row(Modifier.fillMaxSize()) {
-                SettingsHubSidebar(
-                    activeSectionId = activeSectionId,
-                    healthOk = healthStatus?.ok == true,
-                    onSelectSection = onSelectTab,
-                    modifier = Modifier
-                        .width(248.dp)
-                        .fillMaxHeight(),
-                )
-                VDivider()
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .animateContentSize(animationSpec = tween(180)),
+            ) {
+                AnimatedVisibility(
+                    visible = !sidePanelCollapsed,
+                    enter = expandHorizontally(animationSpec = tween(180)) + fadeIn(animationSpec = tween(180)),
+                    exit = shrinkHorizontally(animationSpec = tween(180)) + fadeOut(animationSpec = tween(180)),
+                ) {
+                    Row(Modifier.fillMaxHeight()) {
+                        SettingsHubSidebar(
+                            activeSectionId = activeSectionId,
+                            healthOk = healthStatus?.ok == true,
+                            onSelectSection = onSelectTab,
+                            modifier = Modifier
+                                .width(248.dp)
+                                .fillMaxHeight(),
+                        )
+                        VDivider()
+                    }
+                }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
                     SettingsHubDetailPane(
                         activeSectionId = activeSectionId,
@@ -429,6 +449,8 @@ private fun SettingsHubDetailPane(
             agents = agentDetails,
             loading = loadingAgents,
             selectedDefaultAgentId = selectedDefaultAgentId,
+            daemonSettings = daemonSettings,
+            onUpdateDaemonSettings = onUpdateDaemonSettings,
             onRefresh = onRefreshAgents,
             onAgentsUpdated = onAgentsUpdated,
             onSelectDefaultAgent = onSelectDefaultAgent,
