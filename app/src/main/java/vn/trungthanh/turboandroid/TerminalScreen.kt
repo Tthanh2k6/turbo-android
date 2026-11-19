@@ -794,6 +794,8 @@ private fun createConfiguredXtermWebView(
                 request: WebResourceRequest?,
             ): WebResourceResponse? {
                 val url = request?.url?.toString().orEmpty()
+                // The page itself is loaded with loadDataWithBaseURL, so its main-frame request is a data: URL.
+                if (url.startsWith("data:") || url.startsWith("about:") || url.startsWith("blob:")) return null
                 val prefix = "file:///android_asset/xterm/"
                 if (url.startsWith(prefix)) {
                     val relPath = url
