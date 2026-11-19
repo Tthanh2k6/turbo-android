@@ -182,9 +182,14 @@ class MainActivity : ComponentActivity() {
                 val lastItemKey = timeline.lastOrNull()?.let {
                     "${it.id}-${(it as? TimelineItem.AssistantMessage)?.text?.length ?: 0}-${(it as? TimelineItem.ToolStep)?.isDone}"
                 }
-                LaunchedEffect(lastItemKey) {
+                LaunchedEffect(lastItemKey, activeSessionId) {
                     if (timeline.isNotEmpty()) {
-                        listState.animateScrollToItem(timeline.size - 1)
+                        val target = timeline.size - 1
+                        val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                        // Mở phiên / tải lại lịch sử: nhảy thẳng xuống cuối, không lướt qua cả cuộc trò chuyện.
+                        // Chỉ cuộn mượt khi đang ở gần cuối và có tin mới.
+                        if (target - lastVisible > 3) listState.scrollToItem(target)
+                        else listState.animateScrollToItem(target)
                     }
                 }
 

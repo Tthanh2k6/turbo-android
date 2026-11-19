@@ -132,13 +132,16 @@ export async function localUsage({ home, range = '7d', now = new Date().toISOStr
   ];
   if (!opencode.flat().some(row => row.role === 'assistant' && row.tokens)) {
     try {
-      const run = promisify(execFile), opts = { timeout: 10000, maxBuffer: 1024 * 1024, encoding: 'utf8', cwd: home };
+      // opencode (Bun) starts slowly on the tablet and needs a writable TMPDIR.
+      const run = promisify(execFile), opts = { timeout: 45000, maxBuffer: 1024 * 1024, encoding: 'utf8', cwd: home, env: { ...process.env, HOME: home, TMPDIR: '/tmp' } };
       // Installed help determines whether a range is supported. Never label
       // lifetime statistics as today's usage or invent daily samples.
-      const help = (await run('opencode', ['stats', '--help'], opts)).stdout;
+      const helpOut = await run('opencode', ['stats', '--help'], opts);
+      const help = helpOut.stdout + helpOut.stderr; // yargs prints help on stderr
       if (/--days\b/.test(help)) {
-        const stats = parseOpenCodeStats((await run('opencode', ['stats', '--days', String({ today: 1, '7d': 7, '30d': 30 }[range])], opts)).stdout);
-        if (stats) cards[3] = { ...cards[3], source: `opencode stats --days ${{ today: 1, '7d': 7, '30d': 30 }[range]}`, tokens: stats.tokens, ...(stats.cost === undefined ? {} : { costUsd: stats.cost }), note: 'CLI aggregate for the requested day count; daily/model breakdown and turn count unavailable.' };
+        const out = await run('opencode', ['stats', '--days', String({ today: 1, '7d': 7, '30d': 30 }[range])], opts);
+        const stats = parseOpenCodeStats(`${out.stdout}\n${out.stderr}`);
+        if (stats) cards[3] = { ...cards[3], source: `opencode stats --days ${{ today: 1, '7d': 7, '30d': 30 }[range]}`, tokens: stats.tokens, ...(stats.cost === undefined ? {} : { costUsd: stats.cost }), note: 'Tổng từ lệnh opencode stats. Model miễn phí: không có % hạn mức (OpenCode chỉ báo khi hết lượt miễn phí).' };
       }
     } catch { /* Missing CLI/data is represented by the card's note. */ }
   }
