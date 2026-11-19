@@ -3,7 +3,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, THANH_HOME } from './adapters/base.mjs';
 
-export const AGENT_IDS = ['claude', 'codex', 'gemini', 'opencode'];
+export const AGENT_IDS = ['claude', 'codex', 'agy', 'opencode'];
 export const BUILTIN_ANDROID = { command: 'node', args: ['/opt/turbo-android/mcp/android-mcp.mjs'], env: { TURBO_ANDROID_URL: 'http://127.0.0.1:8765' } };
 export function validateServer(name, server) {
   if (!/^[A-Za-z0-9_-]{1,80}$/.test(name) || ['android', '__proto__', 'constructor', 'prototype'].includes(name)) throw Object.assign(new Error('Invalid or reserved MCP name'), { status: 400 });

@@ -2,15 +2,17 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnAsThanh, stopProcess, THANH_HOME, findBinaryInPath } from './adapters/base.mjs';
+import { getCachedAgyModels } from './adapters/agy.mjs';
 import { createJobs } from './jobs.mjs';
 import { userFileOperation } from './user-files.mjs';
 import { AGENT_IDS, BUILTIN_ANDROID, validateServer, mergedServers, writeAdapterConfig, testMcpServer } from './mcp-registry.mjs';
 
-const PACKAGES = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', gemini: '@google/gemini-cli', opencode: 'opencode-ai' };
+const PACKAGES = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', opencode: 'opencode-ai' };
 // Global npm prefix of the binary that is first on the user's PATH, e.g. /usr/local for
 // /usr/local/bin/claude -> ../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe.
 export function npmPrefixFor(id, lookup = findBinaryInPath, realpath = fs.realpathSync) {
   try {
+    if (!PACKAGES[id]) return '';
     const bin = lookup(id);
     if (!bin) return '';
     const marker = `/lib/node_modules/${PACKAGES[id]}/`; // the device is Linux
@@ -20,10 +22,10 @@ export function npmPrefixFor(id, lookup = findBinaryInPath, realpath = fs.realpa
   } catch { return ''; }
 }
 
-const NAMES = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode' };
+const NAMES = { claude: 'Claude Code', codex: 'Codex', agy: 'Antigravity (agy)', opencode: 'OpenCode' };
 // 'default' = let the CLI use its own configured model (no --model flag). Model ids change often;
 // the owner can type any id in the app, so only list names the CLI is known to accept.
-const MODELS = { claude: ['default', 'sonnet', 'opus', 'haiku'], codex: ['default'], gemini: ['default'], opencode: ['opencode/deepseek-v4.1-flash-free'] };
+const MODELS = { claude: ['default', 'sonnet', 'opus', 'haiku'], codex: ['default'], agy: getCachedAgyModels(), opencode: ['opencode/deepseek-v4.1-flash-free'] };
 const bad = message => Object.assign(new Error(message), { status: 400 });
 const missing = message => Object.assign(new Error(message), { status: 404 });
 function string(value, label, max = 4096) {
@@ -53,7 +55,13 @@ export function createV2(ctx) {
   const agentPath = path.join(stateDir, 'agents.json');
   const registryPath = options.registryPath || path.join(home, '.turbo-android', 'mcp.json');
   const generatedDir = path.join(stateDir, 'adapter-config');
-  const roots = [{ path: path.join(home, '.claude/skills'), agent: 'claude' }, { path: path.join(home, '.codex/skills'), agent: 'codex' }, { path: path.join(home, '.turbo-android/skills'), agent: 'all' }];
+  const roots = [
+    { path: path.join(home, '.claude/skills'), agent: 'claude' },
+    { path: path.join(home, '.codex/skills'), agent: 'codex' },
+    { path: path.join(home, '.gemini/antigravity-cli/builtin'), agent: 'agy', readOnly: true },
+    { path: path.join(home, '.gemini/antigravity-cli/plugins'), agent: 'agy', readOnly: true },
+    { path: path.join(home, '.turbo-android/skills'), agent: 'all' }
+  ];
   let settings = { approvalLevel: 'easy', browserEnabled: false, defaultAgent: 'claude', defaultCwd: home, notifyOnDone: true, ...readJson(settingsPath, {}) };
   let projects = readJson(projectsPath, {});
   let agentSettings = readJson(agentPath, {});
@@ -119,13 +127,16 @@ export function createV2(ctx) {
     }).map(sessionSummary).sort(sortSessions);
   }
   async function agents() {
-    if (agentsCache && Date.now() < agentsUntil) return agentsCache.map(a => ({ ...a, defaultModel: agentSettings[a.id]?.defaultModel || a.models[0] || '' }));
+    if (agentsCache && Date.now() < agentsUntil) return agentsCache.map(a => {
+      const models = a.id === 'agy' ? getCachedAgyModels() : a.models;
+      return { ...a, models, defaultModel: agentSettings[a.id]?.defaultModel || models[0] || '' };
+    });
     const detected = options.agents || null;
     agentsCache = await Promise.all(AGENT_IDS.map(async id => {
       let installed = false, version = null;
       if (detected) { const a = detected.find(a => a.id === id); installed = Boolean(a?.installed ?? a?.available); version = a?.version || null; }
       else { try { version = (await run(id, ['--version'])).match(/\d+\.\d+\.\d+[^\s]*/)?.[0] || null; installed = true; } catch {} }
-      let models = MODELS[id];
+      let models = id === 'agy' ? getCachedAgyModels() : MODELS[id];
       if (id === 'opencode' && installed) {
         try { const found = (await run(id, ['models'])).split(/\r?\n/).filter(line => /^[\w.-]+\/[\w./:-]+$/.test(line)); if (found.length) models = [...new Set([...MODELS[id], ...found])]; } catch {}
       }
@@ -136,12 +147,11 @@ export function createV2(ctx) {
     return agentsCache;
   }
   function invalidateAgents() { agentsUntil = 0; }
-  function modelFor(id) { const m = agentSettings[id]?.defaultModel || MODELS[id]?.[0] || ''; return m === 'default' ? '' : m; }
+  function modelFor(id) { const list = id === 'agy' ? getCachedAgyModels() : MODELS[id]; const m = agentSettings[id]?.defaultModel || list?.[0] || ''; return m === 'default' ? '' : m; }
   function adapterConfig(agent, session) {
     const servers = mergedServers(registrySnapshot, ctx.mcpConfigPath, agent);
     const native = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name,
-      server.url && agent === 'claude' ? { type: 'http', url: server.url }
-        : server.url && agent === 'gemini' ? { httpUrl: server.url } : server]));
+      server.url && agent === 'claude' ? { type: 'http', url: server.url } : server]));
     const file = writeAdapterConfig(generatedDir, `${agent}-${session.id}`, { mcpServers: native });
     return { servers, file };
   }
@@ -152,7 +162,7 @@ export function createV2(ctx) {
   }
   async function discoveredMcp() {
     const found = [];
-    for (const [agent, relative, key] of [['claude', '.claude.json', 'mcpServers'], ['gemini', '.gemini/settings.json', 'mcpServers'], ['opencode', '.config/opencode/opencode.json', 'mcp']]) {
+    for (const [agent, relative, key] of [['claude', '.claude.json', 'mcpServers'], ['agy', '.gemini/antigravity-cli/mcp_config.json', 'mcpServers'], ['agy', '.gemini/settings.json', 'mcpServers'], ['opencode', '.config/opencode/opencode.json', 'mcp']]) {
       try {
         const config = await readUserJson(path.join(home, relative));
         for (const [name, server] of Object.entries(config[key] || {})) found.push({ name, ...server, agent, readOnly: true, source: `found in ${agent} config` });
@@ -238,6 +248,9 @@ export function createV2(ctx) {
         writeJson(agentPath, agentSettings); invalidateAgents(); return reply({ id, ...agentSettings[id] });
       }
       if (method === 'POST' && ['install', 'update'].includes(action)) {
+        if (id === 'agy') {
+          return reply(startJob(`${id}.${action}`, 'agy', ['update']), 202);
+        }
         // Update the copy the CLI actually runs from: the tablet had one install under /usr/local and
         // another under /usr, and a plain `npm -g` only updated the one that is not first on PATH.
         const args = ['install', '-g', `${PACKAGES[id]}@latest`];
@@ -246,7 +259,7 @@ export function createV2(ctx) {
         return reply(startJob(`${id}.${action}`, 'npm', args, { root: true, cwd: '/' }), 202);
       }
       if (method === 'POST' && action === 'login') {
-        const args = { claude: ['setup-token'], codex: ['login', '--device-auth'], gemini: [], opencode: ['auth', 'login'] }[id];
+        const args = { claude: ['setup-token'], codex: ['login', '--device-auth'], agy: [], opencode: ['auth', 'login'] }[id];
         return reply(startJob(`${id}.login`, id, args, { tty: true }), 202);
       }
     }

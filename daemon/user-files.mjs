@@ -35,7 +35,7 @@ export async function userFileOperation({ operation, target, value, roots = [] }
   }
   if (operation === 'skills') {
     const found = [];
-    async function visit(dir, agent, disabled = false, depth = 0) {
+    async function visit(dir, agent, readOnly = false, disabled = false, depth = 0) {
       if (depth > 8) return;
       let entries;
       try { entries = await fs.readdir(dir, { withFileTypes: true }); } catch { return; }
@@ -53,17 +53,36 @@ export async function userFileOperation({ operation, target, value, roots = [] }
             if (/^[>|][-+]?$/.test(match[1])) return (match[2] || '').trim().split(/\r?\n/).map(line => line.trim()).join(match[1].startsWith('>') ? ' ' : '\n');
             return match[1].replace(/^["']|["']$/g, '');
           };
-          found.push({ name: field('name') || entry.name.replace(/\.disabled$/, ''), description: field('description'), agent, path: folder, enabled: !off });
-        } catch { await visit(folder, agent, off, depth + 1); }
+          found.push({
+            name: field('name') || entry.name.replace(/\.disabled$/, ''),
+            description: field('description'),
+            agent,
+            path: folder,
+            enabled: !off,
+            ...(readOnly ? { readOnly: true } : {})
+          });
+        } catch { await visit(folder, agent, readOnly, off, depth + 1); }
       }
     }
-    for (const root of roots) await visit(root.path, root.agent);
+    for (const root of roots) await visit(root.path, root.agent, Boolean(root.readOnly));
     return found;
   }
   if (['skill-toggle', 'skill-delete', 'skill-destination'].includes(operation)) {
     const absolute = path.resolve(target);
     let safe = false;
     for (const root of roots) {
+      if (root.readOnly) {
+        try {
+          const realRoot = await fs.realpath(root.path);
+          const relative = path.relative(realRoot, absolute);
+          if (relative && !relative.startsWith('..') && !path.isAbsolute(relative)) {
+            throw new Error('Antigravity skills are read-only');
+          }
+        } catch (err) {
+          if (err.message === 'Antigravity skills are read-only') throw err;
+        }
+        continue;
+      }
       await fs.mkdir(root.path, { recursive: true });
       const realRoot = await fs.realpath(root.path);
       const relative = path.relative(realRoot, absolute);

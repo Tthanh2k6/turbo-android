@@ -598,7 +598,7 @@ fun SettingsScreen(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
-                    listOf("claude", "codex", "gemini", "opencode").forEach { ag ->
+                    listOf("claude", "codex", "agy", "opencode").forEach { ag ->
                         val vis = agentVisualFor(ag)
                         val active = daemonSettings.defaultAgent.equals(ag, ignoreCase = true)
                         Box(

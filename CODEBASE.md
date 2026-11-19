@@ -20,7 +20,7 @@ approval, screen, and internal-tool handlers. Request bodies must be JSON object
 | `daemon/jobs.mjs` | Jobs, PTY login, bounded UTF-8 output, URL/code extraction, input and cancellation |
 | `daemon/user-files.mjs` | Directory/skill/registry operations under user permissions |
 | `daemon/mcp-registry.mjs` | Server validation, immutable built-in server, config generation, MCP initialize/tools-list probe |
-| `daemon/adapters/*.mjs` | Claude stream, Codex RPC, Gemini stream, OpenCode HTTP/SSE |
+| `daemon/adapters/*.mjs` | Claude stream, Codex RPC, Antigravity (`agy acp`) JSON-RPC 2.0, OpenCode HTTP/SSE |
 | `daemon/v3.mjs` | File/Git/terminal/usage/system/port routing, worker RPC, usage cache |
 | `daemon/v3-worker.mjs` | Fail-closed thanh entry point, long Git jobs, script/Python PTY broker |
 | `daemon/v3-files.mjs`, `daemon/v3-git.mjs` | Project confinement, file operations and bounded Git commands |
@@ -79,11 +79,12 @@ MCP POST accepts `{name, command, args, env, url, enabled, agents}` or
 
 New sessions inherit the selected agent's default model. Claude receives
 `--model` and a merged `--mcp-config`; Codex receives model/MCP `-c` overrides and
-RPC model fields. Gemini receives `-m`, allowed server names, and an isolated
-system settings file via the documented
-[`GEMINI_CLI_SYSTEM_SETTINGS_PATH`](https://geminicli.com/docs/reference/configuration/).
-Remote MCP entries use Claude's HTTP type, Gemini's `httpUrl`, Codex's `url`, and
-OpenCode's remote config shape.
+RPC model fields. Antigravity (`agy`) runs a long-lived `agy acp` JSON-RPC 2.0
+child per session (`initialize`, `session/new` or `session/load`, `session/set_model`,
+`session/prompt`, `session/cancel`, `session/request_permission`), passing enabled
+MCP servers (including `android` with `TURBO_ANDROID_TOKEN` and `TURBO_SESSION_ID`)
+in `mcpServers` and appending `SYSTEM_PROMPT_APPEND` via `_meta.antigravity.systemPrompt.append`
+(or prepending once to the first prompt).
 
 OpenCode probes `/global/health`, reuses an existing healthy server, and otherwise
 spawns `serve` with `OPENCODE_CONFIG_CONTENT`. Runtime `/mcp` additions bind the
@@ -122,6 +123,11 @@ Gemini settings precedence, and a live OpenCode turn with Android MCP tools.
 The browser flag is storage only; the CDP bridge is not implemented.
 
 ## 9. Documentation changelog
+
+- 2026-11-19: Replaced the `gemini` (`Gemini CLI`) agent with `agy` (`Antigravity (agy)`)
+  over `agy acp` (JSON-RPC 2.0 ACP) across the daemon, MCP registry, skills, usage,
+  tests (`test/adapters-agy.test.mjs`), and Android app. Old `gemini` sessions remain
+  readable on disk and return a clear Vietnamese deprecation error on send.
 
 - 2026-11-19: Implemented daemon v3 sections 1–4 and read-only section 5 system/
   port endpoints. See [V3_API.md](docs/V3_API.md) for every route, exact response

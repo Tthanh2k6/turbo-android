@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { createV2, sessionSummary } from './v2.mjs';
 import { createV3 } from './v3.mjs';
+import { createV4 } from './v4.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
@@ -9,7 +10,7 @@ import http from 'node:http';
 import path from 'node:path';
 import { createClaudeAdapter } from './adapters/claude.mjs';
 import { createCodexAdapter } from './adapters/codex.mjs';
-import { createGeminiAdapter } from './adapters/gemini.mjs';
+import { createAgyAdapter } from './adapters/agy.mjs';
 import { createOpenCodeAdapter } from './adapters/opencode.mjs';
 import { oneLine, evaluatePolicy, summarizeToolUse } from './agent-policy.mjs';
 export * from './agent-policy.mjs';
@@ -46,7 +47,7 @@ function detectBinaryVersion(binPath) {
 export function agentLoggedIn(agent, home = THANH_HOME) {
  // OpenCode has free "opencode/*-free" models that need no account (owner uses them since 03/11), so it is always usable.
  if (agent === 'opencode') return true;
- const files = {claude:'.claude/.credentials.json',codex:'.codex/auth.json',gemini:'.gemini/oauth_creds.json',opencode:'.local/share/opencode/auth.json'};
+ const files = {claude:'.claude/.credentials.json',codex:'.codex/auth.json',agy:'.gemini/antigravity-cli/antigravity-oauth-token',opencode:'.local/share/opencode/auth.json'};
  return Boolean(files[agent] && fsSync.existsSync(path.join(home, files[agent])));
 }
 
@@ -54,7 +55,7 @@ export function detectAgents(searchPath = THANH_PATH) {
   const specs = [
     { id: 'claude', bin: 'claude', name: 'Claude Code' },
     { id: 'codex', bin: 'codex', name: 'Codex' },
-    { id: 'gemini', bin: 'gemini', name: 'Gemini CLI' },
+    { id: 'agy', bin: 'agy', name: 'Antigravity (agy)' },
     { id: 'opencode', bin: 'opencode', name: 'OpenCode' }
   ];
 
@@ -229,6 +230,7 @@ export function createDaemon(options = {}) {
     if (event.type === 'status' && event.state) {
       session.state = event.state;
     }
+    v4?.notify(session, event);
 
     const sseChunk = formatSseEvent(event);
     for (const res of session.subscribers) {
@@ -392,6 +394,7 @@ export function createDaemon(options = {}) {
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)) });
 
   const v3 = createV3({ options, v2, sessionsDir, readBody: readJsonBody, sendJson, auditLog });
+  const v4 = createV4({ options, v2, sessions, readBody: readJsonBody, sendJson });
 
   const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
@@ -402,7 +405,7 @@ export function createDaemon(options = {}) {
   const adapters = {
     claude: createClaudeAdapter(adapterContext),
     codex: createCodexAdapter(adapterContext),
-    gemini: createGeminiAdapter(adapterContext),
+    agy: createAgyAdapter(adapterContext),
     opencode: createOpenCodeAdapter(adapterContext)
   };
 
@@ -428,6 +431,7 @@ export function createDaemon(options = {}) {
 
       if (await v2.handle(req, res, url)) return;
       if (await v3.handle(req, res, url)) return;
+      if (await v4.handle(req, res, url)) return;
 
       if (method === 'GET' && pathname === '/api/audit/verify') {
         sendJson(res, 200, auditLog.verifyAuditChain());
@@ -491,12 +495,18 @@ export function createDaemon(options = {}) {
           return;
         }
         const body = await readJsonBody(req);
-        const text = String(body.text ?? '').trim();
+        const text = v4.withAttachments(body);
         if (!text) {
           sendJson(res, 400, { error: 'text is required' });
           return;
         }
 
+        if (session.agent === 'gemini') {
+          const msg = 'Gemini CLI đã ngừng cho tài khoản cá nhân, hãy mở phiên mới với Antigravity';
+          emitEvent(session, { type: 'error', message: msg });
+          sendJson(res, 400, { error: msg });
+          return;
+        }
         if (!adapters[session.agent]) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
         if (session.agent !== 'claude' && ['running', 'stopping'].includes(session.state)) {
           sendJson(res, 409, { error: `${session.agent} is busy; stop or wait for the current turn` }); return;
@@ -522,7 +532,7 @@ export function createDaemon(options = {}) {
         const runningDetail = {
           claude: 'Đang chạy Claude Code...',
           codex: 'Đang chạy Codex...',
-          gemini: 'Đang chạy Gemini CLI...',
+          agy: 'Đang chạy Antigravity...',
           opencode: 'Đang chạy OpenCode...'
         }[session.agent] || `Đang chạy ${session.agent}...`;
 
@@ -746,7 +756,7 @@ export function createDaemon(options = {}) {
     handleRequest,
     emitEvent,
     loadSessionsFromDisk,
-    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); }
+    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); }
   };
 }
 

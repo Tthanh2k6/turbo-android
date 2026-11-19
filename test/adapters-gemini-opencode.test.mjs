@@ -97,8 +97,8 @@ async function createFakeOpenCodeServer(t) {
   return { server, port, requests, emitSse, sseClients };
 }
 
-async function fixture(t, { agent = 'gemini', loggedIn = true, opencodePort, opencodeIdleMs } = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turbo-gemini-opencode-'));
+async function fixture(t, { agent = 'opencode', loggedIn = true, opencodePort, opencodeIdleMs } = {}) {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'turbo-opencode-'));
   const children = [];
   const toolCalls = [];
 
@@ -108,7 +108,7 @@ async function fixture(t, { agent = 'gemini', loggedIn = true, opencodePort, ope
     auditPath: path.join(dir, 'audit.jsonl'),
     mcpConfigPath: path.join(dir, 'missing.json'),
     agents: [
-      { id: 'gemini', name: 'Gemini CLI', available: true },
+      { id: 'agy', name: 'Antigravity (agy)', available: true },
       { id: 'opencode', name: 'OpenCode', available: true }
     ],
     isAgentLoggedIn: () => loggedIn,
@@ -187,129 +187,6 @@ async function fixture(t, { agent = 'gemini', loggedIn = true, opencodePort, ope
 
   return { dir, options, daemon, s, children, toolCalls, url, request, send };
 }
-
-for (const decision of ['allow', 'deny']) {
-  test(`Gemini CLI full turn, ${decision} approval, session persistence and resume`, async (t) => {
-    const f = await fixture(t, { agent: 'gemini' });
-    const sendRes = await f.send('Kiểm tra pin');
-    assert.equal(sendRes.status, 202);
-    assert.equal(f.children.length, 1);
-
-    const c = f.children[0];
-    assert.equal(c.opts.env.HOME, '/home/thanh');
-    assert.equal(c.opts.env.TMPDIR, '/tmp');
-    assert.equal(c.opts.env.TURBO_SESSION_ID, f.s.id);
-    assert.equal(c.stdin.writableEnded, true);
-    assert.ok(c.args.includes('-p'));
-    assert.ok(c.args.includes('--output-format'));
-    assert.ok(c.args.includes('stream-json'));
-    assert.ok(c.args.includes('--approval-mode'));
-    assert.ok(c.args.includes('auto_edit'));
-    assert.ok(c.args.includes('--allowed-mcp-server-names'));
-    assert.ok(c.args.includes('android'));
-    assert.ok(!c.args.includes('--yolo') && !c.args.includes('-y') && !c.args.includes('yolo'));
-    assert.ok(!c.args.join(' ').includes(c.opts.env.TURBO_ANDROID_TOKEN));
-    assert.ok(!Object.values(c.opts.env).includes('app-secret'));
-
-    c.receive({ type: 'init', session_id: 'gemini-sess-42', model: 'gemini-2.5-pro' });
-    c.receive({ type: 'message', role: 'assistant', content: 'Đang kiểm ', delta: true });
-    c.receive({ type: 'message', role: 'assistant', content: 'tra...', delta: true });
-    c.receive({
-      type: 'tool_use',
-      tool_id: 'tool-1',
-      tool_name: 'mcp__android__root_shell',
-      parameters: { command: 'dumpsys battery' }
-    });
-    await tick();
-
-    // Trigger approval through the daemon's MCP /internal/tool endpoint using the child's scoped env
-    const mcpPromise = fetch(`${f.url}/internal/tool`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${c.opts.env.TURBO_ANDROID_TOKEN}`,
-        'Content-Type': 'application/json',
-        'X-Turbo-Session': c.opts.env.TURBO_SESSION_ID
-      },
-      body: JSON.stringify({ name: 'root_shell', args: { command: 'dumpsys battery' } })
-    }).then((r) => r.json());
-
-    await tick();
-    const approval = f.s.events.find((e) => e.type === 'approval_request');
-    assert.ok(approval);
-    assert.equal(approval.tool, 'mcp__android__root_shell');
-
-    await f.request(`/api/approvals/${approval.approvalId}`, { decision });
-    const mcpResult = await mcpPromise;
-    assert.equal(mcpResult.isError, decision !== 'allow');
-
-    c.receive({
-      type: 'tool_result',
-      tool_id: 'tool-1',
-      status: decision === 'allow' ? 'success' : 'error',
-      output: decision === 'allow' ? 'level: 85' : 'rejected'
-    });
-    c.receive({
-      type: 'result',
-      status: 'success',
-      stats: { input_tokens: 25, output_tokens: 10, cached_input_tokens: 5, duration_ms: 420 }
-    });
-    await tick();
-    c.close(0);
-    await tick();
-
-    assert.equal(f.s.state, 'idle');
-    assert.equal(f.s.vendorSessionIds.gemini, 'gemini-sess-42');
-    assert.equal(f.s.events.find((e) => e.type === 'tool_result').ok, decision === 'allow');
-    assert.equal(f.s.events.find((e) => e.type === 'result').inputTokens, 25);
-    assert.equal(f.s.events.find((e) => e.type === 'result').outputTokens, 10);
-    assert.deepEqual(
-      f.s.events.filter((e) => e.type === 'assistant_text').map((e) => e.partial),
-      [true, true, false]
-    );
-
-    const reloaded = createDaemon(f.options);
-    assert.equal(reloaded.sessions.get(f.s.id).vendorSessionIds.gemini, 'gemini-sess-42');
-
-    await f.send('Lượt 2');
-    const c2 = f.children.at(-1);
-    assert.ok(c2.args.includes('--resume'));
-    assert.ok(c2.args.includes('gemini-sess-42'));
-  });
-}
-
-test('Gemini CLI STOP cancels pending approval, kills process with SIGINT and ignores late output', async (t) => {
-  const f = await fixture(t, { agent: 'gemini' });
-  await f.send('Chạy lệnh');
-  const c = f.children[0];
-  c.receive({
-    type: 'control_request',
-    request_id: 'req-1',
-    request: { tool_name: 'Bash', input: { command: 'touch test.txt' } }
-  });
-  await tick();
-  assert.equal(f.daemon.pendingApprovals.size, 1);
-
-  await f.request(`/api/sessions/${f.s.id}/stop`, {});
-  await tick();
-  assert.equal(f.daemon.pendingApprovals.size, 0);
-  assert.equal(c.signal, 'SIGINT');
-  assert.equal(f.s.state, 'idle');
-
-  c.receive({ type: 'message', role: 'assistant', content: 'muộn', delta: true });
-  await tick();
-  assert.ok(!f.s.events.some((e) => e.text === 'muộn'));
-});
-
-test('Gemini CLI not logged in emits one Vietnamese error event and never spawns', async (t) => {
-  const f = await fixture(t, { agent: 'gemini', loggedIn: false });
-  const res = await f.send('Xin chào');
-  assert.equal(res.status, 202);
-  assert.equal(f.children.length, 0);
-  const errors = f.s.events.filter((e) => e.type === 'error');
-  assert.equal(errors.length, 1);
-  assert.match(errors[0].message, /Gemini CLI chưa đăng nhập.*gemini/);
-  assert.equal(f.s.state, 'error');
-});
 
 for (const decision of ['allow', 'deny']) {
   test(`OpenCode HTTP+SSE full turn, ${decision} permission approval, single server and resume`, async (t) => {

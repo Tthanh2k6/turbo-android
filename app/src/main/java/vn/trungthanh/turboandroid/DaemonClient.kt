@@ -124,6 +124,7 @@ data class SkillItem(
     val agent: String,
     val path: String,
     val enabled: Boolean,
+    val readOnly: Boolean = false,
 )
 
 data class PluginItem(
@@ -514,7 +515,7 @@ object DaemonConfig {
     fun loadSelectedAgent(context: Context): String {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         val saved = prefs.getString(KEY_SELECTED_AGENT, DEFAULT_AGENT)?.trim()?.lowercase().orEmpty()
-        return if (saved in setOf("claude", "codex", "gemini", "opencode")) saved else DEFAULT_AGENT
+        return if (saved in setOf("claude", "codex", "agy", "opencode")) saved else DEFAULT_AGENT
     }
 
     fun saveSelectedAgent(context: Context, agentId: String) {
@@ -616,7 +617,7 @@ object DaemonApi {
     val defaultAgents = listOf(
         AgentInfo("claude", "Claude Code", available = true, loggedIn = true, version = "2.1.312"),
         AgentInfo("codex", "Codex", available = true, loggedIn = false, version = "0.170.0"),
-        AgentInfo("gemini", "Gemini CLI", available = true, loggedIn = false, version = "0.68.0"),
+        AgentInfo("agy", "Antigravity (agy)", available = true, loggedIn = false, version = "1.5.12"),
         AgentInfo("opencode", "OpenCode", available = true, loggedIn = true, version = "1.19.6"),
     )
 
@@ -642,14 +643,22 @@ object DaemonApi {
             defaultModel = "gpt-5-codex",
         ),
         AgentDetail(
-            id = "gemini",
-            name = "Gemini CLI",
+            id = "agy",
+            name = "Antigravity (agy)",
             installed = true,
-            version = "0.68.0",
+            version = "1.5.12",
             loggedIn = false,
             authKind = "none",
-            models = listOf("gemini-2.5-pro", "gemini-2.5-flash"),
-            defaultModel = "gemini-2.5-pro",
+            models = listOf(
+                "gemini-4-argon-medium",
+                "gemini-4-neon-high",
+                "gemini-4-carbon-medium",
+                "gemini-4-hydrogen-medium",
+                "claude-sonnet-5-5-medium",
+                "claude-opus-5-5-high",
+                "gpt-oss-120b-medium",
+            ),
+            defaultModel = "gemini-4-argon-medium",
         ),
         AgentDetail(
             id = "opencode",
@@ -837,7 +846,7 @@ object DaemonApi {
                         when (id) {
                             "claude" -> "Claude Code"
                             "codex" -> "Codex"
-                            "gemini" -> "Gemini CLI"
+                            "agy" -> "Antigravity (agy)"
                             "opencode" -> "OpenCode"
                             else -> id
                         }
@@ -1296,7 +1305,7 @@ object DaemonApi {
             if (singleAgent.isNotEmpty()) {
                 agents.add(singleAgent)
             } else {
-                agents.addAll(listOf("claude", "codex", "gemini", "opencode"))
+                agents.addAll(listOf("claude", "codex", "agy", "opencode"))
             }
         }
         val isAndroidBuiltIn = name.equals("android", ignoreCase = true) || obj.optBoolean("builtin", false)
@@ -1376,7 +1385,7 @@ object DaemonApi {
                         env = emptyMap(),
                         url = "",
                         enabled = true,
-                        agents = listOf("claude", "codex", "gemini", "opencode"),
+                        agents = listOf("claude", "codex", "agy", "opencode"),
                         locked = true,
                         readOnly = false,
                         sourceLabel = "Mặc định · Luôn bật",
@@ -1510,6 +1519,7 @@ object DaemonApi {
                         agent = s.optString("agent", "claude"),
                         path = path,
                         enabled = s.optBoolean("enabled", !path.endsWith(".disabled")),
+                        readOnly = s.optBoolean("readOnly", false),
                     ),
                 )
             }
@@ -2940,7 +2950,7 @@ object DaemonApi {
                 val defaultName = when (id.lowercase()) {
                     "claude" -> "Claude Code"
                     "codex" -> "Codex"
-                    "gemini" -> "Gemini CLI"
+                    "agy" -> "Antigravity (agy)"
                     "opencode" -> "OpenCode"
                     "turbo-android", "turbo" -> "Turbo Android (Phiên nội bộ)"
                     else -> id

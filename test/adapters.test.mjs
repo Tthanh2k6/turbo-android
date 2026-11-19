@@ -111,7 +111,7 @@ test('missing login emits exactly one Vietnamese error and never spawns', async 
   assert.equal(f.children.length,0); const errors=f.s.events.filter(e=>e.type==='error');
   assert.equal(errors.length,1); assert.match(errors[0].message,/Codex chưa đăng nhập.*codex login/);
   assert.equal((await f.request('/api/health')).body.agents[0].loggedIn,false);
-  for(const [agent,file] of Object.entries({claude:'.claude/.credentials.json',codex:'.codex/auth.json',gemini:'.gemini/oauth_creds.json',})) {
+  for(const [agent,file] of Object.entries({claude:'.claude/.credentials.json',codex:'.codex/auth.json',agy:'.gemini/antigravity-cli/antigravity-oauth-token',})) {
     assert.equal(agentLoggedIn(agent,f.dir),false); const target=path.join(f.dir,file);fs.mkdirSync(path.dirname(target),{recursive:true});fs.writeFileSync(target,'{}');assert.equal(agentLoggedIn(agent,f.dir),true);
   }
   // OpenCode is usable with free models and no account.

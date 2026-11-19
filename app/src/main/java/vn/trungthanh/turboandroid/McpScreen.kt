@@ -615,11 +615,11 @@ private fun McpServerFormDialog(
     }
     var selectedAgents by remember(initialServer?.name) {
         mutableStateOf(
-            initialServer?.agents?.toSet() ?: setOf("claude", "codex", "gemini", "opencode"),
+            initialServer?.agents?.toSet() ?: setOf("claude", "codex", "agy", "opencode"),
         )
     }
 
-    val allAgents = listOf("claude", "codex", "gemini", "opencode")
+    val allAgents = listOf("claude", "codex", "agy", "opencode")
 
     Dialog(onDismissRequest = onDismiss) {
         Column(

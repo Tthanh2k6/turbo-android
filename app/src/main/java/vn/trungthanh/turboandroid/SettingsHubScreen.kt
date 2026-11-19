@@ -41,7 +41,7 @@ data class SettingsHubSection(
 )
 
 val SettingsHubSections = listOf(
-    SettingsHubSection("agents", "Agent", "Claude, Codex, Gemini, OpenCode", Ic.BOT, "workspace"),
+    SettingsHubSection("agents", "Agent", "Claude, Codex, Antigravity, OpenCode", Ic.BOT, "workspace"),
     SettingsHubSection("mcp", "MCP", "Máy chủ công cụ & tích hợp", Ic.PLUG, "workspace"),
     SettingsHubSection("skills", "Skill", "Kỹ năng chuyên biệt SKILL.md", Ic.SPARKLES, "workspace"),
     SettingsHubSection("plugins", "Plugin", "Tiện ích mở rộng & Marketplace", Ic.PUZZLE, "workspace"),

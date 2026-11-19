@@ -251,7 +251,7 @@ private fun AgentProviderCard(
     val npmPkg = when (agent.id) {
         "claude" -> "@anthropic-ai/claude-code"
         "codex" -> "@openai/codex"
-        "gemini" -> "@google/gemini-cli"
+        "agy" -> "agy update"
         "opencode" -> "opencode-ai"
         else -> agent.id
     }

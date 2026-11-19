@@ -31,7 +31,7 @@ async function fixture(t, extra = {}) {
   const children = [], commands = [];
   const options = { token: 'secret', home, sessionsDir: path.join(dir, 'sessions'), auditPath: path.join(dir, 'audit.jsonl'),
     mcpConfigPath: path.join(dir, 'builtin.json'),
-    agents: ['claude', 'codex', 'gemini', 'opencode'].map(id => ({ id, available: true, version: '1.0.0' })),
+    agents: ['claude', 'codex', 'agy', 'opencode'].map(id => ({ id, available: true, version: '1.0.0' })),
     isAgentLoggedIn: () => true,
     spawn(command, args, opts) { const child = fakeChild(command, args, opts); children.push(child); return child; },
     async runCommand(bin, args, config) {
@@ -127,18 +127,17 @@ test('projects, directory picker, session metadata/search/delete and persistence
 
 test('settings, cached agents and per-agent models survive restart and affect new sessions', async t => {
   const f = await fixture(t);
-  await f.request('/api/settings', 'PATCH', { defaultAgent: 'gemini', defaultCwd: f.home, approvalLevel: 'strict', notifyOnDone: false, browserEnabled: true });
-  await f.request('/api/agents/gemini', 'PATCH', { defaultModel: 'gemini-2.5-flash' });
+  await f.request('/api/settings', 'PATCH', { defaultAgent: 'agy', defaultCwd: f.home, approvalLevel: 'strict', notifyOnDone: false, browserEnabled: true });
+  await f.request('/api/agents/agy', 'PATCH', { defaultModel: 'gemini-4-carbon-medium' });
   const agentList = (await f.request('/api/agents')).body;
   await f.request('/api/agents');
   assert.equal(f.commands.filter(c => c.bin === 'opencode' && c.args[0] === 'models').length, 1);
   assert.equal(agentList.find(a => a.id === 'opencode').authKind, 'free');
   assert.ok(agentList.every(a => a.installed && a.name && a.version && a.models.length));
   const s = (await f.request('/api/sessions', 'POST', {})).body;
-  assert.equal(s.agent, 'gemini'); assert.equal(s.cwd, f.home); assert.equal(s.model, 'gemini-2.5-flash');
+  assert.equal(s.agent, 'agy'); assert.equal(s.cwd, f.home); assert.equal(s.model, 'gemini-4-carbon-medium');
   await f.request(`/api/sessions/${s.id}/messages`, 'POST', { text: 'hello' });
-  assert.ok(f.children[0].args.includes('gemini-2.5-flash'));
-  assert.ok(f.children[0].opts.env.GEMINI_CLI_SYSTEM_SETTINGS_PATH);
+  assert.deepEqual(f.children[0].args, ['acp']);
   const reload = createDaemon(f.options); reload.shutdown();
   assert.equal(JSON.parse(fs.readFileSync(path.join(f.dir, 'settings.json'))).browserEnabled, true);
 });
@@ -151,6 +150,12 @@ test('agent install/update/login jobs, input, completion, cancellation and GitHu
   assert.equal(f.children.at(-1).opts.env.HOME, '/root');
   f.children.at(-1).close(0);
   assert.equal((await f.request(`/api/jobs/${install.body.id}`)).body.state, 'done');
+  const agyUpdate = await f.request('/api/agents/agy/update', 'POST', {});
+  assert.equal(agyUpdate.status, 202);
+  assert.equal(f.children.at(-1).command.endsWith('agy'), true);
+  assert.deepEqual(f.children.at(-1).args, ['update']);
+  assert.equal(f.children.at(-1).opts.env.HOME, f.home);
+  f.children.at(-1).close(0);
   await f.request('/api/agents/opencode/update', 'POST', {});
   assert.ok(f.children.at(-1).args.includes('opencode-ai@latest'));
   const login = (await f.request('/api/agents/codex/login', 'POST', {})).body;
@@ -205,14 +210,14 @@ test('MCP registry preserves built-in server, discovers vendor configs and merge
   fs.writeFileSync(path.join(f.home, '.gemini/settings.json'), JSON.stringify({ mcpServers: { native: { command: 'native-server' } } }));
   assert.equal((await f.request('/api/mcp', 'POST', { name: 'android', command: 'evil' })).status, 403);
   assert.equal((await f.request('/api/mcp', 'POST', { name: '__proto__', command: 'evil' })).status, 400);
-  assert.equal((await f.request('/api/mcp', 'POST', { name: 'extra', command: 'node', args: ['extra.mjs'], env: { HELLO: 'world' }, agents: ['claude', 'codex', 'gemini'] })).status, 200);
+  assert.equal((await f.request('/api/mcp', 'POST', { name: 'extra', command: 'node', args: ['extra.mjs'], env: { HELLO: 'world' }, agents: ['claude', 'codex', 'agy'] })).status, 200);
   await f.request('/api/mcp', 'POST', { name: 'off', command: 'off', enabled: false });
   await f.request('/api/mcp', 'POST', { name: 'remote', url: 'https://example.test/mcp' });
   const registry = (await f.request('/api/mcp')).body;
   assert.equal(registry.servers.android.enabled, true);
   assert.equal(registry.found[0].readOnly, true);
   assert.equal(registry.found[0].name, 'native');
-  for (const agent of ['claude', 'gemini', 'codex']) {
+  for (const agent of ['claude', 'agy', 'codex']) {
     const s = (await f.request('/api/sessions', 'POST', { agent, cwd: f.home, model: 'custom' })).body;
     await f.request(`/api/sessions/${s.id}/messages`, 'POST', { text: 'hello' });
     const child = f.children.at(-1);
@@ -220,9 +225,10 @@ test('MCP registry preserves built-in server, discovers vendor configs and merge
     const config = JSON.parse(fs.readFileSync(file, 'utf8'));
     assert.ok(config.mcpServers.android); assert.ok(config.mcpServers.extra); assert.equal(config.mcpServers.off, undefined);
     if (agent === 'claude') assert.deepEqual(config.mcpServers.remote, { type: 'http', url: 'https://example.test/mcp' });
-    if (agent === 'gemini') assert.deepEqual(config.mcpServers.remote, { httpUrl: 'https://example.test/mcp' });
+    if (agent === 'agy') assert.deepEqual(config.mcpServers.remote, { url: 'https://example.test/mcp' });
     assert.ok(!fs.readFileSync(file, 'utf8').includes('secret'));
     if (agent === 'codex') assert.ok(child.args.some(arg => arg.includes('mcp_servers."extra".command')));
+    else if (agent === 'agy') assert.deepEqual(child.args, ['acp']);
     else assert.ok(child.args.includes('custom'));
     await f.request(`/api/sessions/${s.id}/stop`, 'POST', {});
   }
@@ -249,7 +255,7 @@ test('STOP during asynchronous turn preparation never launches an adapter', asyn
   } });
   fs.mkdirSync(path.join(f.home, '.turbo-android'));
   fs.writeFileSync(path.join(f.home, '.turbo-android/mcp.json'), '{"servers":{}}');
-  const s = (await f.request('/api/sessions', 'POST', { agent: 'gemini', cwd: f.home })).body;
+  const s = (await f.request('/api/sessions', 'POST', { agent: 'agy', cwd: f.home })).body;
   const sending = f.request(`/api/sessions/${s.id}/messages`, 'POST', { text: 'do not launch' });
   await until(() => reading);
   await f.request(`/api/sessions/${s.id}/stop`, 'POST', {});
@@ -298,6 +304,12 @@ test('skills list/toggle/delete confines paths, rejects symlink escapes and clon
   assert.ok(f.children.at(-1).args.includes('clone'));
   assert.equal(f.children.at(-1).opts.env.HOME, f.home);
   assert.equal((await f.request('/api/skills/install', 'POST', { gitUrl: '--upload-pack=evil' })).status, 400);
+  const agySkill = path.join(f.home, '.gemini/antigravity-cli/builtin/skills/demo-agy');
+  fs.mkdirSync(agySkill, { recursive: true });
+  fs.writeFileSync(path.join(agySkill, 'SKILL.md'), '---\nname: AgySkill\ndescription: Builtin agy skill\n---\nBody');
+  assert.deepEqual((await f.request('/api/skills')).body, [{ name: 'AgySkill', description: 'Builtin agy skill', agent: 'agy', path: agySkill, enabled: true, readOnly: true }]);
+  assert.equal((await f.request('/api/skills', 'PATCH', { path: agySkill, enabled: false })).status, 400);
+  assert.equal((await f.request(`/api/skills?path=${encodeURIComponent(agySkill)}`, 'DELETE')).status, 400);
 });
 
 test('plugin listing and supported CLI actions return jobs and reject option injection', async t => {

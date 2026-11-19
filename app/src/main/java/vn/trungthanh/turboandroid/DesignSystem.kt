@@ -104,12 +104,19 @@ fun agentVisualFor(agentId: String): AgentVisual {
             tint = CodexGreen,
             loginCommand = "codex login",
         )
+        "agy" -> AgentVisual(
+            id = "agy",
+            displayName = "Antigravity (agy)",
+            shortBadge = "Antigravity",
+            tint = GeminiBlue,
+            loginCommand = "agy",
+        )
         "gemini" -> AgentVisual(
             id = "gemini",
-            displayName = "Gemini CLI",
+            displayName = "Gemini CLI (ngừng)",
             shortBadge = "Gemini",
             tint = GeminiBlue,
-            loginCommand = "gemini",
+            loginCommand = null,
         )
         "opencode" -> AgentVisual(
             id = "opencode",

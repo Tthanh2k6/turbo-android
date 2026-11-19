@@ -70,8 +70,17 @@ export function claudeEvents(records) {
   }
   return [...events.values()];
 }
-export function geminiEvents(record) {
-  return (Array.isArray(record.messages) ? record.messages : []).filter(row => row.type === 'gemini' && row.tokens).map(row => ({ date: row.timestamp || record.lastUpdated, model: row.model, tokens: row.tokens }));
+export function agyEvents(rows = []) {
+  if (!Array.isArray(rows)) return [];
+  const meta = rows.find(row => row && row._meta);
+  if (meta && meta.agent !== 'agy') return [];
+  return rows.filter(row => row && row.type === 'result').map(row => ({
+    date: row.ts,
+    model: meta?.model || 'gemini-4-argon-medium',
+    tokens: row,
+    cost: row.costUsd,
+    turns: row.numTurns ?? 1
+  }));
 }
 export function parseOpenCodeStats(text) {
   const plain = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
@@ -114,12 +123,11 @@ export async function localUsage({ home, range = '7d', now = new Date().toISOStr
   let latest; const codexUsage = [];
   for (const rows of codex) { const parsed = codexEvents(rows); codexUsage.push(...parsed.events); if (parsed.latest && (!latest || parsed.latest.timestamp > latest.timestamp)) latest = parsed.latest; }
   const claude = await read('.claude/projects', name => name.endsWith('.jsonl'));
-  const gemini = await read('.gemini/tmp', name => /^session-.*\.json$/.test(name));
   const opencode = await read('.local/share/opencode/storage/message', name => name.endsWith('.json'));
   const cards = [
     usageCard('codex', '~/.codex/sessions/**/rollout-*.jsonl', codexUsage, range, now, 'Local token_count events; limits are the newest local snapshot. UTC days.', rateLimits(latest?.value)),
     usageCard('claude', '~/.claude/projects/**/*.jsonl', claudeEvents(claude.flat()), range, now, 'Giới hạn gói không đọc được từ máy, xem trên claude.ai. UTC days.'),
-    usageCard('gemini', '~/.gemini/tmp/**/session-*.json', gemini.flatMap(rows => rows.flatMap(geminiEvents)), range, now),
+    usageCard('agy', 'turbo-android session JSONL', [], range, now, 'Token từ lịch sử phiên Turbo Android; không có % hạn mức gói. UTC days.'),
     usageCard('opencode', '~/.local/share/opencode/storage/message/**/*.json', opencode.flat().filter(row => row.role === 'assistant' && row.tokens).map(row => ({ date: row.time?.created, model: row.modelID, tokens: row.tokens, cost: row.cost })), range, now, 'Local JSON session storage only; SQLite-only installations may have no data. UTC days.')
   ];
   if (!opencode.flat().some(row => row.role === 'assistant' && row.tokens)) {
@@ -142,7 +150,7 @@ export async function turboUsage(sessionsDir, range, now) {
   const files = await logs(sessionsDir, name => name.endsWith('.jsonl')), grouped = new Map();
   for (const rows of files) {
     const meta = rows.find(row => row._meta);
-    if (!['claude', 'codex', 'gemini', 'opencode'].includes(meta?.agent)) continue;
+    if (!['claude', 'codex', 'agy', 'opencode'].includes(meta?.agent)) continue;
     if (!grouped.has(meta.agent)) grouped.set(meta.agent, []);
     for (const row of rows) if (row.type === 'result') grouped.get(meta.agent).push({ date: row.ts, model: meta.model, tokens: row, cost: row.costUsd, turns: row.numTurns ?? 1 });
   }

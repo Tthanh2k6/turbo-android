@@ -172,6 +172,16 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
             card.limitsCapturedAt = snap.capturedAt;
             card.note = `Hạn mức gói lấy từ rate_limit_event của Claude Code lúc ${snap.capturedAt}. Token: ~/.claude/projects. UTC days.`;
           }
+          const agyOwn = own.find(c => c.id === 'turbo-android:agy');
+          if (agyOwn) for (const card of agents) if (card.id === 'agy') {
+            Object.assign(card, {
+              tokens: agyOwn.tokens,
+              turns: agyOwn.turns,
+              byDay: agyOwn.byDay,
+              byModel: agyOwn.byModel,
+              ...(agyOwn.costUsd !== undefined ? { costUsd: agyOwn.costUsd } : {})
+            });
+          }
           return { generatedAt, agents: [...agents, ...own] };
         });
         entry = { promise, expires: Date.now() + 60000 }; cache.set(range, entry);

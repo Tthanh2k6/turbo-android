@@ -169,7 +169,7 @@ fun SkillsScreen(
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "~/.claude/skills · ~/.codex/skills · ~/.turbo-android/skills",
+                    text = "~/.claude/skills · ~/.codex/skills · ~/.gemini/antigravity-cli · ~/.turbo-android/skills",
                     color = TextMuted,
                     fontSize = 12.sp,
                     fontFamily = FontFamily.Monospace,
@@ -269,7 +269,7 @@ fun SkillsScreen(
                     modifier = Modifier.horizontalScroll(rememberScrollState()),
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                 ) {
-                    val filters = listOf("all" to "Tất cả", "claude" to "Claude", "codex" to "Codex", "turbo" to "Turbo")
+                    val filters = listOf("all" to "Tất cả", "claude" to "Claude", "codex" to "Codex", "agy" to "Antigravity", "turbo" to "Turbo")
                     filters.forEach { (id, label) ->
                         val active = filterAgent == id
                         Box(
@@ -450,23 +450,40 @@ private fun SkillCard(
                 )
             }
             Spacer(Modifier.width(10.dp))
-            AppSwitch(
-                checked = skill.enabled,
-                onCheckedChange = onToggleEnabled,
-            )
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = DangerRed.copy(alpha = 0.12f),
-                        borderColor = DangerRed.copy(alpha = 0.35f),
+            if (skill.readOnly) {
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(CodeSurface)
+                        .border(1.dp, Hairline, RoundedCornerShape(6.dp))
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                ) {
+                    Text(
+                        text = "Chỉ đọc",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
                     )
-                    .clickable(onClick = onDelete),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.TRASH, DangerRed, size = 15.dp)
+                }
+            } else {
+                AppSwitch(
+                    checked = skill.enabled,
+                    onCheckedChange = onToggleEnabled,
+                )
+                Spacer(Modifier.width(8.dp))
+                Box(
+                    modifier = Modifier
+                        .size(34.dp)
+                        .surfaceCard(
+                            radius = 9.dp,
+                            bg = DangerRed.copy(alpha = 0.12f),
+                            borderColor = DangerRed.copy(alpha = 0.35f),
+                        )
+                        .clickable(onClick = onDelete),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LineIcon(Ic.TRASH, DangerRed, size = 15.dp)
+                }
             }
         }
 
