@@ -237,6 +237,28 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(12.dp))
 
+                // Bảng màu (theme) phổ biến: Catppuccin, Tokyo Night, Nord, Rosé Pine, Gruvbox...
+                Text(
+                    text = "Bảng màu",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                Spacer(Modifier.height(8.dp))
+                ThemeFamilyPicker(
+                    selectedId = themeSettings.paletteId,
+                    showDark = themeSettings.themeMode != "light",
+                    onSelect = { id ->
+                        val accent = when {
+                            id != "turbo" -> "theme"
+                            themeSettings.accentId == "theme" -> "amber"
+                            else -> themeSettings.accentId
+                        }
+                        onUpdateThemeSettings(themeSettings.copy(paletteId = id, accentId = accent))
+                    },
+                )
+                Spacer(Modifier.height(14.dp))
+
                 // Chế độ màu: Tối / Sáng / Theo hệ thống
                 Text(
                     text = "Chế độ nền",
@@ -284,7 +306,7 @@ fun SettingsScreen(
 
                 // Màu nhấn (Accent colour - 6 swatches)
                 Text(
-                    text = "Màu nhấn chủ đạo (6 bảng màu)",
+                    text = "Màu nhấn (theo theme hoặc chọn riêng)",
                     color = TextSecondary,
                     fontSize = 13.sp,
                     fontWeight = FontWeight.Medium,
@@ -1044,5 +1066,81 @@ private fun VersionInfoRow(label: String, value: String) {
             fontFamily = FontFamily.Monospace,
             fontWeight = FontWeight.SemiBold,
         )
+    }
+}
+
+private data class ThemeChoice(val id: String, val label: String, val description: String, val dark: AppPalette, val light: AppPalette)
+
+@Composable
+private fun ThemeFamilyPicker(selectedId: String, showDark: Boolean, onSelect: (String) -> Unit) {
+    val choices = remember {
+        listOf(
+            ThemeChoice(
+                "turbo", "Turbo (mặc định)", "Obsidian / Daylight · cam Claude",
+                buildPalette(isDark = true, accent = Color(0xFFE57C48)),
+                buildPalette(isDark = false, accent = Color(0xFFE57C48)),
+            ),
+        ) + ThemeFamilies.map { ThemeChoice(it.id, it.label, it.description, it.dark, it.light) }
+    }
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        choices.chunked(4).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
+                row.forEach { choice ->
+                    val p = if (showDark) choice.dark else choice.light
+                    val selected = choice.id == selectedId
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .border(
+                                width = if (selected) 2.dp else 1.dp,
+                                color = if (selected) ClaudeAmber else Hairline,
+                                shape = RoundedCornerShape(12.dp),
+                            )
+                            .clickable { onSelect(choice.id) }
+                            .padding(8.dp),
+                    ) {
+                        // Mini preview: background, a card, the accent bar and status dots
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(64.dp)
+                                .clip(RoundedCornerShape(8.dp))
+                                .background(p.bg)
+                                .padding(8.dp),
+                            verticalArrangement = Arrangement.spacedBy(5.dp),
+                        ) {
+                            Box(Modifier.fillMaxWidth(0.55f).height(7.dp).clip(RoundedCornerShape(4.dp)).background(p.textPrimary))
+                            Box(Modifier.fillMaxWidth(0.8f).height(5.dp).clip(RoundedCornerShape(3.dp)).background(p.textMuted))
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.width(26.dp).height(9.dp).clip(RoundedCornerShape(4.dp)).background(p.accent))
+                                Box(Modifier.size(9.dp).clip(CircleShape).background(p.statusGreen))
+                                Box(Modifier.size(9.dp).clip(CircleShape).background(p.statusAmber))
+                                Box(Modifier.size(9.dp).clip(CircleShape).background(p.dangerRed))
+                                Spacer(Modifier.weight(1f))
+                                Box(Modifier.width(22.dp).height(12.dp).clip(RoundedCornerShape(4.dp)).background(p.cardSurface))
+                            }
+                        }
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = choice.label,
+                            color = if (selected) ClaudeAmber else TextPrimary,
+                            fontSize = 12.5.sp,
+                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = choice.description,
+                            color = TextMuted,
+                            fontSize = 10.5.sp,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+                repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
+            }
+        }
     }
 }

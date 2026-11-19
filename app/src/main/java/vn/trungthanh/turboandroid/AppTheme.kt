@@ -49,6 +49,7 @@ data class AccentSwatch(
 )
 
 val AccentSwatches = listOf(
+    AccentSwatch("theme", "Theo theme", Color(0xFF9CA3AF)),
     AccentSwatch("amber", "Đồng Claude", Color(0xFFE57C48)),
     AccentSwatch("emerald", "Lục bảo Codex", Color(0xFF34D399)),
     AccentSwatch("blue", "Lam Gemini", Color(0xFF60A5FA)),
@@ -66,6 +67,7 @@ data class AppThemeSettings(
     val accentId: String = "amber",
     val fontScalePercent: Int = 100, // 90..130
     val compactDensity: Boolean = false,
+    val paletteId: String = "turbo", // "turbo" or a ThemeFamilies id
 )
 
 data class AppPalette(
@@ -123,12 +125,65 @@ fun buildPalette(isDark: Boolean, accent: Color): AppPalette {
     }
 }
 
+/** A colour theme family with a dark and a light variant (official palettes, mapped onto the app tokens). */
+data class ThemeFamily(
+    val id: String,
+    val label: String,
+    val description: String,
+    val dark: AppPalette,
+    val light: AppPalette,
+)
+
+val ThemeFamilies: List<ThemeFamily> = listOf(
+    ThemeFamily("catppuccin", "Catppuccin", "Mocha / Latte · pastel dịu, ít chói",
+        dark = AppPalette(isDark = true, bg = Color(0xFF1E1E2E), panelBg = Color(0xFF181825), cardSurface = Color(0xFF313244), elevatedSurface = Color(0xFF45475A), codeSurface = Color(0xFF11111B), hairline = Color(0xFF45475A), accent = Color(0xFFCBA6F7), textPrimary = Color(0xFFCDD6F4), textSecondary = Color(0xFFBAC2DE), textMuted = Color(0xFF7F849C), statusGreen = Color(0xFFA6E3A1), statusAmber = Color(0xFFF9E2AF), dangerRed = Color(0xFFF38BA8)),
+        light = AppPalette(isDark = false, bg = Color(0xFFEFF1F5), panelBg = Color(0xFFE6E9EF), cardSurface = Color(0xFFFFFFFF), elevatedSurface = Color(0xFFDCE0E8), codeSurface = Color(0xFFE6E9EF), hairline = Color(0xFFCCD0DA), accent = Color(0xFF8839EF), textPrimary = Color(0xFF4C4F69), textSecondary = Color(0xFF5C5F77), textMuted = Color(0xFF8C8FA1), statusGreen = Color(0xFF40A02B), statusAmber = Color(0xFFDF8E1D), dangerRed = Color(0xFFD20F39))),
+    ThemeFamily("tokyo-night", "Tokyo Night", "Night / Day · nền xanh đêm, neon dịu",
+        dark = AppPalette(isDark = true, bg = Color(0xFF1A1B26), panelBg = Color(0xFF16161E), cardSurface = Color(0xFF1F2335), elevatedSurface = Color(0xFF292E42), codeSurface = Color(0xFF16161E), hairline = Color(0xFF292E42), accent = Color(0xFF7AA2F7), textPrimary = Color(0xFFC0CAF5), textSecondary = Color(0xFFA9B1D6), textMuted = Color(0xFF565F89), statusGreen = Color(0xFF9ECE6A), statusAmber = Color(0xFFE0AF68), dangerRed = Color(0xFFF7768E)),
+        light = AppPalette(isDark = false, bg = Color(0xFFE1E2E7), panelBg = Color(0xFFD0D5E3), cardSurface = Color(0xFFECEEF3), elevatedSurface = Color(0xFFC4C8DA), codeSurface = Color(0xFFD0D5E3), hairline = Color(0xFFC4C8DA), accent = Color(0xFF2E7DE9), textPrimary = Color(0xFF3760BF), textSecondary = Color(0xFF6172B0), textMuted = Color(0xFF848CB5), statusGreen = Color(0xFF587539), statusAmber = Color(0xFF8C6C3E), dangerRed = Color(0xFFF52A65))),
+    ThemeFamily("nord", "Nord", "Polar Night / Snow Storm · xanh băng, tối giản",
+        dark = AppPalette(isDark = true, bg = Color(0xFF2E3440), panelBg = Color(0xFF292E39), cardSurface = Color(0xFF3B4252), elevatedSurface = Color(0xFF434C5E), codeSurface = Color(0xFF272B34), hairline = Color(0xFF434C5E), accent = Color(0xFF88C0D0), textPrimary = Color(0xFFECEFF4), textSecondary = Color(0xFFD8DEE9), textMuted = Color(0xFF7B88A1), statusGreen = Color(0xFFA3BE8C), statusAmber = Color(0xFFEBCB8B), dangerRed = Color(0xFFBF616A)),
+        light = AppPalette(isDark = false, bg = Color(0xFFECEFF4), panelBg = Color(0xFFE5E9F0), cardSurface = Color(0xFFF8F9FB), elevatedSurface = Color(0xFFD8DEE9), codeSurface = Color(0xFFE5E9F0), hairline = Color(0xFFD8DEE9), accent = Color(0xFF5E81AC), textPrimary = Color(0xFF2E3440), textSecondary = Color(0xFF3B4252), textMuted = Color(0xFF7B88A1), statusGreen = Color(0xFF6F9A5B), statusAmber = Color(0xFFD08770), dangerRed = Color(0xFFBF616A))),
+    ThemeFamily("rose-pine", "Rosé Pine", "Main / Dawn · ấm, độ bão hoà thấp",
+        dark = AppPalette(isDark = true, bg = Color(0xFF191724), panelBg = Color(0xFF1F1D2E), cardSurface = Color(0xFF26233A), elevatedSurface = Color(0xFF403D52), codeSurface = Color(0xFF1F1D2E), hairline = Color(0xFF403D52), accent = Color(0xFFC4A7E7), textPrimary = Color(0xFFE0DEF4), textSecondary = Color(0xFF908CAA), textMuted = Color(0xFF6E6A86), statusGreen = Color(0xFF9CCFD8), statusAmber = Color(0xFFF6C177), dangerRed = Color(0xFFEB6F92)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFAF4ED), panelBg = Color(0xFFFFFAF3), cardSurface = Color(0xFFFFFAF3), elevatedSurface = Color(0xFFDFDAD9), codeSurface = Color(0xFFF2E9E1), hairline = Color(0xFFDFDAD9), accent = Color(0xFF907AA9), textPrimary = Color(0xFF575279), textSecondary = Color(0xFF797593), textMuted = Color(0xFF9893A5), statusGreen = Color(0xFF56949F), statusAmber = Color(0xFFEA9D34), dangerRed = Color(0xFFB4637A))),
+    ThemeFamily("gruvbox", "Gruvbox", "Dark / Light · tông đất cổ điển, dịu mắt khi làm lâu",
+        dark = AppPalette(isDark = true, bg = Color(0xFF282828), panelBg = Color(0xFF1D2021), cardSurface = Color(0xFF32302F), elevatedSurface = Color(0xFF3C3836), codeSurface = Color(0xFF1D2021), hairline = Color(0xFF504945), accent = Color(0xFFFE8019), textPrimary = Color(0xFFEBDBB2), textSecondary = Color(0xFFD5C4A1), textMuted = Color(0xFF928374), statusGreen = Color(0xFFB8BB26), statusAmber = Color(0xFFFABD2F), dangerRed = Color(0xFFFB4934)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFBF1C7), panelBg = Color(0xFFF2E5BC), cardSurface = Color(0xFFF9F5D7), elevatedSurface = Color(0xFFEBDBB2), codeSurface = Color(0xFFF2E5BC), hairline = Color(0xFFD5C4A1), accent = Color(0xFFAF3A03), textPrimary = Color(0xFF3C3836), textSecondary = Color(0xFF504945), textMuted = Color(0xFF928374), statusGreen = Color(0xFF79740E), statusAmber = Color(0xFFB57614), dangerRed = Color(0xFF9D0006))),
+    ThemeFamily("everforest", "Everforest", "Dark / Light · xanh rêu tự nhiên, hợp phòng tối",
+        dark = AppPalette(isDark = true, bg = Color(0xFF2D353B), panelBg = Color(0xFF232A2E), cardSurface = Color(0xFF343F44), elevatedSurface = Color(0xFF3D484D), codeSurface = Color(0xFF232A2E), hairline = Color(0xFF475258), accent = Color(0xFFA7C080), textPrimary = Color(0xFFD3C6AA), textSecondary = Color(0xFFB8AE96), textMuted = Color(0xFF859289), statusGreen = Color(0xFFA7C080), statusAmber = Color(0xFFDBBC7F), dangerRed = Color(0xFFE67E80)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFDF6E3), panelBg = Color(0xFFF4F0D9), cardSurface = Color(0xFFFFFBEF), elevatedSurface = Color(0xFFEFEBD4), codeSurface = Color(0xFFF4F0D9), hairline = Color(0xFFE6E2CC), accent = Color(0xFF8DA101), textPrimary = Color(0xFF5C6A72), textSecondary = Color(0xFF708089), textMuted = Color(0xFF939F91), statusGreen = Color(0xFF8DA101), statusAmber = Color(0xFFDFA000), dangerRed = Color(0xFFF85552))),
+    ThemeFamily("solarized", "Solarized", "Dark / Light · tương phản được cân chỉnh khoa học",
+        dark = AppPalette(isDark = true, bg = Color(0xFF002B36), panelBg = Color(0xFF00212B), cardSurface = Color(0xFF073642), elevatedSurface = Color(0xFF0A4554), codeSurface = Color(0xFF00212B), hairline = Color(0xFF0D4A58), accent = Color(0xFF268BD2), textPrimary = Color(0xFF93A1A1), textSecondary = Color(0xFF839496), textMuted = Color(0xFF586E75), statusGreen = Color(0xFF859900), statusAmber = Color(0xFFB58900), dangerRed = Color(0xFFDC322F)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFDF6E3), panelBg = Color(0xFFEEE8D5), cardSurface = Color(0xFFFFFBEE), elevatedSurface = Color(0xFFEEE8D5), codeSurface = Color(0xFFEEE8D5), hairline = Color(0xFFE0DAC6), accent = Color(0xFF268BD2), textPrimary = Color(0xFF586E75), textSecondary = Color(0xFF657B83), textMuted = Color(0xFF93A1A1), statusGreen = Color(0xFF859900), statusAmber = Color(0xFFB58900), dangerRed = Color(0xFFDC322F))),
+    ThemeFamily("one-dark", "One Dark Pro", "Dark / Light · xám trung tính quen thuộc của VS Code",
+        dark = AppPalette(isDark = true, bg = Color(0xFF282C34), panelBg = Color(0xFF21252B), cardSurface = Color(0xFF2C313A), elevatedSurface = Color(0xFF333842), codeSurface = Color(0xFF21252B), hairline = Color(0xFF3E4451), accent = Color(0xFF61AFEF), textPrimary = Color(0xFFABB2BF), textSecondary = Color(0xFF9DA5B4), textMuted = Color(0xFF5C6370), statusGreen = Color(0xFF98C379), statusAmber = Color(0xFFE5C07B), dangerRed = Color(0xFFE06C75)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFAFAFA), panelBg = Color(0xFFF0F0F0), cardSurface = Color(0xFFFFFFFF), elevatedSurface = Color(0xFFE5E5E6), codeSurface = Color(0xFFF0F0F0), hairline = Color(0xFFDBDBDC), accent = Color(0xFF4078F2), textPrimary = Color(0xFF383A42), textSecondary = Color(0xFF4F525E), textMuted = Color(0xFFA0A1A7), statusGreen = Color(0xFF50A14F), statusAmber = Color(0xFFC18401), dangerRed = Color(0xFFE45649))),
+    ThemeFamily("github", "GitHub", "Dark Dimmed / Light · xám than mềm như web GitHub",
+        dark = AppPalette(isDark = true, bg = Color(0xFF22272E), panelBg = Color(0xFF1C2128), cardSurface = Color(0xFF2D333B), elevatedSurface = Color(0xFF373E47), codeSurface = Color(0xFF1C2128), hairline = Color(0xFF444C56), accent = Color(0xFF539BF5), textPrimary = Color(0xFFADBAC7), textSecondary = Color(0xFF96A0AA), textMuted = Color(0xFF768390), statusGreen = Color(0xFF57AB5A), statusAmber = Color(0xFFC69026), dangerRed = Color(0xFFE5534B)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFFFFFF), panelBg = Color(0xFFF6F8FA), cardSurface = Color(0xFFFFFFFF), elevatedSurface = Color(0xFFEAEEF2), codeSurface = Color(0xFFF6F8FA), hairline = Color(0xFFD0D7DE), accent = Color(0xFF0969DA), textPrimary = Color(0xFF1F2328), textSecondary = Color(0xFF424A53), textMuted = Color(0xFF656D76), statusGreen = Color(0xFF1A7F37), statusAmber = Color(0xFF9A6700), dangerRed = Color(0xFFCF222E))),
+    ThemeFamily("dracula", "Dracula", "Dracula / Alucard · tím đêm, chữ rõ nét",
+        dark = AppPalette(isDark = true, bg = Color(0xFF282A36), panelBg = Color(0xFF21222C), cardSurface = Color(0xFF2F3240), elevatedSurface = Color(0xFF44475A), codeSurface = Color(0xFF21222C), hairline = Color(0xFF44475A), accent = Color(0xFFBD93F9), textPrimary = Color(0xFFF8F8F2), textSecondary = Color(0xFFD6D6D0), textMuted = Color(0xFF6272A4), statusGreen = Color(0xFF50FA7B), statusAmber = Color(0xFFFFB86C), dangerRed = Color(0xFFFF5555)),
+        light = AppPalette(isDark = false, bg = Color(0xFFFFFBEB), panelBg = Color(0xFFF5F0D8), cardSurface = Color(0xFFFFFFFF), elevatedSurface = Color(0xFFDEDCCF), codeSurface = Color(0xFFF5F0D8), hairline = Color(0xFFCFCFDE), accent = Color(0xFF644AC9), textPrimary = Color(0xFF1F1F1F), textSecondary = Color(0xFF3C3C3C), textMuted = Color(0xFF635D97), statusGreen = Color(0xFF14710A), statusAmber = Color(0xFFA34D14), dangerRed = Color(0xFFCB3A2A)))
+)
+
+fun themeFamilyFor(id: String): ThemeFamily? = ThemeFamilies.firstOrNull { it.id == id }
+
+/** Palette for the chosen family ("turbo" = original Obsidian/Daylight); accentId "theme" keeps the family's own accent. */
+fun resolvePalette(paletteId: String, isDark: Boolean, accentId: String): AppPalette {
+    val family = themeFamilyFor(paletteId)
+        ?: return buildPalette(isDark = isDark, accent = if (accentId == "theme") Color(0xFFE57C48) else accentColorFor(accentId))
+    val base = if (isDark) family.dark else family.light
+    return if (accentId == "theme") base else base.copy(accent = accentColorFor(accentId))
+}
+
 object AppThemeState {
     private const val PREFS_NAME = "turbo_android_prefs"
     private const val KEY_THEME_MODE = "theme_mode"
     private const val KEY_ACCENT_ID = "accent_id"
     private const val KEY_FONT_SCALE = "font_scale_percent"
     private const val KEY_COMPACT_DENSITY = "compact_density"
+    private const val KEY_PALETTE_ID = "palette_id"
 
     var settings by mutableStateOf(AppThemeSettings())
     var palette by mutableStateOf(buildPalette(isDark = true, accent = Color(0xFFE57C48)))
@@ -143,17 +198,16 @@ object AppThemeState {
         } ?: "amber"
         val fontScale = prefs.getInt(KEY_FONT_SCALE, 100).coerceIn(90, 130)
         val compact = prefs.getBoolean(KEY_COMPACT_DENSITY, false)
+        val paletteId = prefs.getString(KEY_PALETTE_ID, "turbo")?.takeIf { it == "turbo" || themeFamilyFor(it) != null } ?: "turbo"
         val loaded = AppThemeSettings(
             themeMode = mode,
             accentId = accentId,
             fontScalePercent = fontScale,
             compactDensity = compact,
+            paletteId = paletteId,
         )
         settings = loaded
-        palette = buildPalette(
-            isDark = mode != "light",
-            accent = accentColorFor(accentId),
-        )
+        palette = resolvePalette(paletteId, isDark = mode != "light", accentId = accentId)
         return loaded
     }
 
@@ -162,6 +216,7 @@ object AppThemeState {
             themeMode = if (updated.themeMode in setOf("dark", "light", "system")) updated.themeMode else "dark",
             accentId = if (AccentSwatches.any { it.id == updated.accentId }) updated.accentId else "amber",
             fontScalePercent = updated.fontScalePercent.coerceIn(90, 130),
+            paletteId = if (updated.paletteId == "turbo" || themeFamilyFor(updated.paletteId) != null) updated.paletteId else "turbo",
         )
         settings = clean
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
@@ -169,6 +224,7 @@ object AppThemeState {
             .putString(KEY_ACCENT_ID, clean.accentId)
             .putInt(KEY_FONT_SCALE, clean.fontScalePercent)
             .putBoolean(KEY_COMPACT_DENSITY, clean.compactDensity)
+            .putString(KEY_PALETTE_ID, clean.paletteId)
             .apply()
     }
 }
@@ -185,8 +241,7 @@ fun AppTheme(
         "system" -> systemDark
         else -> true
     }
-    val accent = accentColorFor(settings.accentId)
-    val currentPalette = buildPalette(isDark = effectiveDark, accent = accent)
+    val currentPalette = resolvePalette(settings.paletteId, isDark = effectiveDark, accentId = settings.accentId)
 
     // Cập nhật ngay trong quá trình composition để mọi token màu đọc từ AppThemeState.palette đều đồng bộ
     AppThemeState.palette = currentPalette
