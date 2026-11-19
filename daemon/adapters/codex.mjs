@@ -89,6 +89,25 @@ export function createCodexAdapter(ctx) {
     }
     if (!st.closed) write(st, { id: msg.id, result: { decision: !st.stopped && decision === 'allow' ? 'accept' : 'decline' } });
   }
+  // Codex asks before every MCP tool call (mcpServer/elicitation/request, _meta.codex_approval_kind = "mcp_tool_call").
+  // Our android server is accepted here because the daemon's /internal/tool already applies the policy, the
+  // approval sheet for risky tools and the deny zones. Tools of any other MCP server go to the owner's approval sheet.
+  async function mcpApproval(s, st, msg) {
+    const p = msg.params || {};
+    const meta = p._meta || {};
+    if (meta.codex_approval_kind !== 'mcp_tool_call') {
+      if (!st.closed) write(st, { id: msg.id, result: { action: 'decline' } });
+      return;
+    }
+    let decision = 'allow';
+    if (p.serverName !== 'android') {
+      const tool = `mcp__${p.serverName}__${meta.tool_name}`;
+      const input = meta.tool_params || {};
+      const resolution = await ctx.requestUserApproval(s, { tool, input, summary: summarizeToolUse(tool, input), risk: 'medium' });
+      decision = resolution.decision;
+    }
+    if (!st.closed) write(st, { id: msg.id, result: { action: !st.stopped && decision === 'allow' ? 'accept' : 'decline', content: {} } });
+  }
   function complete(s, st, usage = {}, error) {
     if (st.finished || st.stopped) return;
     st.finished = true; st.busy = false;
@@ -115,7 +134,12 @@ export function createCodexAdapter(ctx) {
     if (msg.method && msg.id !== undefined) {
       if (['item/commandExecution/requestApproval', 'item/fileChange/requestApproval'].includes(method)) {
         approval(s, st, msg).catch((e) => fail(s, st, e));
-      } else write(st, { id: msg.id, error: { code: -32601, message: 'Unsupported request' } });
+      } else if (method === 'mcpServer/elicitation/request') {
+        mcpApproval(s, st, msg).catch((e) => fail(s, st, e));
+      } else {
+        console.error(`[codex] unsupported server request ${method}: ${JSON.stringify(msg.params || {}).slice(0, 800)}`);
+        write(st, { id: msg.id, error: { code: -32601, message: 'Unsupported request' } });
+      }
       return;
     }
     if (method === 'thread/started' || method === 'thread.started') remember(s, p.thread?.id || p.thread_id);
