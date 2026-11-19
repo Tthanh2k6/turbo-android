@@ -9,53 +9,73 @@ import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.vector.PathParser
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 
-// ───────────────────────────── Color Token System ─────────────────────────────
-// Calm, dark macOS-inspired hardware control cockpit with one warm copper accent.
-val ObsidianBg = Color(0xFF0B0C0E)
-val PanelBg = Color(0xFF111317)
-val CardSurface = Color(0xFF16191E)
-val ElevatedSurface = Color(0xFF1D2128)
-val CodeSurface = Color(0xFF0D0F12)
-val Hairline = Color(0xFF252932)
+// ───────────────────────────── Color Token System (Dynamic via AppThemeState) ─────────────────────────────
+val ObsidianBg: Color get() = AppThemeState.palette.bg
+val PanelBg: Color get() = AppThemeState.palette.panelBg
+val CardSurface: Color get() = AppThemeState.palette.cardSurface
+val ElevatedSurface: Color get() = AppThemeState.palette.elevatedSurface
+val CodeSurface: Color get() = AppThemeState.palette.codeSurface
+val Hairline: Color get() = AppThemeState.palette.hairline
 
-val ClaudeAmber = Color(0xFFE57C48)
+val ClaudeAmber: Color get() = AppThemeState.palette.accent
 val CodexGreen = Color(0xFF34D399)
 val GeminiBlue = Color(0xFF60A5FA)
 val OpenCodeNeutral = Color(0xFFA3ABB8)
 
-val TextPrimary = Color(0xFFF3F4F6)
-val TextSecondary = Color(0xFFC2C7D0)
-val TextMuted = Color(0xFF848B98)
+val TextPrimary: Color get() = AppThemeState.palette.textPrimary
+val TextSecondary: Color get() = AppThemeState.palette.textSecondary
+val TextMuted: Color get() = AppThemeState.palette.textMuted
 
-val StatusGreen = Color(0xFF2FD159)
-val StatusAmber = Color(0xFFFFB020)
-val DangerRed = Color(0xFFFF3B30)
+val StatusGreen: Color get() = AppThemeState.palette.statusGreen
+val StatusAmber: Color get() = AppThemeState.palette.statusAmber
+val DangerRed: Color get() = AppThemeState.palette.dangerRed
 
 val CardRadius = 14.dp
 val CardShape = RoundedCornerShape(CardRadius)
@@ -74,7 +94,7 @@ fun agentVisualFor(agentId: String): AgentVisual {
             id = "claude",
             displayName = "Claude Code",
             shortBadge = "Claude",
-            tint = ClaudeAmber,
+            tint = Color(0xFFE57C48),
             loginCommand = "claude login",
         )
         "codex" -> AgentVisual(
@@ -139,6 +159,29 @@ object Ic {
     const val EYE = "M2 12s3.6-7 10-7 10 7 10 7-3.6 7-10 7-10-7-10-7z M12 9a3 3 0 1 0 0 6 3 3 0 1 0 0-6z"
     const val BACK = "M19 12H5M11 6l-6 6 6 6"
     const val PHONE = "M7 2h10a2 2 0 0 1 2 2v16a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2z M11 19h2"
+
+    // Navigation & v2 Workspace Icons
+    const val CHAT = "M4 5h16a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H9l-5 4V7a2 2 0 0 1 2-2z"
+    const val BOT = "M12 3v3M5 8h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-8a2 2 0 0 1 2-2z M9 13v2M15 13v2M9 17h6"
+    const val PLUG = "M9 3v5M15 3v5M6 8h12v4a6 6 0 0 1-12 0V8z M12 18v3"
+    const val SPARKLES = "M12 3l2.2 5.8L20 11l-5.8 2.2L12 19l-2.2-5.8L4 11l5.8-2.2L12 3z"
+    const val PUZZLE = "M5 7h5V5a2 2 0 1 1 4 0v2h5v5h-2a2 2 0 1 0 0 4h2v5H5v-5h2a2 2 0 1 0 0-4H5V7z"
+    const val GIT_BRANCH = "M6 3v12M18 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 9a9 9 0 0 1-9 9"
+    const val FOLDER = "M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z"
+    const val FOLDER_PLUS = "M3 6a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V6z M12 10v6M9 13h6"
+    const val PIN = "M9 4h6l-1 6 3 3v2H7v-2l3-3-1-6z M12 15v6"
+    const val MORE_VERT = "M12 5v.5M12 12v.5M12 19v.5"
+    const val TRASH = "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v6M14 11v6"
+    const val EDIT = "M16 3l5 5L8 21H3v-5L16 3z"
+    const val SORT = "M4 7h10M4 12h7M4 17h4M17 6v12M14 15l3 3 3-3"
+    const val COPY = "M9 9h11v11H9z M5 15H4V4h11v1"
+    const val EXTERNAL_LINK = "M14 4h6v6M20 4l-9 9M18 14v6H4V6h6"
+    const val LOCK = "M6 11h12v9H6z M8 11V7a4 4 0 0 1 8 0v4"
+    const val GLOBE = "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"
+    const val SLIDERS = "M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M10 16v4"
+    const val ARROW_UP = "M12 19V5M6 11l6-6 6 6"
+    const val PLAY = "M7 5l12 7-12 7V5z"
+    const val USER = "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M5 20a7 7 0 0 1 14 0"
 }
 
 @Composable
@@ -149,7 +192,13 @@ fun LineIcon(
     stroke: Dp = 1.8.dp,
     fill: Boolean = false,
 ) {
-    val path = remember(d) { PathParser().parsePathString(d).toPath() }
+    val path = remember(d) {
+        try {
+            PathParser().parsePathString(d).toPath()
+        } catch (_: Exception) {
+            Path()
+        }
+    }
     Canvas(Modifier.size(size)) {
         val s = this.size.minDimension / 24f
         scale(s, s, pivot = Offset.Zero) {
@@ -268,4 +317,310 @@ fun toolVisualFor(tool: String): ToolVisual {
         "Grep", "Glob", "WebSearch", "WebFetch" -> ToolVisual(Ic.SEARCH, short.uppercase(), TextSecondary)
         else -> ToolVisual(Ic.TERMINAL, short.uppercase().take(12), ClaudeAmber)
     }
+}
+
+// ───────────────────────────── Shared UI Controls ─────────────────────────────
+
+@Composable
+fun AppSwitch(
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+) {
+    val trackColor = when {
+        !enabled -> Hairline.copy(alpha = 0.5f)
+        checked -> ClaudeAmber
+        else -> CodeSurface
+    }
+    val borderColor = when {
+        !enabled -> Hairline
+        checked -> ClaudeAmber
+        else -> Hairline
+    }
+    val thumbColor = when {
+        !enabled -> TextMuted
+        checked -> Color(0xFF0B0C0E)
+        else -> TextSecondary
+    }
+    Box(
+        modifier = modifier
+            .width(44.dp)
+            .height(25.dp)
+            .clip(CircleShape)
+            .background(trackColor)
+            .border(1.dp, borderColor, CircleShape)
+            .clickable(enabled = enabled) { onCheckedChange(!checked) }
+            .padding(horizontal = 3.dp),
+        contentAlignment = if (checked) Alignment.CenterEnd else Alignment.CenterStart,
+    ) {
+        Box(
+            modifier = Modifier
+                .size(19.dp)
+                .clip(CircleShape)
+                .background(thumbColor),
+        )
+    }
+}
+
+@Composable
+fun AgentTagChip(
+    agentId: String,
+    selected: Boolean = true,
+    onClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
+) {
+    val vis = agentVisualFor(agentId)
+    val bg = if (selected) vis.tint.copy(alpha = 0.16f) else CodeSurface
+    val border = if (selected) vis.tint.copy(alpha = 0.45f) else Hairline
+    val fg = if (selected) vis.tint else TextMuted
+
+    Row(
+        modifier = modifier
+            .clip(RoundedCornerShape(6.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(6.dp))
+            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .padding(horizontal = 7.dp, vertical = 3.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StatusDot(fg, size = 5.dp)
+        Spacer(Modifier.width(5.dp))
+        Text(
+            text = vis.shortBadge,
+            color = fg,
+            fontSize = 11.sp,
+            fontWeight = FontWeight.SemiBold,
+        )
+    }
+}
+
+@Composable
+fun ConfirmActionDialog(
+    title: String,
+    message: String,
+    confirmLabel: String = "Xoá",
+    isDanger: Boolean = true,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val accent = if (isDanger) DangerRed else ClaudeAmber
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .padding(20.dp),
+        ) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                IconTile(
+                    d = if (isDanger) Ic.TRASH else Ic.SHIELD_ALERT,
+                    color = accent,
+                    boxSize = 36.dp,
+                    radius = 10.dp,
+                    iconSize = 18.dp,
+                )
+                Spacer(Modifier.width(12.dp))
+                Text(
+                    text = title,
+                    color = TextPrimary,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier = Modifier.weight(1f),
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Text(
+                text = message,
+                color = TextSecondary,
+                fontSize = 13.sp,
+                lineHeight = 19.sp,
+            )
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .surfaceCard(radius = 11.dp, bg = CardSurface)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Huỷ",
+                        color = TextSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(accent)
+                        .clickable {
+                            onConfirm()
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = confirmLabel,
+                        color = if (isDanger) Color.White else Color(0xFF0B0C0E),
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun TextPromptDialog(
+    title: String,
+    subtitle: String = "",
+    initialValue: String = "",
+    placeholder: String = "",
+    confirmLabel: String = "Lưu",
+    monospace: Boolean = false,
+    onConfirm: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var text by rememberSaveable(initialValue) { mutableStateOf(initialValue) }
+    Dialog(onDismissRequest = onDismiss) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .padding(20.dp),
+        ) {
+            Text(
+                text = title,
+                color = TextPrimary,
+                fontSize = 16.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            if (subtitle.isNotEmpty()) {
+                Spacer(Modifier.height(4.dp))
+                Text(
+                    text = subtitle,
+                    color = TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(46.dp)
+                    .surfaceCard(radius = 11.dp, bg = CodeSurface)
+                    .padding(horizontal = 14.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (text.isEmpty() && placeholder.isNotEmpty()) {
+                    Text(
+                        text = placeholder,
+                        color = TextMuted,
+                        fontSize = 13.sp,
+                        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                    )
+                }
+                BasicTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    singleLine = true,
+                    textStyle = TextStyle(
+                        color = TextPrimary,
+                        fontSize = 14.sp,
+                        fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                    ),
+                    cursorBrush = SolidColor(ClaudeAmber),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+            Spacer(Modifier.height(18.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .surfaceCard(radius = 11.dp, bg = CardSurface)
+                        .clickable(onClick = onDismiss),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Huỷ",
+                        color = TextSecondary,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+                val canSave = text.trim().isNotEmpty()
+                Box(
+                    modifier = Modifier
+                        .weight(1f)
+                        .height(42.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(if (canSave) ClaudeAmber else CardSurface)
+                        .clickable(enabled = canSave) {
+                            onConfirm(text.trim())
+                        },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = confirmLabel,
+                        color = if (canSave) Color(0xFF0B0C0E) else TextMuted,
+                        fontSize = 14.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+fun formatRelativeAge(isoTimestamp: String): String {
+    val raw = isoTimestamp.trim()
+    if (raw.isEmpty()) return ""
+    // Nếu chuỗi đã là nhãn ngắn như "8h", "2d" hoặc "HH:mm:ss" thì xử lý thông minh
+    if (raw.length <= 4) return raw
+    if (raw.matches(Regex("\\d{2}:\\d{2}(:\\d{2})?"))) return "vừa xong"
+
+    val millis = parseIsoMillis(raw) ?: return ""
+    val diffSec = ((System.currentTimeMillis() - millis) / 1000L).coerceAtLeast(0L)
+    return when {
+        diffSec < 60L -> "1m"
+        diffSec < 3600L -> "${diffSec / 60L}m"
+        diffSec < 86400L * 2 -> "${diffSec / 3600L}h"
+        diffSec < 86400L * 60 -> "${diffSec / 86400L}d"
+        else -> "${diffSec / (86400L * 30)}mo"
+    }
+}
+
+fun parseIsoMillis(raw: String): Long? {
+    val patterns = listOf(
+        "yyyy-MM-dd'T'HH:mm:ss.SSS'Z'",
+        "yyyy-MM-dd'T'HH:mm:ss'Z'",
+        "yyyy-MM-dd'T'HH:mm:ssXXX",
+        "yyyy-MM-dd HH:mm:ss",
+    )
+    for (p in patterns) {
+        try {
+            val sdf = SimpleDateFormat(p, Locale.US)
+            if (p.endsWith("'Z'")) {
+                sdf.timeZone = TimeZone.getTimeZone("UTC")
+            }
+            val d = sdf.parse(raw)
+            if (d != null) return d.time
+        } catch (_: Exception) {
+        }
+    }
+    return raw.toLongOrNull()
 }

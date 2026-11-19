@@ -17,11 +17,8 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.imePadding
-import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
@@ -55,8 +52,6 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
-import androidx.compose.ui.text.input.PasswordVisualTransformation
-import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -70,20 +65,28 @@ private val DEMO_PROMPTS = listOf(
     "Liệt kê các ứng dụng bên thứ ba đã cài trên máy",
 )
 
-// ───────────────────────────── 01 — Màn hình Chat chính ─────────────────────────────
+// ───────────────────────────── 01 — Màn hình Chat & Dự án chính ─────────────────────────────
 
 @Composable
 fun ChatWorkspaceScreen(
-    sessions: List<SessionSummary>,
+    daemonUrl: String,
+    daemonToken: String,
+    projects: List<ProjectItem>,
     activeSessionId: String?,
     activeSessionTitle: String,
+    activeSessionCwd: String,
     activeSessionAgentId: String,
+    activeSessionModel: String,
+    selectedProjectPath: String,
     selectedAgentId: String,
     sessionState: String,
     sessionStatusDetail: String,
     timeline: List<TimelineItem>,
     listState: LazyListState,
     agents: List<AgentInfo>,
+    agentDetails: List<AgentDetail>,
+    searchResults: List<SessionSummary>?,
+    searchingContent: Boolean,
     sseConnected: Boolean,
     sseReconnecting: Boolean,
     healthOk: Boolean,
@@ -91,17 +94,27 @@ fun ChatWorkspaceScreen(
     screenFull: ImageBitmap?,
     screenLoading: Boolean,
     screenUpdatedLabel: String,
-    onSelectSession: (String) -> Unit,
+    onSelectSession: (SessionSummary) -> Unit,
+    onSelectProjectPath: (String) -> Unit,
     onSelectAgent: (String) -> Unit,
-    onCreateSession: () -> Unit,
+    onCreateSession: (cwd: String, agentId: String, model: String) -> Unit,
+    onAddProject: (String) -> Unit,
+    onTogglePinProject: (ProjectItem) -> Unit,
+    onRemoveProject: (ProjectItem) -> Unit,
+    onRenameSession: (SessionSummary, String) -> Unit,
+    onTogglePinSession: (SessionSummary) -> Unit,
+    onDeleteSession: (SessionSummary) -> Unit,
+    onSearchContent: (String) -> Unit,
+    onClearSearchContent: () -> Unit,
     onSendMessage: (String) -> Unit,
     onStopSession: () -> Unit,
     onRefreshScreen: (Boolean) -> Unit,
+    onOpenAgentsPage: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     var draftText by rememberSaveable { mutableStateOf("") }
     var showDrawer by rememberSaveable { mutableStateOf(false) }
-    var showAgentPicker by rememberSaveable { mutableStateOf(false) }
+    var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
     var thumbMinimized by rememberSaveable { mutableStateOf(false) }
 
@@ -116,23 +129,34 @@ fun ChatWorkspaceScreen(
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(ObsidianBg)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
+            .background(ObsidianBg),
     ) {
-        val isWideTablet = maxWidth >= 680.dp
+        val isWideTablet = maxWidth >= 660.dp
 
         Row(Modifier.fillMaxSize()) {
             if (isWideTablet) {
-                SessionSidebar(
-                    sessions = sessions,
+                ProjectsSidebar(
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    projects = projects,
                     activeSessionId = activeSessionId,
+                    activeSessionState = sessionState,
+                    selectedProjectPath = selectedProjectPath,
                     selectedAgentId = selectedAgentId,
-                    sessionState = sessionState,
+                    agentDetails = agentDetails,
+                    searchResults = searchResults,
+                    searchingContent = searchingContent,
                     onSelectSession = onSelectSession,
+                    onSelectProjectPath = onSelectProjectPath,
                     onCreateSession = onCreateSession,
-                    onOpenSettings = onOpenSettings,
+                    onAddProject = onAddProject,
+                    onTogglePinProject = onTogglePinProject,
+                    onRemoveProject = onRemoveProject,
+                    onRenameSession = onRenameSession,
+                    onTogglePinSession = onTogglePinSession,
+                    onDeleteSession = onDeleteSession,
+                    onSearchContent = onSearchContent,
+                    onClearSearchContent = onClearSearchContent,
                     modifier = Modifier.width(268.dp).fillMaxHeight(),
                 )
                 VDivider()
@@ -142,7 +166,9 @@ fun ChatWorkspaceScreen(
                 ChatTopBar(
                     showMenuButton = !isWideTablet,
                     activeSessionTitle = activeSessionTitle,
+                    activeSessionCwd = activeSessionCwd,
                     activeSessionAgentId = activeSessionAgentId,
+                    activeSessionModel = activeSessionModel,
                     sessionState = sessionState,
                     sessionStatusDetail = sessionStatusDetail,
                     sseConnected = sseConnected,
@@ -150,7 +176,7 @@ fun ChatWorkspaceScreen(
                     healthOk = healthOk,
                     agents = agents,
                     onToggleDrawer = { showDrawer = !showDrawer },
-                    onOpenAgentPicker = { showAgentPicker = true },
+                    onOpenNewSessionDialog = { showNewSessionDialog = true },
                     onOpenSettings = onOpenSettings,
                 )
                 HDivider()
@@ -163,6 +189,7 @@ fun ChatWorkspaceScreen(
                     AgentLoginHintBanner(
                         agent = unauthAgentForHint,
                         isForNextSession = !unauthAgentForHint.id.equals(activeSessionAgentId, ignoreCase = true),
+                        onOpenAgentsPage = onOpenAgentsPage,
                     )
                 }
 
@@ -171,7 +198,8 @@ fun ChatWorkspaceScreen(
                     if (timeline.isEmpty()) {
                         EmptyChatCockpit(
                             agentName = agents.firstOrNull { it.id.equals(activeSessionAgentId, ignoreCase = true) }?.name
-                                ?: "Claude Code",
+                                ?: agentVisualFor(activeSessionAgentId).displayName,
+                            cwd = activeSessionCwd,
                             onQuickPrompt = { prompt ->
                                 draftText = prompt
                             },
@@ -244,7 +272,7 @@ fun ChatWorkspaceScreen(
             }
         }
 
-        // Ngăn kéo danh sách phiên trên màn hình hẹp hoặc chia đôi màn hình
+        // Ngăn kéo danh sách dự án & phiên trên màn hình hẹp hoặc chia đôi màn hình
         if (!isWideTablet && showDrawer) {
             Box(
                 modifier = Modifier
@@ -254,27 +282,38 @@ fun ChatWorkspaceScreen(
             ) {
                 Row(
                     modifier = Modifier
-                        .width(288.dp)
+                        .width(292.dp)
                         .fillMaxHeight()
                         .clickable(enabled = false) {},
                 ) {
-                    SessionSidebar(
-                        sessions = sessions,
+                    ProjectsSidebar(
+                        daemonUrl = daemonUrl,
+                        daemonToken = daemonToken,
+                        projects = projects,
                         activeSessionId = activeSessionId,
+                        activeSessionState = sessionState,
+                        selectedProjectPath = selectedProjectPath,
                         selectedAgentId = selectedAgentId,
-                        sessionState = sessionState,
-                        onSelectSession = { id ->
+                        agentDetails = agentDetails,
+                        searchResults = searchResults,
+                        searchingContent = searchingContent,
+                        onSelectSession = { s ->
                             showDrawer = false
-                            onSelectSession(id)
+                            onSelectSession(s)
                         },
-                        onCreateSession = {
+                        onSelectProjectPath = onSelectProjectPath,
+                        onCreateSession = { cwd, ag, model ->
                             showDrawer = false
-                            onCreateSession()
+                            onCreateSession(cwd, ag, model)
                         },
-                        onOpenSettings = {
-                            showDrawer = false
-                            onOpenSettings()
-                        },
+                        onAddProject = onAddProject,
+                        onTogglePinProject = onTogglePinProject,
+                        onRemoveProject = onRemoveProject,
+                        onRenameSession = onRenameSession,
+                        onTogglePinSession = onTogglePinSession,
+                        onDeleteSession = onDeleteSession,
+                        onSearchContent = onSearchContent,
+                        onClearSearchContent = onClearSearchContent,
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                     VDivider()
@@ -283,16 +322,20 @@ fun ChatWorkspaceScreen(
         }
     }
 
-    if (showAgentPicker) {
-        AgentPickerDialog(
-            agents = agents,
-            selectedAgentId = selectedAgentId,
-            activeSessionAgentId = activeSessionAgentId,
-            onSelectAgent = { pickedId ->
-                onSelectAgent(pickedId)
-                showAgentPicker = false
+    if (showNewSessionDialog) {
+        NewSessionDialog(
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            initialProjectPath = activeSessionCwd.ifEmpty { selectedProjectPath },
+            projects = projects,
+            initialAgentId = selectedAgentId,
+            agentDetails = agentDetails,
+            onConfirm = { cwd, ag, model ->
+                showNewSessionDialog = false
+                onSelectAgent(ag)
+                onCreateSession(cwd, ag, model)
             },
-            onDismiss = { showAgentPicker = false },
+            onDismiss = { showNewSessionDialog = false },
         )
     }
 
@@ -308,216 +351,12 @@ fun ChatWorkspaceScreen(
 }
 
 @Composable
-private fun AgentBadge(
-    agentId: String,
-    modifier: Modifier = Modifier,
-) {
-    val vis = agentVisualFor(agentId)
-    Box(
-        modifier = modifier
-            .clip(RoundedCornerShape(5.dp))
-            .background(vis.tint.copy(alpha = 0.15f))
-            .border(1.dp, vis.tint.copy(alpha = 0.38f), RoundedCornerShape(5.dp))
-            .padding(horizontal = 6.dp, vertical = 2.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Text(
-            text = vis.shortBadge,
-            color = vis.tint,
-            fontSize = 10.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.2.sp,
-        )
-    }
-}
-
-@Composable
-private fun SessionSidebar(
-    sessions: List<SessionSummary>,
-    activeSessionId: String?,
-    selectedAgentId: String,
-    sessionState: String,
-    onSelectSession: (String) -> Unit,
-    onCreateSession: () -> Unit,
-    onOpenSettings: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    val selectedVis = agentVisualFor(selectedAgentId)
-
-    Column(
-        modifier = modifier
-            .background(PanelBg)
-            .padding(horizontal = 14.dp, vertical = 14.dp),
-    ) {
-        // Brand header
-        Row(
-            modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconTile(
-                d = Ic.TERMINAL,
-                color = ClaudeAmber,
-                boxSize = 36.dp,
-                radius = 10.dp,
-                iconSize = 18.dp,
-                alpha = 0.16f,
-            )
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Turbo Android",
-                    color = TextPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = (-0.2).sp,
-                )
-                Text(
-                    text = "Debian 13 · Root Studio",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        // Nút "Phiên mới" (tạo với agent đang chọn)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp)
-                .clip(CardShape)
-                .background(ClaudeAmber)
-                .clickable(onClick = onCreateSession)
-                .padding(horizontal = 14.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 16.dp, stroke = 2.2.dp)
-            Spacer(Modifier.width(8.dp))
-            Text(
-                text = "Phiên mới",
-                color = Color(0xFF0B0C0E),
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xFF0B0C0E).copy(alpha = 0.18f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = selectedVis.shortBadge,
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-
-        Spacer(Modifier.height(16.dp))
-        Text(
-            text = "DANH SÁCH PHIÊN (${sessions.size})",
-            color = TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.SemiBold,
-            letterSpacing = 0.6.sp,
-            modifier = Modifier.padding(horizontal = 6.dp),
-        )
-        Spacer(Modifier.height(8.dp))
-
-        LazyColumn(
-            modifier = Modifier.weight(1f).fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            items(sessions, key = { it.id }) { session ->
-                val isSelected = session.id == activeSessionId
-                val effectiveState = if (isSelected) sessionState else session.state
-                val sessionVis = agentVisualFor(session.agent)
-                val stateColor = when (effectiveState) {
-                    "running", "stopping" -> sessionVis.tint
-                    "error" -> DangerRed
-                    else -> StatusGreen
-                }
-                val bg = if (isSelected) ElevatedSurface else Color.Transparent
-                val border = if (isSelected) sessionVis.tint.copy(alpha = 0.45f) else Color.Transparent
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(CardShape)
-                        .background(bg)
-                        .border(1.dp, border, CardShape)
-                        .clickable { onSelectSession(session.id) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                ) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        if (effectiveState == "running" || effectiveState == "stopping") {
-                            SpinningRing(color = sessionVis.tint, size = 10.dp, stroke = 1.6.dp)
-                        } else {
-                            StatusDot(color = stateColor, size = 7.dp)
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = session.title.ifEmpty { "Phiên ${session.id.take(6)}" },
-                            color = if (isSelected) TextPrimary else TextSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(6.dp))
-                        AgentBadge(agentId = session.agent)
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = "${session.cwd} · #${session.id.take(6)}",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-        HDivider()
-        Spacer(Modifier.height(10.dp))
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(42.dp)
-                .surfaceCard(bg = CardSurface)
-                .clickable(onClick = onOpenSettings)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.SETTINGS, TextSecondary, size = 17.dp)
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "Cài đặt & Kết nối",
-                color = TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Medium,
-                modifier = Modifier.weight(1f),
-            )
-            LineIcon(Ic.CHEVRON_RIGHT, TextMuted, size = 15.dp)
-        }
-    }
-}
-
-@Composable
 private fun ChatTopBar(
     showMenuButton: Boolean,
     activeSessionTitle: String,
+    activeSessionCwd: String,
     activeSessionAgentId: String,
+    activeSessionModel: String,
     sessionState: String,
     sessionStatusDetail: String,
     sseConnected: Boolean,
@@ -525,7 +364,7 @@ private fun ChatTopBar(
     healthOk: Boolean,
     agents: List<AgentInfo>,
     onToggleDrawer: () -> Unit,
-    onOpenAgentPicker: () -> Unit,
+    onOpenNewSessionDialog: () -> Unit,
     onOpenSettings: () -> Unit,
 ) {
     val activeVis = agentVisualFor(activeSessionAgentId)
@@ -554,7 +393,7 @@ private fun ChatTopBar(
             Spacer(Modifier.width(10.dp))
         }
 
-        // Agent picker chip (hiển thị agent của phiên đang mở)
+        // Agent & Model chip (chạm để tạo phiên mới hoặc đổi thư mục/agent/model)
         Row(
             modifier = Modifier
                 .height(36.dp)
@@ -563,7 +402,7 @@ private fun ChatTopBar(
                     bg = CardSurface,
                     borderColor = activeVis.tint.copy(alpha = 0.45f),
                 )
-                .clickable(onClick = onOpenAgentPicker)
+                .clickable(onClick = onOpenNewSessionDialog)
                 .padding(horizontal = 11.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -575,7 +414,16 @@ private fun ChatTopBar(
                 fontSize = 13.sp,
                 fontWeight = FontWeight.SemiBold,
             )
-            if (versionTag.isNotEmpty()) {
+            if (activeSessionModel.isNotEmpty()) {
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = "· ${activeSessionModel.substringAfterLast('/')}",
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    fontFamily = FontFamily.Monospace,
+                    maxLines = 1,
+                )
+            } else if (versionTag.isNotEmpty()) {
                 Spacer(Modifier.width(5.dp))
                 Text(
                     text = versionTag,
@@ -590,7 +438,7 @@ private fun ChatTopBar(
 
         Spacer(Modifier.width(12.dp))
 
-        // Session title & running state
+        // Session title & working directory + running state
         Column(Modifier.weight(1f)) {
             Text(
                 text = activeSessionTitle,
@@ -601,15 +449,16 @@ private fun ChatTopBar(
                 overflow = TextOverflow.Ellipsis,
             )
             val stateText = when (sessionState) {
-                "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trên máy tính bảng…" }
+                "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trong $activeSessionCwd…" }
                 "stopping" -> sessionStatusDetail.ifEmpty { "Đang gửi tín hiệu dừng…" }
-                "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy" }
-                else -> "Sẵn sàng nhận lệnh · /home/thanh"
+                "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy · $activeSessionCwd" }
+                else -> "Thư mục: $activeSessionCwd"
             }
             Text(
                 text = stateText,
                 color = if (sessionState == "running") activeVis.tint else TextMuted,
                 fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
@@ -643,18 +492,6 @@ private fun ChatTopBar(
                 fontWeight = FontWeight.SemiBold,
             )
         }
-
-        Spacer(Modifier.width(8.dp))
-
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .surfaceCard(radius = 10.dp, bg = CardSurface)
-                .clickable(onClick = onOpenSettings),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.SETTINGS, TextSecondary, size = 17.dp)
-        }
     }
 }
 
@@ -662,9 +499,8 @@ private fun ChatTopBar(
 private fun AgentLoginHintBanner(
     agent: AgentInfo,
     isForNextSession: Boolean,
+    onOpenAgentsPage: () -> Unit,
 ) {
-    val vis = agentVisualFor(agent.id)
-    val cmd = vis.loginCommand ?: agent.id
     Column(Modifier.fillMaxWidth().background(StatusAmber.copy(alpha = 0.12f))) {
         Row(
             modifier = Modifier
@@ -676,28 +512,28 @@ private fun AgentLoginHintBanner(
             Spacer(Modifier.width(8.dp))
             Text(
                 text = if (isForNextSession) {
-                    "Đã chọn ${agent.name} cho phiên tiếp theo · Chưa đăng nhập · chạy với user thanh:"
+                    "Đã chọn ${agent.name} cho phiên tiếp theo · Chưa đăng nhập"
                 } else {
-                    "${agent.name}: Chưa đăng nhập · chạy với user thanh:"
+                    "${agent.name} chưa đăng nhập tài khoản"
                 },
                 color = TextSecondary,
                 fontSize = 12.sp,
                 fontWeight = FontWeight.Medium,
+                modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(8.dp))
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(CodeSurface)
-                    .border(1.dp, StatusAmber.copy(alpha = 0.35f), RoundedCornerShape(5.dp))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(StatusAmber)
+                    .clickable(onClick = onOpenAgentsPage)
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
             ) {
                 Text(
-                    text = cmd,
-                    color = StatusAmber,
+                    text = "Đăng nhập tại mục Agent →",
+                    color = Color(0xFF0B0C0E),
                     fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
                 )
             }
         }
@@ -730,6 +566,7 @@ private fun ReconnectBanner() {
 @Composable
 private fun EmptyChatCockpit(
     agentName: String,
+    cwd: String,
     onQuickPrompt: (String) -> Unit,
     onSendPromptImmediate: (String) -> Unit,
 ) {
@@ -757,15 +594,16 @@ private fun EmptyChatCockpit(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "Chạy trong Debian 13 chroot · Kết nối MCP Android trên máy",
+                        text = "Dự án: $cwd · Debian 13 chroot",
                         color = TextMuted,
                         fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
                     )
                 }
             }
             Spacer(Modifier.height(14.dp))
             Text(
-                text = "Nhập yêu cầu bằng tiếng Việt ở khung bên dưới hoặc chạm vào một mẫu lệnh để $agentName tự đọc cây giao diện và thao tác từng bước.",
+                text = "Nhập yêu cầu bằng tiếng Việt ở khung bên dưới hoặc chạm vào một mẫu lệnh để $agentName thực thi trong thư mục dự án và điều khiển thiết bị.",
                 color = TextSecondary,
                 fontSize = 13.sp,
                 lineHeight = 19.sp,
@@ -1210,7 +1048,6 @@ private fun LiveScreenThumbnailCard(
         return
     }
 
-    // The tablet is mostly used in landscape: size the card from the real screenshot orientation.
     val landscapeShot = bitmap != null && bitmap.width > bitmap.height
     Column(
         modifier = modifier
@@ -1257,7 +1094,6 @@ private fun LiveScreenThumbnailCard(
 
         Spacer(Modifier.height(5.dp))
 
-        // Khung ảnh tỷ lệ máy tính bảng dọc (1840x2944 ~ 10:16)
         Box(
             modifier = Modifier
                 .fillMaxWidth()
@@ -1294,7 +1130,6 @@ private fun LiveScreenThumbnailCard(
                 }
             }
 
-            // Nút phóng to nhỏ ở góc dưới phải của thumbnail
             Box(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
@@ -1304,7 +1139,7 @@ private fun LiveScreenThumbnailCard(
                     .background(Color.Black.copy(alpha = 0.65f)),
                 contentAlignment = Alignment.Center,
             ) {
-                LineIcon(Ic.EXPAND, TextPrimary, size = 11.dp)
+                LineIcon(Ic.EXPAND, Color.White, size = 11.dp)
             }
         }
 
@@ -1399,7 +1234,7 @@ private fun MessageComposerBar(
                     text = if (sessionState == "running") {
                         "Nhập tin nhắn tiếp theo cho ${agentVis.displayName}…"
                     } else {
-                        "Nhập yêu cầu (vd: Mở Cài đặt rồi vào mục Wi-Fi)…"
+                        "Nhập yêu cầu cho ${agentVis.displayName} (vd: Mở Cài đặt rồi vào mục Wi-Fi)…"
                     },
                     color = TextMuted,
                     fontSize = 14.sp,
@@ -1441,206 +1276,6 @@ private fun MessageComposerBar(
     }
 }
 
-// ───────────────────────────── Dialog Chọn Agent & Phóng to Màn hình ─────────────────────────────
-
-@Composable
-private fun AgentPickerDialog(
-    agents: List<AgentInfo>,
-    selectedAgentId: String,
-    activeSessionAgentId: String?,
-    onSelectAgent: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(20.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Text(
-                    text = "Chọn tác nhân AI (Agent)",
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
-                )
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextMuted, size = 16.dp)
-                }
-            }
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "Áp dụng cho \"Phiên mới\" trong Debian 13 (/home/thanh) · Đã nhớ lựa chọn:",
-                color = TextMuted,
-                fontSize = 12.sp,
-            )
-            Spacer(Modifier.height(14.dp))
-
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                agents.forEach { agent ->
-                    val vis = agentVisualFor(agent.id)
-                    val isSelected = agent.id.equals(selectedAgentId, ignoreCase = true)
-                    val isCurrentSession = activeSessionAgentId != null &&
-                        agent.id.equals(activeSessionAgentId, ignoreCase = true)
-                    val isReady = agent.available && agent.loggedIn
-                    val isNotLoggedIn = agent.available && !agent.loggedIn
-                    val loginCmd = vis.loginCommand ?: agent.id
-
-                    val cardBg = when {
-                        isSelected -> ElevatedSurface
-                        agent.available -> CardSurface
-                        else -> CardSurface.copy(alpha = 0.55f)
-                    }
-                    val cardBorder = when {
-                        isSelected -> vis.tint.copy(alpha = 0.65f)
-                        isNotLoggedIn -> StatusAmber.copy(alpha = 0.3f)
-                        else -> Hairline
-                    }
-
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 12.dp,
-                                bg = cardBg,
-                                borderColor = cardBorder,
-                            )
-                            .clickable(enabled = agent.available) {
-                                onSelectAgent(agent.id)
-                            }
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusDot(
-                            color = when {
-                                isReady -> vis.tint
-                                isNotLoggedIn -> StatusAmber
-                                else -> TextMuted.copy(alpha = 0.4f)
-                            },
-                            size = 8.dp,
-                        )
-                        Spacer(Modifier.width(11.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = agent.name,
-                                    color = if (agent.available) TextPrimary else TextMuted,
-                                    fontSize = 14.sp,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                                if (agent.version.isNotEmpty()) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "v${agent.version}",
-                                        color = TextMuted,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
-                                if (isCurrentSession) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(5.dp))
-                                            .background(vis.tint.copy(alpha = 0.14f))
-                                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = "Phiên đang mở",
-                                            color = vis.tint,
-                                            fontSize = 10.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
-                            }
-                            Spacer(Modifier.height(3.dp))
-                            when {
-                                isReady -> {
-                                    Text(
-                                        text = "Sẵn sàng",
-                                        color = StatusGreen,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                                isNotLoggedIn -> {
-                                    Text(
-                                        text = "Chưa đăng nhập",
-                                        color = StatusAmber,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    Spacer(Modifier.height(4.dp))
-                                    Row(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(6.dp))
-                                            .background(CodeSurface)
-                                            .border(1.dp, StatusAmber.copy(alpha = 0.32f), RoundedCornerShape(6.dp))
-                                            .padding(horizontal = 8.dp, vertical = 4.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                    ) {
-                                        Text(
-                                            text = "user thanh: ",
-                                            color = TextMuted,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
-                                        Text(
-                                            text = loginCmd,
-                                            color = StatusAmber,
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
-                                    }
-                                }
-                                else -> {
-                                    Text(
-                                        text = "Chưa cài",
-                                        color = TextMuted,
-                                        fontSize = 12.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        when {
-                            isSelected -> {
-                                LineIcon(Ic.CHECK, vis.tint, size = 18.dp, stroke = 2.2.dp)
-                            }
-                            !agent.available -> {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(Hairline)
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                ) {
-                                    Text(
-                                        text = "Chưa cài",
-                                        color = TextMuted,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.Medium,
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
 @Composable
 private fun FullScreenPreviewDialog(
     bitmap: ImageBitmap?,
@@ -1668,13 +1303,13 @@ private fun FullScreenPreviewDialog(
                 Column(Modifier.weight(1f)) {
                     Text(
                         text = "Xem trực tiếp màn hình thiết bị",
-                        color = TextPrimary,
+                        color = Color.White,
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
                         text = if (updatedLabel.isNotEmpty()) "Cập nhật lúc $updatedLabel · /api/screen.png?max=720" else "/api/screen.png?max=720",
-                        color = TextMuted,
+                        color = Color(0xFF9CA3AF),
                         fontSize = 12.sp,
                         fontFamily = FontFamily.Monospace,
                     )
@@ -1804,7 +1439,7 @@ fun ApprovalBottomSheet(
                     }
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = "Claude Code xin phép thực thi công cụ",
+                        text = "Agent xin phép thực thi công cụ",
                         color = TextSecondary,
                         fontSize = 13.sp,
                     )
@@ -1813,7 +1448,6 @@ fun ApprovalBottomSheet(
 
             Spacer(Modifier.height(16.dp))
 
-            // Tên công cụ + Tóm tắt tiếng Việt
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1872,7 +1506,6 @@ fun ApprovalBottomSheet(
 
             Spacer(Modifier.height(20.dp))
 
-            // Hai nút lớn: Từ chối / Cho phép
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -1922,508 +1555,6 @@ fun ApprovalBottomSheet(
                         fontSize = 16.sp,
                         fontWeight = FontWeight.Bold,
                     )
-                }
-            }
-        }
-    }
-}
-
-// ───────────────────────────── 03 — Màn hình Cài đặt ─────────────────────────────
-
-@Composable
-fun SettingsScreen(
-    initialUrl: String,
-    initialToken: String,
-    tokenFilePath: String,
-    healthStatus: HealthStatus?,
-    checkingHealth: Boolean,
-    canDrawOverlays: Boolean = true,
-    onOpenOverlayPermission: () -> Unit = {},
-    onSaveAndCheckHealth: (url: String, token: String) -> Unit,
-    onReloadFileToken: () -> String,
-    onBack: () -> Unit,
-) {
-    var urlInput by rememberSaveable(initialUrl) { mutableStateOf(initialUrl) }
-    var tokenInput by rememberSaveable(initialToken) { mutableStateOf(initialToken) }
-    var showToken by rememberSaveable { mutableStateOf(false) }
-    var localSavedNotice by remember { mutableStateOf<String?>(null) }
-
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(ObsidianBg)
-            .statusBarsPadding()
-            .navigationBarsPadding()
-            .imePadding(),
-    ) {
-        // Top bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp)
-                .background(PanelBg)
-                .padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable(onClick = onBack),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.BACK, TextPrimary, size = 18.dp)
-            }
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Cài đặt & Kết nối",
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Daemon chroot Debian 13 · Xác thực Bearer token",
-                    color = TextMuted,
-                    fontSize = 12.sp,
-                )
-            }
-        }
-        HDivider()
-
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            if (!canDrawOverlays) {
-                Row(
-                    modifier = Modifier
-                        .widthIn(max = 680.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = CardRadius,
-                            bg = StatusAmber.copy(alpha = 0.12f),
-                            borderColor = StatusAmber.copy(alpha = 0.45f),
-                        )
-                        .padding(horizontal = 16.dp, vertical = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatusDot(StatusAmber, size = 8.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = "Bật 'Hiển thị trên ứng dụng khác' để có nút DỪNG khi agent điều khiển app khác",
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Box(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(ClaudeAmber)
-                            .clickable(onClick = onOpenOverlayPermission)
-                            .padding(horizontal = 13.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Mở cài đặt",
-                            color = Color(0xFF0B0C0E),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
-
-            // Card 1: Cấu hình Daemon URL & Token
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
-            ) {
-                Text(
-                    text = "KẾT NỐI DAEMON",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.6.sp,
-                )
-                Spacer(Modifier.height(12.dp))
-
-                Text(
-                    text = "Địa chỉ Daemon HTTP (mặc định http://127.0.0.1:8765)",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                        .surfaceCard(radius = 11.dp, bg = CodeSurface)
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    BasicTextField(
-                        value = urlInput,
-                        onValueChange = { urlInput = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Token xác thực (32 ký tự hex)",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = if (showToken) "Ẩn token" else "Hiện token",
-                        color = ClaudeAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable { showToken = !showToken }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(46.dp)
-                        .surfaceCard(radius = 11.dp, bg = CodeSurface)
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(Modifier.weight(1f)) {
-                        if (tokenInput.isEmpty()) {
-                            Text(
-                                text = "Dán token từ /etc/turbo-android/token…",
-                                color = TextMuted,
-                                fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        BasicTextField(
-                            value = tokenInput,
-                            onValueChange = { tokenInput = it.trim() },
-                            singleLine = true,
-                            visualTransformation = if (showToken) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
-                            textStyle = TextStyle(
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            cursorBrush = SolidColor(ClaudeAmber),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-                Spacer(Modifier.height(6.dp))
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Tệp tự động đọc: $tokenFilePath",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "Đọc lại tệp",
-                        color = ClaudeAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable {
-                                val fromFile = onReloadFileToken()
-                                if (fromFile.isNotEmpty()) {
-                                    tokenInput = fromFile
-                                    localSavedNotice = "Đã nạp token từ filesDir/token (${fromFile.length} ký tự)"
-                                } else {
-                                    localSavedNotice = "Chưa tìm thấy tệp filesDir/token hoặc tệp đang rỗng"
-                                }
-                            }
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    )
-                }
-
-                if (localSavedNotice != null) {
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = localSavedNotice.orEmpty(),
-                        color = StatusGreen,
-                        fontSize = 12.sp,
-                    )
-                }
-
-                Spacer(Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(48.dp)
-                        .clip(CardShape)
-                        .background(ClaudeAmber)
-                        .clickable(enabled = !checkingHealth) {
-                            localSavedNotice = "Đã lưu cấu hình kết nối"
-                            onSaveAndCheckHealth(urlInput, tokenInput)
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    if (checkingHealth) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 18.dp, stroke = 2.2.dp)
-                    } else {
-                        LineIcon(Ic.REFRESH, Color(0xFF0B0C0E), size = 17.dp, stroke = 2.2.dp)
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (checkingHealth) "Đang kiểm tra kết nối…" else "Kiểm tra kết nối",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-
-            // Card 2: Kết quả GET /api/health & Danh sách Agent
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "TRẠNG THÁI DAEMON & AGENT",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.6.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (healthStatus != null) {
-                        val badgeColor = if (healthStatus.ok) StatusGreen else DangerRed
-                        Row(
-                            modifier = Modifier
-                                .clip(CircleShape)
-                                .background(badgeColor.copy(alpha = 0.14f))
-                                .padding(horizontal = 10.dp, vertical = 4.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatusDot(badgeColor, size = 7.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = if (healthStatus.ok) {
-                                    "Kết nối tốt · v${healthStatus.version}"
-                                } else {
-                                    "Lỗi kết nối"
-                                },
-                                color = badgeColor,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-
-                if (healthStatus?.error != null) {
-                    Spacer(Modifier.height(10.dp))
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 10.dp,
-                                bg = DangerRed.copy(alpha = 0.12f),
-                                borderColor = DangerRed.copy(alpha = 0.4f),
-                            )
-                            .padding(12.dp),
-                    ) {
-                        Text(
-                            text = healthStatus.error,
-                            color = DangerRed,
-                            fontSize = 13.sp,
-                            lineHeight = 18.sp,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                val agents = healthStatus?.agents ?: DaemonApi.defaultAgents
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    agents.forEach { agent ->
-                        val vis = agentVisualFor(agent.id)
-                        val isReady = agent.available && agent.loggedIn
-                        val isNotLoggedIn = agent.available && !agent.loggedIn
-                        val loginCmd = vis.loginCommand ?: agent.id
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .surfaceCard(radius = 11.dp, bg = CodeSurface)
-                                .padding(horizontal = 14.dp, vertical = 11.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatusDot(
-                                color = when {
-                                    isReady -> vis.tint
-                                    isNotLoggedIn -> StatusAmber
-                                    else -> TextMuted.copy(alpha = 0.4f)
-                                },
-                                size = 8.dp,
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = agent.name,
-                                        color = if (agent.available) TextPrimary else TextMuted,
-                                        fontSize = 14.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                    if (agent.version.isNotEmpty()) {
-                                        Spacer(Modifier.width(6.dp))
-                                        Text(
-                                            text = "v${agent.version}",
-                                            color = TextMuted,
-                                            fontSize = 11.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                        )
-                                    }
-                                }
-                                Text(
-                                    text = if (isNotLoggedIn) {
-                                        "Chưa đăng nhập · user thanh: $loginCmd"
-                                    } else {
-                                        "ID: ${agent.id}"
-                                    },
-                                    color = if (isNotLoggedIn) StatusAmber else TextMuted,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                            when {
-                                isReady -> {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(StatusGreen.copy(alpha = 0.14f))
-                                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = "Sẵn sàng",
-                                            color = StatusGreen,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
-                                isNotLoggedIn -> {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(StatusAmber.copy(alpha = 0.14f))
-                                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = "Chưa đăng nhập",
-                                            color = StatusAmber,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.SemiBold,
-                                        )
-                                    }
-                                }
-                                else -> {
-                                    Box(
-                                        modifier = Modifier
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .background(Hairline)
-                                            .padding(horizontal = 9.dp, vertical = 4.dp),
-                                    ) {
-                                        Text(
-                                            text = "Chưa cài",
-                                            color = TextMuted,
-                                            fontSize = 12.sp,
-                                            fontWeight = FontWeight.Medium,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Card 3: Chính sách phê duyệt
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
-            ) {
-                Text(
-                    text = "MỨC ĐỘ PHÊ DUYỆT",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.6.sp,
-                )
-                Spacer(Modifier.height(10.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = ElevatedSurface,
-                            borderColor = ClaudeAmber.copy(alpha = 0.45f),
-                        )
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconTile(Ic.SHIELD_ALERT, ClaudeAmber, boxSize = 38.dp, radius = 10.dp, iconSize = 19.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "Dễ (chỉ hỏi việc nguy hiểm)",
-                            color = TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = "Tự động cho phép đọc cây giao diện, chụp màn hình, chạm/vuốt, mở ứng dụng thường và lệnh đọc. Luôn hỏi xác nhận khi chạy root_shell, settings_put hoặc lệnh hệ thống rủi ro cao.",
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            lineHeight = 18.sp,
-                        )
-                    }
                 }
             }
         }

@@ -16,12 +16,8 @@ DEST_VAR="$CHROOT/var/lib/turbo-android/sessions"
 
 mkdir -p "$DEST_OPT/daemon/adapters" "$DEST_OPT/daemon" "$DEST_OPT/mcp" "$DEST_ETC" "$DEST_VAR" "$CHROOT/var/log" "$CHROOT/var/run"
 
-cp "$SRC_DIR/daemon/turbo-android-d.mjs" "$DEST_OPT/daemon/turbo-android-d.mjs"
-cp "$SRC_DIR/daemon/agent-policy.mjs" "$DEST_OPT/daemon/agent-policy.mjs"
+cp "$SRC_DIR/daemon/"*.mjs "$DEST_OPT/daemon/"
 cp "$SRC_DIR/daemon/adapters/"*.mjs "$DEST_OPT/daemon/adapters/"
-cp "$SRC_DIR/daemon/android-tools.mjs" "$DEST_OPT/daemon/android-tools.mjs"
-cp "$SRC_DIR/daemon/audit-log.mjs" "$DEST_OPT/daemon/audit-log.mjs"
-cp "$SRC_DIR/daemon/deny-zones.mjs" "$DEST_OPT/daemon/deny-zones.mjs"
 cp "$SRC_DIR/daemon/codex.rules" "$DEST_OPT/daemon/codex.rules"
 cp "$SRC_DIR/daemon/screen.py" "$DEST_OPT/daemon/screen.py"
 cp "$SRC_DIR/mcp/android-mcp.mjs" "$DEST_OPT/mcp/android-mcp.mjs"
@@ -29,6 +25,7 @@ cp "$SRC_DIR/mcp/android-mcp.mjs" "$DEST_OPT/mcp/android-mcp.mjs"
 chmod 755 "$DEST_OPT/daemon/adapters"
 chmod 644 "$DEST_OPT/daemon/agent-policy.mjs" "$DEST_OPT/daemon/adapters/"*.mjs
 chmod 755 "$DEST_OPT" "$DEST_OPT/daemon" "$DEST_OPT/mcp"
+chmod 644 "$DEST_OPT/daemon/"*.mjs
 chmod 755 "$DEST_OPT/daemon/turbo-android-d.mjs" "$DEST_OPT/daemon/screen.py" "$DEST_OPT/mcp/android-mcp.mjs"
 chmod 644 "$DEST_OPT/daemon/android-tools.mjs"
 chmod 644 "$DEST_OPT/daemon/audit-log.mjs" "$DEST_OPT/daemon/deny-zones.mjs"
@@ -70,6 +67,35 @@ EOF
 
 chown 0:10297 "$MCP_JSON" 2>/dev/null || chroot "$CHROOT" /bin/chown root:thanh /opt/turbo-android/mcp.json 2>/dev/null || true
 chmod 640 "$MCP_JSON"
+
+# Root-owned API state; generated adapter configs are readable by thanh's group.
+STATE_DIR="$CHROOT/var/lib/turbo-android"
+mkdir -p "$STATE_DIR/adapter-config"
+chown 0:0 "$STATE_DIR" "$DEST_VAR"
+chmod 751 "$STATE_DIR"
+chmod 700 "$DEST_VAR"
+chown 0:10297 "$STATE_DIR/adapter-config"
+chmod 750 "$STATE_DIR/adapter-config"
+if [ ! -f "$STATE_DIR/settings.json" ]; then
+  printf '%s\n' '{"approvalLevel":"easy","browserEnabled":false,"defaultAgent":"claude","defaultCwd":"/home/thanh","notifyOnDone":true}' > "$STATE_DIR/settings.json"
+fi
+chown 0:0 "$STATE_DIR/settings.json"
+chmod 600 "$STATE_DIR/settings.json"
+
+# Create user-owned files as thanh, preserving an existing registry and skills.
+# Never follow a user-controlled symlink as root while provisioning the registry.
+chroot "$CHROOT" /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin /usr/sbin/runuser -u thanh -- /bin/sh -c '
+  umask 077
+  mkdir -p /home/thanh/.turbo-android/skills /home/thanh/.claude/skills /home/thanh/.codex/skills
+  if [ ! -e /home/thanh/.turbo-android/mcp.json ]; then
+    printf "%s\n" "{\"servers\":{}}" > /home/thanh/.turbo-android/mcp.json
+  fi
+'
+
+# Login jobs use util-linux script for interactive CLI device/code flows.
+if ! chroot "$CHROOT" /usr/bin/env PATH=/usr/local/bin:/usr/bin:/bin /bin/sh -c 'command -v script >/dev/null'; then
+  echo "[install.sh] util-linux script is missing; install util-linux in the chroot for login jobs." >&2
+fi
 
 # Also provision token to Android app filesDir if the app is already installed
 APP_FILES_DIR="/data/data/vn.trungthanh.turboandroid/files"

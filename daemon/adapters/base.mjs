@@ -32,13 +32,15 @@ export function findBinaryInPath(binName, searchPath = THANH_PATH) {
 }
 
 
-export function spawnAsThanh(bin, args, session, token, spawnImpl = spawn) {
+export function spawnAsThanh(bin, args, session, token, spawnImpl = spawn, extraEnv = {}) {
  const opts = { cwd: fsSync.existsSync(session.cwd) ? session.cwd : process.cwd(),
- env: {TMPDIR:'/tmp',TERM:'xterm-256color',HOME:THANH_HOME,USER:'thanh',LOGNAME:'thanh',PATH:THANH_PATH,LANG:'C.UTF-8',TURBO_ANDROID_TOKEN:token,TURBO_SESSION_ID:session.id}, stdio:['pipe','pipe','pipe'] };
+ env: {TMPDIR:'/tmp',TERM:'xterm-256color',HOME:THANH_HOME,USER:'thanh',LOGNAME:'thanh',PATH:THANH_PATH,LANG:'C.UTF-8',...extraEnv,TURBO_ANDROID_TOKEN:token,TURBO_SESSION_ID:session.id}, stdio:['pipe','pipe','pipe'] };
  if (typeof process.getuid === 'function' && process.getuid() === 0) {
   // detached: own process group, so STOP can signal runuser AND the CLI under it (runuser does not forward SIGINT).
   if (fsSync.existsSync('/usr/sbin/runuser')) return spawnImpl('/usr/sbin/runuser',['-u','thanh','--',bin,...args],{...opts,detached:true});
-  opts.uid=THANH_UID; opts.gid=THANH_GID;
+  // uid/gid alone retain root's supplementary groups. Fail closed if the
+  // privilege-dropping utility provisioned by the Debian installation is absent.
+  throw new Error('runuser is required to run agent processes as thanh');
  }
  return spawnImpl(bin,args,opts);
 }

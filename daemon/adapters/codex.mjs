@@ -17,6 +17,15 @@ export function codexConfigArgs(configPath) {
     developer_instructions: SYSTEM_PROMPT_APPEND,
     sandbox_mode: 'danger-full-access', approval_policy: 'on-request'
   };
+  let servers = {};
+  try { servers = JSON.parse(fs.readFileSync(configPath, 'utf8')).mcpServers || {}; } catch {}
+  for (const [name, server] of Object.entries(servers)) {
+    if (name === 'android') continue;
+    for (const key of ['command', 'args', 'env', 'url']) if (server[key] !== undefined) {
+      if (key === 'env') { for (const [k, v] of Object.entries(server.env)) config[`mcp_servers.${JSON.stringify(name)}.env.${JSON.stringify(k)}`] = v; }
+      else config[`mcp_servers.${JSON.stringify(name)}.${key}`] = server[key];
+    }
+  }
   return Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]);
 }
 
@@ -159,7 +168,7 @@ export function createCodexAdapter(ctx) {
     if (method === 'turn.failed' || (method === 'error' && !p.willRetry)) fail(s, st, p.error || { message: p.message || 'Lỗi từ Codex' });
   }
   function launch(s, st, args) {
-    const child = spawnAsThanh(findBinaryInPath('codex') || 'codex', [...codexConfigArgs(ctx.mcpConfigPath), ...args], s, ctx.mcpToken, ctx.spawnImpl);
+    const child = spawnAsThanh(findBinaryInPath('codex') || 'codex', [...codexConfigArgs(ctx.adapterConfig?.('codex', s).file || ctx.mcpConfigPath), ...(s.model ? ['-c', `model=${JSON.stringify(s.model)}`] : []), ...args], s, ctx.mcpToken, ctx.spawnImpl);
     st.child = child; s.proc = child;
     readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (raw) => line(s, st, raw));
     child.stdin.on('error', (e) => fail(s, st, e));
@@ -201,7 +210,7 @@ export function createCodexAdapter(ctx) {
     const threadId = s.vendorSessionIds.codex;
     const result = await rpc(st, threadId ? 'thread/resume' : 'thread/start', {
       ...(threadId ? { threadId } : {}), cwd: s.cwd, approvalPolicy: 'on-request', sandbox: 'danger-full-access',
-      developerInstructions: SYSTEM_PROMPT_APPEND
+      ...(s.model ? { model: s.model } : {}), developerInstructions: SYSTEM_PROMPT_APPEND
     });
     remember(s, result.thread.id);
     return st;
@@ -218,7 +227,7 @@ export function createCodexAdapter(ctx) {
       st = await start(s);
       if (st.stopped) return;
       st.busy = true; st.finished = false; st.failed = false; st.startedAt = Date.now(); st.usage = {}; st.items.clear();
-      const response = await rpc(st, 'turn/start', { threadId: s.vendorSessionIds.codex, input: [{ type: 'text', text, text_elements: [] }] });
+      const response = await rpc(st, 'turn/start', { threadId: s.vendorSessionIds.codex, ...(s.model ? { model: s.model } : {}), input: [{ type: 'text', text, text_elements: [] }] });
       st.turnId = response.turn?.id;
     } catch (e) {
       const st = states.get(s.id);

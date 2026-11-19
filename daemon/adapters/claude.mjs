@@ -339,11 +339,12 @@ export function createClaudeAdapter(ctx) {
       '--include-partial-messages',
       ...permFlag,
       '--mcp-config',
-      mcpConfigPath,
+      ctx.adapterConfig?.('claude', session).file || mcpConfigPath,
       '--append-system-prompt',
       SYSTEM_PROMPT_APPEND
     ];
 
+    if (session.model) args.push('--model', session.model);
     if (session.claudeSessionId) {
       args.push('--resume', session.claudeSessionId);
     }

@@ -10,15 +10,27 @@ import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -42,15 +54,30 @@ class MainActivity : ComponentActivity() {
     private var daemonUrl by mutableStateOf(DaemonConfig.DEFAULT_URL)
     private var daemonToken by mutableStateOf("")
     private var selectedAgent by mutableStateOf(DaemonConfig.DEFAULT_AGENT)
+    private var selectedProjectPath by mutableStateOf(DaemonConfig.DEFAULT_PROJECT_PATH)
+
+    private var themeSettings by mutableStateOf(AppThemeSettings())
+    private var daemonSettings by mutableStateOf(DaemonSettings())
 
     private var healthStatus by mutableStateOf<HealthStatus?>(null)
     private var checkingHealth by mutableStateOf(false)
 
+    private var agentDetails by mutableStateOf<List<AgentDetail>>(DaemonApi.defaultAgentDetails)
+    private var loadingAgents by mutableStateOf(false)
+
+    private var projects by mutableStateOf<List<ProjectItem>>(emptyList())
     private var sessions by mutableStateOf<List<SessionSummary>>(emptyList())
     private var activeSessionId by mutableStateOf<String?>(null)
     private var sessionState by mutableStateOf("idle")
     private var sessionStatusDetail by mutableStateOf("")
     private var timeline by mutableStateOf<List<TimelineItem>>(emptyList())
+
+    private var searchResults by mutableStateOf<List<SessionSummary>?>(null)
+    private var searchingContent by mutableStateOf(false)
+
+    private var activeJob by mutableStateOf<JobStatus?>(null)
+    private var activeJobTitle by mutableStateOf("")
+    private var jobRefreshCounter by mutableIntStateOf(0)
 
     private var sseConnected by mutableStateOf(false)
     private var sseReconnecting by mutableStateOf(false)
@@ -65,6 +92,7 @@ class MainActivity : ComponentActivity() {
     private var canDrawOverlays by mutableStateOf(false)
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        themeSettings = AppThemeState.load(this)
         enableEdgeToEdge(
             statusBarStyle = SystemBarStyle.dark(ObsidianBg.toArgb()),
             navigationBarStyle = SystemBarStyle.dark(PanelBg.toArgb()),
@@ -74,32 +102,44 @@ class MainActivity : ComponentActivity() {
         daemonUrl = DaemonConfig.loadUrl(this)
         daemonToken = DaemonConfig.loadToken(this)
         selectedAgent = DaemonConfig.loadSelectedAgent(this)
+        selectedProjectPath = DaemonConfig.loadSelectedProjectPath(this)
         canDrawOverlays = Settings.canDrawOverlays(this)
 
         AgentRunService.onStopTriggeredListener = {
             sessionState = "idle"
             sessionStatusDetail = ""
-            sessions = sessions.map {
+            updateSessionInLocalLists(activeSessionId) {
                 if (it.state == "running" || it.state == "stopping") it.copy(state = "idle") else it
             }
         }
 
         setContent {
-            MaterialTheme(
-                colorScheme = darkColorScheme(
-                    primary = ClaudeAmber,
-                    background = ObsidianBg,
-                    surface = CardSurface,
-                ),
+            AppTheme(
+                settings = themeSettings,
+                onPaletteApplied = { pal ->
+                    val statusStyle = if (pal.isDark) {
+                        SystemBarStyle.dark(pal.bg.toArgb())
+                    } else {
+                        SystemBarStyle.light(pal.bg.toArgb(), pal.hairline.toArgb())
+                    }
+                    val navStyle = if (pal.isDark) {
+                        SystemBarStyle.dark(pal.panelBg.toArgb())
+                    } else {
+                        SystemBarStyle.light(pal.panelBg.toArgb(), pal.hairline.toArgb())
+                    }
+                    enableEdgeToEdge(statusBarStyle = statusStyle, navigationBarStyle = navStyle)
+                },
             ) {
                 val listState = rememberLazyListState()
 
-                BackHandler(enabled = currentScreen == "settings") {
+                BackHandler(enabled = currentScreen != "chat") {
                     currentScreen = "chat"
                 }
 
                 // Tự động cuộn xuống cuối khi có tin nhắn hoặc bước công cụ mới
-                val lastItemKey = timeline.lastOrNull()?.let { "${it.id}-${(it as? TimelineItem.AssistantMessage)?.text?.length ?: 0}-${(it as? TimelineItem.ToolStep)?.isDone}" }
+                val lastItemKey = timeline.lastOrNull()?.let {
+                    "${it.id}-${(it as? TimelineItem.AssistantMessage)?.text?.length ?: 0}-${(it as? TimelineItem.ToolStep)?.isDone}"
+                }
                 LaunchedEffect(lastItemKey) {
                     if (timeline.isNotEmpty()) {
                         listState.animateScrollToItem(timeline.size - 1)
@@ -108,6 +148,8 @@ class MainActivity : ComponentActivity() {
 
                 val activeSession = sessions.find { it.id == activeSessionId }
                 val activeSessionAgent = activeSession?.agent?.ifEmpty { selectedAgent } ?: selectedAgent
+                val activeSessionCwd = activeSession?.cwd?.ifEmpty { selectedProjectPath } ?: selectedProjectPath
+                val activeSessionModel = activeSession?.model.orEmpty()
                 val activeTitle = activeSession?.title
                     ?: if (activeSessionId != null) {
                         "Phiên #${activeSessionId!!.take(6)}"
@@ -115,69 +157,209 @@ class MainActivity : ComponentActivity() {
                         "Phiên ${agentVisualFor(activeSessionAgent).displayName}"
                     }
 
-                Crossfade(targetState = currentScreen, label = "screen") { screen ->
-                    when (screen) {
-                        "settings" -> SettingsScreen(
-                            initialUrl = daemonUrl,
-                            initialToken = daemonToken,
-                            tokenFilePath = File(filesDir, "token").absolutePath,
-                            healthStatus = healthStatus,
-                            checkingHealth = checkingHealth,
-                            canDrawOverlays = canDrawOverlays,
-                            onOpenOverlayPermission = { openOverlayPermissionSettings() },
-                            onSaveAndCheckHealth = { newUrl, newToken ->
-                                val cleanUrl = newUrl.trim().trimEnd('/').ifEmpty { DaemonConfig.DEFAULT_URL }
-                                val cleanToken = newToken.trim()
-                                daemonUrl = cleanUrl
-                                daemonToken = cleanToken
-                                DaemonConfig.saveConfig(this@MainActivity, cleanUrl, cleanToken)
-                                refreshAll(forceReconnectSse = true)
-                            },
-                            onReloadFileToken = {
-                                val fileTok = DaemonConfig.readTokenFromFileOnly(this@MainActivity)
-                                if (fileTok.isNotEmpty()) {
-                                    daemonToken = fileTok
-                                    DaemonConfig.saveConfig(this@MainActivity, daemonUrl, fileTok)
-                                    refreshAll(forceReconnectSse = true)
-                                }
-                                fileTok
-                            },
-                            onBack = { currentScreen = "chat" },
-                        )
+                val runningCount = sessions.count { it.state == "running" || it.state == "stopping" }
 
-                        else -> ChatWorkspaceScreen(
-                            sessions = sessions,
-                            activeSessionId = activeSessionId,
-                            activeSessionTitle = activeTitle,
-                            activeSessionAgentId = activeSessionAgent,
-                            selectedAgentId = selectedAgent,
-                            sessionState = sessionState,
-                            sessionStatusDetail = sessionStatusDetail,
-                            timeline = timeline,
-                            listState = listState,
-                            agents = healthStatus?.agents ?: DaemonApi.defaultAgents,
-                            sseConnected = sseConnected,
-                            sseReconnecting = sseReconnecting,
-                            healthOk = healthStatus?.ok == true,
-                            screenThumb = screenThumb,
-                            screenFull = screenFull,
-                            screenLoading = screenLoading,
-                            screenUpdatedLabel = screenUpdatedLabel,
-                            onSelectSession = { id -> selectSession(id) },
-                            onSelectAgent = { agentId ->
-                                val clean = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
-                                selectedAgent = clean
-                                DaemonConfig.saveSelectedAgent(this@MainActivity, clean)
-                            },
-                            onCreateSession = { createNewSessionAndSwitch(selectedAgent) },
-                            onSendMessage = { text -> sendUserMessage(text) },
-                            onStopSession = { stopActiveSession() },
-                            onRefreshScreen = { fullRes -> refreshScreenThumbnail(fullRes) },
-                            onOpenSettings = { currentScreen = "settings" },
-                        )
+                BoxWithConstraints(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(ObsidianBg)
+                        .statusBarsPadding()
+                        .navigationBarsPadding()
+                        .imePadding(),
+                ) {
+                    val showLeftRail = maxWidth >= 560.dp
+
+                    Column(Modifier.fillMaxSize()) {
+                        Row(Modifier.weight(1f).fillMaxWidth()) {
+                            if (showLeftRail) {
+                                AppNavigationRail(
+                                    currentScreen = currentScreen,
+                                    healthOk = healthStatus?.ok == true,
+                                    runningCount = runningCount,
+                                    onNavigate = { dest -> currentScreen = dest },
+                                )
+                                VDivider()
+                            }
+
+                            Box(Modifier.weight(1f).fillMaxHeight()) {
+                                Crossfade(targetState = currentScreen, label = "screen") { screen ->
+                                    when (screen) {
+                                        "agents" -> AgentsScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            agents = agentDetails,
+                                            loading = loadingAgents,
+                                            selectedDefaultAgentId = selectedAgent,
+                                            onRefresh = { refreshAgentsDetail() },
+                                            onAgentsUpdated = { updated ->
+                                                agentDetails = updated
+                                            },
+                                            onSelectDefaultAgent = { agId ->
+                                                selectDefaultAgent(agId)
+                                            },
+                                            onStartSessionWithAgent = { agId, model ->
+                                                selectDefaultAgent(agId)
+                                                currentScreen = "chat"
+                                                createNewSessionAndSwitch(
+                                                    cwd = selectedProjectPath,
+                                                    agentId = agId,
+                                                    model = model,
+                                                )
+                                            },
+                                            onOpenJob = { job, title ->
+                                                activeJob = job
+                                                activeJobTitle = title
+                                            },
+                                        )
+
+                                        "mcp" -> McpScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                        )
+
+                                        "skills" -> SkillsScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            refreshTrigger = jobRefreshCounter,
+                                            onOpenJob = { job, title ->
+                                                activeJob = job
+                                                activeJobTitle = title
+                                            },
+                                        )
+
+                                        "plugins" -> PluginsScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            refreshTrigger = jobRefreshCounter,
+                                            onOpenJob = { job, title ->
+                                                activeJob = job
+                                                activeJobTitle = title
+                                            },
+                                        )
+
+                                        "github" -> GitHubScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            refreshTrigger = jobRefreshCounter,
+                                            onOpenJob = { job, title ->
+                                                activeJob = job
+                                                activeJobTitle = title
+                                            },
+                                        )
+
+                                        "settings" -> SettingsScreen(
+                                            initialUrl = daemonUrl,
+                                            initialToken = daemonToken,
+                                            tokenFilePath = File(filesDir, "token").absolutePath,
+                                            healthStatus = healthStatus,
+                                            agentDetails = agentDetails,
+                                            checkingHealth = checkingHealth,
+                                            canDrawOverlays = canDrawOverlays,
+                                            themeSettings = themeSettings,
+                                            daemonSettings = daemonSettings,
+                                            onUpdateThemeSettings = { newTheme ->
+                                                themeSettings = newTheme
+                                                AppThemeState.save(this@MainActivity, newTheme)
+                                            },
+                                            onUpdateDaemonSettings = { newDaemonSettings ->
+                                                daemonSettings = newDaemonSettings
+                                                if (newDaemonSettings.defaultAgent.isNotEmpty()) {
+                                                    selectedAgent = newDaemonSettings.defaultAgent
+                                                    DaemonConfig.saveSelectedAgent(this@MainActivity, newDaemonSettings.defaultAgent)
+                                                }
+                                            },
+                                            onOpenOverlayPermission = { openOverlayPermissionSettings() },
+                                            onSaveAndCheckHealth = { newUrl, newToken ->
+                                                val cleanUrl = newUrl.trim().trimEnd('/').ifEmpty { DaemonConfig.DEFAULT_URL }
+                                                val cleanToken = newToken.trim()
+                                                daemonUrl = cleanUrl
+                                                daemonToken = cleanToken
+                                                DaemonConfig.saveConfig(this@MainActivity, cleanUrl, cleanToken)
+                                                refreshAll(forceReconnectSse = true)
+                                            },
+                                            onReloadFileToken = {
+                                                val fileTok = DaemonConfig.readTokenFromFileOnly(this@MainActivity)
+                                                if (fileTok.isNotEmpty()) {
+                                                    daemonToken = fileTok
+                                                    DaemonConfig.saveConfig(this@MainActivity, daemonUrl, fileTok)
+                                                    refreshAll(forceReconnectSse = true)
+                                                }
+                                                fileTok
+                                            },
+                                        )
+
+                                        else -> ChatWorkspaceScreen(
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            projects = projects,
+                                            activeSessionId = activeSessionId,
+                                            activeSessionTitle = activeTitle,
+                                            activeSessionCwd = activeSessionCwd,
+                                            activeSessionAgentId = activeSessionAgent,
+                                            activeSessionModel = activeSessionModel,
+                                            selectedProjectPath = selectedProjectPath,
+                                            selectedAgentId = selectedAgent,
+                                            sessionState = sessionState,
+                                            sessionStatusDetail = sessionStatusDetail,
+                                            timeline = timeline,
+                                            listState = listState,
+                                            agents = healthStatus?.agents ?: agentDetails.map { it.toAgentInfo() },
+                                            agentDetails = agentDetails,
+                                            searchResults = searchResults,
+                                            searchingContent = searchingContent,
+                                            sseConnected = sseConnected,
+                                            sseReconnecting = sseReconnecting,
+                                            healthOk = healthStatus?.ok == true,
+                                            screenThumb = screenThumb,
+                                            screenFull = screenFull,
+                                            screenLoading = screenLoading,
+                                            screenUpdatedLabel = screenUpdatedLabel,
+                                            onSelectSession = { s -> selectSession(s.id, s.cwd) },
+                                            onSelectProjectPath = { path ->
+                                                selectedProjectPath = path
+                                                DaemonConfig.saveSelectedProjectPath(this@MainActivity, path)
+                                            },
+                                            onSelectAgent = { agentId ->
+                                                selectDefaultAgent(agentId)
+                                            },
+                                            onCreateSession = { cwd, agId, model ->
+                                                createNewSessionAndSwitch(
+                                                    cwd = cwd,
+                                                    agentId = agId,
+                                                    model = model,
+                                                )
+                                            },
+                                            onAddProject = { path -> addProjectFolder(path) },
+                                            onTogglePinProject = { proj -> togglePinProject(proj) },
+                                            onRemoveProject = { proj -> removeProjectFolder(proj) },
+                                            onRenameSession = { sess, newTitle -> renameSession(sess, newTitle) },
+                                            onTogglePinSession = { sess -> togglePinSession(sess) },
+                                            onDeleteSession = { sess -> deleteSession(sess) },
+                                            onSearchContent = { query -> searchSessionsContent(query) },
+                                            onClearSearchContent = { searchResults = null },
+                                            onSendMessage = { text -> sendUserMessage(text) },
+                                            onStopSession = { stopActiveSession() },
+                                            onRefreshScreen = { fullRes -> refreshScreenThumbnail(fullRes) },
+                                            onOpenAgentsPage = { currentScreen = "agents" },
+                                            onOpenSettings = { currentScreen = "settings" },
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (!showLeftRail) {
+                            HDivider()
+                            AppCompactNavigationBar(
+                                currentScreen = currentScreen,
+                                runningCount = runningCount,
+                                onNavigate = { dest -> currentScreen = dest },
+                            )
+                        }
                     }
                 }
 
+                // Hộp thoại phê duyệt công cụ
                 val currentApproval = pendingApprovals.firstOrNull()
                 if (currentApproval != null) {
                     ApprovalBottomSheet(
@@ -189,6 +371,28 @@ class MainActivity : ComponentActivity() {
                         },
                     )
                 }
+
+                // Hộp thoại tiến trình Job Sheet (Đăng nhập Agent/GitHub, Cài đặt CLI/Skill/Plugin)
+                val currentJob = activeJob
+                if (currentJob != null) {
+                    JobSheet(
+                        daemonUrl = daemonUrl,
+                        daemonToken = daemonToken,
+                        initialJob = currentJob,
+                        title = activeJobTitle,
+                        onJobFinished = {
+                            jobRefreshCounter++
+                            refreshAgentsDetail()
+                            refreshHealthOnly()
+                        },
+                        onDismiss = {
+                            activeJob = null
+                            jobRefreshCounter++
+                            refreshAgentsDetail()
+                            refreshHealthOnly()
+                        },
+                    )
+                }
             }
         }
     }
@@ -197,7 +401,6 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         canDrawOverlays = Settings.canDrawOverlays(this)
         AgentRunService.refreshOverlayIfRunning()
-        // Kiểm tra lại filesDir/token phòng trường hợp PM vừa đẩy token mới qua USB
         val latestToken = DaemonConfig.loadToken(this)
         val tokenChanged = latestToken != daemonToken && latestToken.isNotEmpty()
         if (tokenChanged) {
@@ -216,11 +419,24 @@ class MainActivity : ComponentActivity() {
 
     // ───────────────────────────── Điều phối mạng & dữ liệu ─────────────────────────────
 
+    private fun selectDefaultAgent(agentId: String) {
+        val clean = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
+        selectedAgent = clean
+        DaemonConfig.saveSelectedAgent(this, clean)
+    }
+
     private fun refreshAll(forceReconnectSse: Boolean = false) {
+        refreshHealthOnly()
+        refreshAgentsDetail()
+        refreshDaemonSettings()
+        syncPendingApprovals()
+        refreshProjectsAndSessions(forceReconnectSse = forceReconnectSse)
+        refreshScreenThumbnail(fullRes = false)
+    }
+
+    private fun refreshHealthOnly() {
         val url = daemonUrl
         val token = daemonToken
-
-        // 1. Kiểm tra /api/health
         checkingHealth = true
         ioScope.launch {
             val h = withContext(Dispatchers.IO) {
@@ -229,67 +445,149 @@ class MainActivity : ComponentActivity() {
             healthStatus = h
             checkingHealth = false
         }
-
-        // 2. Lấy các yêu cầu phê duyệt đang chờ (GET /api/approvals khi mở lại app)
-        ioScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                DaemonApi.fetchApprovals(url, token)
-            }
-            res.onSuccess { list ->
-                if (list.isNotEmpty()) {
-                    val existingIds = pendingApprovals.map { it.approvalId }.toSet()
-                    val merged = pendingApprovals.toMutableList()
-                    for (item in list) {
-                        if (item.approvalId !in existingIds) {
-                            merged.add(item)
-                        }
-                    }
-                    pendingApprovals = merged
-                }
-            }
-        }
-
-        // 3. Lấy danh sách phiên hoặc tạo phiên mặc định
-        ioScope.launch {
-            val res = withContext(Dispatchers.IO) {
-                DaemonApi.fetchSessions(url, token)
-            }
-            res.onSuccess { list ->
-                val sorted = list.asReversed()
-                sessions = sorted
-                val running = sorted.firstOrNull { it.state == "running" }
-                if (running != null) {
-                    AgentRunService.startForSession(
-                        context = this@MainActivity,
-                        sessionId = running.id,
-                        afterSeq = seenSeqs.maxOrNull() ?: 0,
-                        assumeRunning = false,
-                    )
-                }
-                val currentId = activeSessionId
-                when {
-                    currentId != null && sorted.any { it.id == currentId } -> {
-                        val matched = sorted.first { it.id == currentId }
-                        sessionState = matched.state
-                        if (forceReconnectSse || sseStream == null) {
-                            connectSseForSession(currentId, resetTimeline = false)
-                        }
-                    }
-                    sorted.isNotEmpty() -> {
-                        selectSession(sorted.first().id)
-                    }
-                    else -> {
-                        createNewSessionAndSwitch()
-                    }
-                }
-            }
-        }
-
-        // 4. Làm mới ảnh chụp màn hình thu nhỏ
-        refreshScreenThumbnail(fullRes = false)
     }
 
-    private fun selectSession(sessionId: String) {
+    private fun refreshAgentsDetail() {
+        val url = daemonUrl
+        val token = daemonToken
+        loadingAgents = true
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.fetchAgents(url, token)
+            }
+            loadingAgents = false
+            res.onSuccess { list ->
+                agentDetails = list
+                // Đồng bộ sang healthStatus.agents nếu có
+                healthStatus = healthStatus?.copy(agents = list.map { it.toAgentInfo() })
+            }
+        }
+    }
+
+    private fun refreshDaemonSettings() {
+        val url = daemonUrl
+        val token = daemonToken
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.fetchSettings(url, token)
+            }
+            res.onSuccess { s ->
+                daemonSettings = s
+            }
+        }
+    }
+
+    private fun refreshProjectsAndSessions(forceReconnectSse: Boolean = false) {
+        val url = daemonUrl
+        val token = daemonToken
+        ioScope.launch {
+            val projRes = withContext(Dispatchers.IO) {
+                DaemonApi.fetchProjects(url, token)
+            }
+
+            if (projRes.isSuccess) {
+                val loadedProjects = projRes.getOrNull().orEmpty()
+                val finalProjects = loadedProjects.ifEmpty {
+                    listOf(
+                        ProjectItem(
+                            path = selectedProjectPath.ifEmpty { "/home/thanh" },
+                            name = selectedProjectPath.trimEnd('/').substringAfterLast('/').ifEmpty { "thanh" },
+                            pinned = false,
+                            sessions = emptyList(),
+                        ),
+                    )
+                }
+                projects = finalProjects
+                val flatSessions = finalProjects.flatMap { it.sessions }.distinctBy { it.id }
+                sessions = flatSessions
+                reconcileActiveSessionAfterLoad(flatSessions, forceReconnectSse)
+            } else {
+                // Fallback sang GET /api/sessions nếu daemon chưa có /api/projects
+                val sessRes = withContext(Dispatchers.IO) {
+                    DaemonApi.fetchSessions(url, token)
+                }
+                sessRes.onSuccess { list ->
+                    val sorted = list.asReversed()
+                    sessions = sorted
+                    val grouped = sorted.groupBy { it.cwd.ifEmpty { "/home/thanh" } }
+                    val builtProjects = grouped.map { (cwd, sessList) ->
+                        ProjectItem(
+                            path = cwd,
+                            name = cwd.trimEnd('/').substringAfterLast('/').ifEmpty { cwd },
+                            pinned = false,
+                            sessions = sessList,
+                        )
+                    }.ifEmpty {
+                        listOf(
+                            ProjectItem(
+                                path = "/home/thanh",
+                                name = "thanh",
+                                pinned = false,
+                                sessions = emptyList(),
+                            ),
+                        )
+                    }
+                    projects = builtProjects
+                    reconcileActiveSessionAfterLoad(sorted, forceReconnectSse)
+                }
+            }
+        }
+    }
+
+    private fun reconcileActiveSessionAfterLoad(
+        allSessions: List<SessionSummary>,
+        forceReconnectSse: Boolean,
+    ) {
+        val running = allSessions.firstOrNull { it.state == "running" }
+        if (running != null) {
+            AgentRunService.startForSession(
+                context = this@MainActivity,
+                sessionId = running.id,
+                afterSeq = seenSeqs.maxOrNull() ?: 0,
+                assumeRunning = false,
+            )
+        }
+        val currentId = activeSessionId
+        when {
+            currentId != null && allSessions.any { it.id == currentId } -> {
+                val matched = allSessions.first { it.id == currentId }
+                sessionState = matched.state
+                if (forceReconnectSse || sseStream == null) {
+                    connectSseForSession(currentId, resetTimeline = false)
+                }
+            }
+            allSessions.isNotEmpty() -> {
+                val first = allSessions.first()
+                selectSession(first.id, first.cwd)
+            }
+            else -> {
+                createNewSessionAndSwitch(
+                    cwd = selectedProjectPath.ifEmpty { daemonSettings.defaultCwd },
+                    agentId = selectedAgent,
+                )
+            }
+        }
+    }
+
+    private fun updateSessionInLocalLists(
+        sessionId: String?,
+        transform: (SessionSummary) -> SessionSummary,
+    ) {
+        if (sessionId == null) return
+        sessions = sessions.map { if (it.id == sessionId) transform(it) else it }
+        projects = projects.map { proj ->
+            proj.copy(
+                sessions = proj.sessions.map { if (it.id == sessionId) transform(it) else it },
+            )
+        }
+        searchResults = searchResults?.map { if (it.id == sessionId) transform(it) else it }
+    }
+
+    private fun selectSession(sessionId: String, cwd: String? = null) {
+        if (!cwd.isNullOrBlank()) {
+            selectedProjectPath = cwd
+            DaemonConfig.saveSelectedProjectPath(this, cwd)
+        }
         if (activeSessionId == sessionId && sseStream != null) return
         activeSessionId = sessionId
         val matched = sessions.find { it.id == sessionId }
@@ -318,7 +616,6 @@ class MainActivity : ComponentActivity() {
                 sseConnected = connected
                 sseReconnecting = reconnecting
                 if (connected) {
-                    // Khi nối lại thành công, đồng bộ lại danh sách chờ phê duyệt
                     syncPendingApprovals()
                 }
             },
@@ -343,28 +640,129 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    // ───────────────────────────── Thao tác Dự án & Phiên (v2) ─────────────────────────────
+
+    private fun addProjectFolder(path: String) {
+        val clean = path.trim()
+        if (clean.isEmpty()) return
+        val url = daemonUrl
+        val token = daemonToken
+        selectedProjectPath = clean
+        DaemonConfig.saveSelectedProjectPath(this, clean)
+
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.addProject(url, token, clean)
+            }
+            res.onSuccess {
+                refreshProjectsAndSessions()
+            }.onFailure { err ->
+                appendLocalError("Không thêm được dự án \"$clean\": ${err.message}")
+            }
+        }
+    }
+
+    private fun togglePinProject(project: ProjectItem) {
+        val url = daemonUrl
+        val token = daemonToken
+        val nextPinned = !project.pinned
+        projects = projects.map {
+            if (it.path == project.path) it.copy(pinned = nextPinned) else it
+        }
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.updateProjectPin(url, token, project.path, nextPinned)
+            }
+            res.onSuccess {
+                refreshProjectsAndSessions()
+            }.onFailure { err ->
+                appendLocalError("Không ghim được dự án: ${err.message}")
+                refreshProjectsAndSessions()
+            }
+        }
+    }
+
+    private fun removeProjectFolder(project: ProjectItem) {
+        val url = daemonUrl
+        val token = daemonToken
+        projects = projects.filterNot { it.path == project.path }
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.removeProject(url, token, project.path)
+            }
+            res.onSuccess {
+                refreshProjectsAndSessions()
+            }.onFailure { err ->
+                appendLocalError("Không bỏ được dự án khỏi danh sách: ${err.message}")
+                refreshProjectsAndSessions()
+            }
+        }
+    }
+
     private fun createNewSessionAndSwitch(
+        cwd: String = selectedProjectPath,
         agentId: String = selectedAgent,
+        model: String = "",
         onCreated: ((String) -> Unit)? = null,
     ) {
         val url = daemonUrl
         val token = daemonToken
         val chosenAgent = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
+        val chosenCwd = cwd.trim().ifEmpty { "/home/thanh" }
+        val chosenModel = model.trim().ifEmpty {
+            agentDetails.find { it.id.equals(chosenAgent, ignoreCase = true) }?.defaultModel.orEmpty()
+        }
+
+        selectedProjectPath = chosenCwd
+        DaemonConfig.saveSelectedProjectPath(this, chosenCwd)
+
         ioScope.launch {
             val res = withContext(Dispatchers.IO) {
-                DaemonApi.createSession(url, token, agent = chosenAgent, cwd = "/home/thanh")
+                DaemonApi.createSession(
+                    baseUrl = url,
+                    token = token,
+                    agent = chosenAgent,
+                    cwd = chosenCwd,
+                    model = chosenModel,
+                )
             }
             res.onSuccess { newId ->
+                val nowIso = nowIsoString()
                 val newSummary = SessionSummary(
                     id = newId,
                     agent = chosenAgent,
-                    title = "Phiên mới #${newId.take(5)}",
-                    cwd = "/home/thanh",
+                    title = "Phiên mới",
+                    cwd = chosenCwd,
                     state = "idle",
-                    createdAt = nowTimeLabel(),
+                    createdAt = nowIso,
+                    updatedAt = nowIso,
+                    pinned = false,
+                    messageCount = 0,
+                    model = chosenModel,
                 )
                 sessions = listOf(newSummary) + sessions.filterNot { it.id == newId }
-                selectSession(newId)
+                val hasProj = projects.any { it.path == chosenCwd }
+                projects = if (hasProj) {
+                    projects.map { p ->
+                        if (p.path == chosenCwd) {
+                            p.copy(sessions = listOf(newSummary) + p.sessions.filterNot { it.id == newId })
+                        } else {
+                            p
+                        }
+                    }
+                } else {
+                    val projName = chosenCwd.trimEnd('/').substringAfterLast('/').ifEmpty { chosenCwd }
+                    listOf(
+                        ProjectItem(
+                            path = chosenCwd,
+                            name = projName,
+                            pinned = false,
+                            sessions = listOf(newSummary),
+                        ),
+                    ) + projects
+                }
+                selectSession(newId, chosenCwd)
+                refreshProjectsAndSessions()
                 onCreated?.invoke(newId)
             }.onFailure { err ->
                 appendLocalError("Không tạo được phiên mới: ${err.message ?: "kiểm tra kết nối daemon"}")
@@ -372,10 +770,109 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun renameSession(session: SessionSummary, newTitle: String) {
+        val clean = newTitle.trim()
+        if (clean.isEmpty()) return
+        val url = daemonUrl
+        val token = daemonToken
+        updateSessionInLocalLists(session.id) { it.copy(title = clean) }
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.updateSession(url, token, session.id, title = clean)
+            }
+            res.onSuccess {
+                refreshProjectsAndSessions()
+            }.onFailure { err ->
+                appendLocalError("Đổi tên phiên thất bại: ${err.message}")
+            }
+        }
+    }
+
+    private fun togglePinSession(session: SessionSummary) {
+        val url = daemonUrl
+        val token = daemonToken
+        val nextPin = !session.pinned
+        updateSessionInLocalLists(session.id) { it.copy(pinned = nextPin) }
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.updateSession(url, token, session.id, pinned = nextPin)
+            }
+            res.onSuccess {
+                refreshProjectsAndSessions()
+            }.onFailure { err ->
+                appendLocalError("Không ghim được phiên: ${err.message}")
+            }
+        }
+    }
+
+    private fun deleteSession(session: SessionSummary) {
+        val url = daemonUrl
+        val token = daemonToken
+        val wasActive = activeSessionId == session.id
+        sessions = sessions.filterNot { it.id == session.id }
+        projects = projects.map { p ->
+            p.copy(sessions = p.sessions.filterNot { it.id == session.id })
+        }
+        searchResults = searchResults?.filterNot { it.id == session.id }
+
+        if (wasActive) {
+            sseStream?.stop()
+            sseStream = null
+            timeline = emptyList()
+            val nextSession = sessions.firstOrNull { it.cwd == session.cwd } ?: sessions.firstOrNull()
+            if (nextSession != null) {
+                selectSession(nextSession.id, nextSession.cwd)
+            } else {
+                activeSessionId = null
+                sessionState = "idle"
+            }
+        }
+
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.deleteSession(url, token, session.id)
+            }
+            res.onSuccess {
+                AgentRunService.notifySessionStopped(session.id)
+                refreshProjectsAndSessions()
+            }.onFailure { err ->
+                appendLocalError("Xoá phiên thất bại: ${err.message}")
+                refreshProjectsAndSessions()
+            }
+        }
+    }
+
+    private fun searchSessionsContent(query: String) {
+        val clean = query.trim()
+        if (clean.isEmpty()) {
+            searchResults = null
+            return
+        }
+        val url = daemonUrl
+        val token = daemonToken
+        searchingContent = true
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.searchSessions(url, token, clean)
+            }
+            searchingContent = false
+            res.onSuccess { list ->
+                searchResults = list
+            }.onFailure { err ->
+                appendLocalError("Tìm kiếm thất bại: ${err.message}")
+            }
+        }
+    }
+
+    // ───────────────────────────── Gửi tin nhắn & Dừng phiên ─────────────────────────────
+
     private fun sendUserMessage(text: String) {
         val currentId = activeSessionId
         if (currentId == null) {
-            createNewSessionAndSwitch(selectedAgent) { createdId ->
+            createNewSessionAndSwitch(
+                cwd = selectedProjectPath,
+                agentId = selectedAgent,
+            ) { createdId ->
                 postMessageToSession(createdId, text)
             }
         } else {
@@ -387,7 +884,6 @@ class MainActivity : ComponentActivity() {
         val url = daemonUrl
         val token = daemonToken
 
-        // Hiển thị ngay bong bóng tin nhắn của người dùng; khi SSE user_text về sẽ khớp lại theo nội dung
         val optimistic = TimelineItem.UserMessage(
             id = "opt-${System.currentTimeMillis()}",
             seq = -1,
@@ -396,8 +892,9 @@ class MainActivity : ComponentActivity() {
         )
         timeline = timeline + optimistic
         sessionState = "running"
-        sessions = sessions.map {
-            if (it.id == sessionId) it.copy(state = "running") else it
+        val nowIso = nowIsoString()
+        updateSessionInLocalLists(sessionId) {
+            it.copy(state = "running", updatedAt = nowIso, messageCount = it.messageCount + 1)
         }
         updateSessionTitleIfNeeded(sessionId, text)
 
@@ -414,9 +911,7 @@ class MainActivity : ComponentActivity() {
             }
             res.onFailure { err ->
                 sessionState = "error"
-                sessions = sessions.map {
-                    if (it.id == sessionId) it.copy(state = "error") else it
-                }
+                updateSessionInLocalLists(sessionId) { it.copy(state = "error") }
                 AgentRunService.notifySessionStopped(sessionId)
                 appendLocalError("Gửi tin nhắn thất bại: ${err.message ?: "lỗi kết nối"}")
             }
@@ -438,16 +933,12 @@ class MainActivity : ComponentActivity() {
             res.onSuccess {
                 sessionState = "idle"
                 sessionStatusDetail = ""
-                sessions = sessions.map {
-                    if (it.id == sessionId) it.copy(state = "idle") else it
-                }
+                updateSessionInLocalLists(sessionId) { it.copy(state = "idle") }
                 AgentRunService.notifySessionStopped(sessionId)
             }.onFailure { err ->
                 sessionState = "idle"
                 sessionStatusDetail = ""
-                sessions = sessions.map {
-                    if (it.id == sessionId) it.copy(state = "idle") else it
-                }
+                updateSessionInLocalLists(sessionId) { it.copy(state = "idle") }
                 AgentRunService.notifySessionStopped(sessionId)
                 appendLocalError("Không dừng được phiên: ${err.message}")
             }
@@ -587,7 +1078,6 @@ class MainActivity : ComponentActivity() {
                     DaemonApi.buildFallbackSummary(tool, inputVal)
                 }
 
-                // Khép lại bong bóng assistant_text đang stream trước khi bước sang tool_use mới
                 val list = timeline.map {
                     if (it is TimelineItem.AssistantMessage && it.partial) it.copy(partial = false) else it
                 }.toMutableList()
@@ -633,7 +1123,6 @@ class MainActivity : ComponentActivity() {
                     )
                     timeline = list
                 }
-                // Tự động chụp lại thumbnail màn hình sau mỗi tool_result (theo đúng spec)
                 refreshScreenThumbnail(fullRes = false)
             }
 
@@ -679,9 +1168,7 @@ class MainActivity : ComponentActivity() {
                 val detail = json.optString("detail", "")
                 sessionState = state
                 sessionStatusDetail = detail
-                sessions = sessions.map {
-                    if (it.id == sessionId) it.copy(state = state) else it
-                }
+                updateSessionInLocalLists(sessionId) { it.copy(state = state) }
                 if (state == "running") {
                     AgentRunService.startForSession(
                         context = this,
@@ -710,9 +1197,7 @@ class MainActivity : ComponentActivity() {
 
                 sessionState = "idle"
                 sessionStatusDetail = ""
-                sessions = sessions.map {
-                    if (it.id == sessionId) it.copy(state = "idle") else it
-                }
+                updateSessionInLocalLists(sessionId) { it.copy(state = "idle", updatedAt = nowIsoString()) }
                 timeline = timeline.map {
                     if (it is TimelineItem.AssistantMessage && it.partial) it.copy(partial = false) else it
                 } + TimelineItem.TurnResult(
@@ -736,11 +1221,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateSessionTitleIfNeeded(sessionId: String, firstMessage: String) {
-        val shortTitle = firstMessage.trim().replace("\n", " ").take(42)
+        val shortTitle = firstMessage.trim().replace("\n", " ").take(60)
         if (shortTitle.isEmpty()) return
-        sessions = sessions.map { s ->
-            if (s.id == sessionId && (s.title.startsWith("Phiên") || s.title.isBlank())) {
-                s.copy(title = shortTitle)
+        updateSessionInLocalLists(sessionId) { s ->
+            if (s.title == "Phiên mới" || s.title.startsWith("Phiên mới") || s.title.isBlank()) {
+                s.copy(title = shortTitle, updatedAt = nowIsoString())
             } else {
                 s
             }
@@ -775,4 +1260,7 @@ class MainActivity : ComponentActivity() {
 
     private fun nowTimeLabel(): String =
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
+
+    private fun nowIsoString(): String =
+        SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).format(Date())
 }

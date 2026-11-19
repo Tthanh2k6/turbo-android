@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { createV2, sessionSummary } from './v2.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
@@ -80,13 +81,15 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
   for await (const chunk of req) {
     total += chunk.length;
     if (total > maxBytes) {
-      throw new Error('Payload too large');
+      throw Object.assign(new Error('Payload too large'), { status: 413 });
     }
     chunks.push(chunk);
   }
   const raw = Buffer.concat(chunks).toString('utf8').trim();
   if (!raw) return {};
-  return JSON.parse(raw);
+  const body = JSON.parse(raw);
+  if (!body || typeof body !== 'object' || Array.isArray(body)) throw Object.assign(new Error('JSON object required'), { status: 400 });
+  return body;
 }
 
 function sendJson(res, statusCode, payload) {
@@ -132,6 +135,7 @@ export function createDaemon(options = {}) {
   }
 
   function appendJsonlLine(sessionId, obj) {
+    if (!sessions.has(sessionId) || sessions.get(sessionId).deleted) return;
     try {
       fsSync.mkdirSync(sessionsDir, { recursive: true });
       fsSync.appendFileSync(sessionFilePath(sessionId), `${JSON.stringify(obj)}\n`, 'utf8');
@@ -170,6 +174,7 @@ export function createDaemon(options = {}) {
           try {
             const parsed = JSON.parse(line);
             if (parsed._meta) {
+              for (const key of ['updatedAt', 'pinned', 'model']) if (parsed[key] !== undefined) session[key] = parsed[key];
               if (parsed.agent) session.agent = parsed.agent;
               if (parsed.title) session.title = parsed.title;
               if (parsed.cwd) session.cwd = parsed.cwd;
@@ -178,6 +183,8 @@ export function createDaemon(options = {}) {
               if (parsed.claudeSessionId) session.vendorSessionIds.claude = parsed.claudeSessionId;
               session.claudeSessionId = session.vendorSessionIds.claude || null;
             } else if (typeof parsed.seq === 'number' && typeof parsed.type === 'string') {
+              session.updatedAt = parsed.ts || session.updatedAt;
+              if (parsed.type === 'user_text' || (parsed.type === 'assistant_text' && !parsed.partial)) session.messageCount = (session.messageCount || 0) + 1;
               session.events.push(parsed);
               if (session.events.length > 500) session.events.shift();
               if (parsed.seq >= session.nextSeq) {
@@ -197,6 +204,9 @@ export function createDaemon(options = {}) {
   }
 
   function emitEvent(session, payload) {
+    if (session.deleted) return;
+    session.updatedAt = new Date().toISOString();
+    if (payload.type === 'user_text' || (payload.type === 'assistant_text' && !payload.partial)) session.messageCount = (session.messageCount || 0) + 1;
     const event = {
       seq: session.nextSeq++,
       ts: new Date().toISOString(),
@@ -223,6 +233,7 @@ export function createDaemon(options = {}) {
   }
 
   function saveSessionMeta(session) {
+    if (session.deleted) return;
     appendJsonlLine(session.id, {
       _meta: true,
       id: session.id,
@@ -230,6 +241,9 @@ export function createDaemon(options = {}) {
       title: session.title,
       cwd: session.cwd,
       createdAt: session.createdAt,
+      updatedAt: session.updatedAt || session.createdAt,
+      pinned: Boolean(session.pinned),
+      model: session.model || '',
       claudeSessionId: session.claudeSessionId,
       vendorSessionIds: session.vendorSessionIds
     });
@@ -334,6 +348,7 @@ export function createDaemon(options = {}) {
   }
 
   function stopSession(session) {
+    session.turnEpoch = (session.turnEpoch || 0) + 1;
     cancelSessionApprovals(session.id, 'Người dùng đã bấm Dừng');
     for (const key of recentlyApproved.keys()) {
       if (key.startsWith(`${session.id}:`)) recentlyApproved.delete(key);
@@ -363,9 +378,15 @@ export function createDaemon(options = {}) {
     adapters[session.agent]?.stop(session);
   }
 
+  const v2 = createV2({ options, sessions, sessionsDir, mcpConfigPath, readBody: readJsonBody, sendJson, saveSessionMeta, stopSession,
+    forgetSession: session => adapters[session.agent]?.forget?.(session),
+    isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)) });
+
   const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
-    isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent)),
+    isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)),
+    adapterConfig: v2.adapterConfig,
+    opencodeTurnTimeoutMs: options.opencodeTurnTimeoutMs,
     opencodePort: options.opencodePort, opencodeBaseUrl: options.opencodeBaseUrl, opencodeIdleMs: options.opencodeIdleMs };
   const adapters = {
     claude: createClaudeAdapter(adapterContext),
@@ -394,6 +415,8 @@ export function createDaemon(options = {}) {
         return;
       }
 
+      if (await v2.handle(req, res, url)) return;
+
       if (method === 'GET' && pathname === '/api/audit/verify') {
         sendJson(res, 200, auditLog.verifyAuditChain());
         return;
@@ -412,32 +435,23 @@ export function createDaemon(options = {}) {
         return;
       }
 
-      // GET /api/sessions
-      if (method === 'GET' && pathname === '/api/sessions') {
-        const list = Array.from(sessions.values())
-          .map((s) => ({
-            id: s.id,
-            agent: s.agent,
-            title: s.title,
-            cwd: s.cwd,
-            state: s.state,
-            createdAt: s.createdAt
-          }))
-          .sort((a, b) => (a.createdAt < b.createdAt ? 1 : -1));
-        sendJson(res, 200, list);
-        return;
-      }
-
       // POST /api/sessions
       if (method === 'POST' && pathname === '/api/sessions') {
         const body = await readJsonBody(req);
-        if (!adapters[body.agent || 'claude']) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
+        const agent = body.agent || v2.settings.defaultAgent;
+        if (!Object.hasOwn(adapters, agent)) { sendJson(res, 400, { error: 'Unsupported agent' }); return; }
+        if (body.model !== undefined && (typeof body.model !== 'string' || body.model.length > 200 || /[\0\r\n]/.test(body.model))) { sendJson(res, 400, { error: 'Invalid model' }); return; }
+        if (body.cwd !== undefined && (typeof body.cwd !== 'string' || !body.cwd || /[\0\r\n]/.test(body.cwd))) { sendJson(res, 400, { error: 'Invalid cwd' }); return; }
         const id = crypto.randomUUID();
         const session = {
           id,
-          agent: String(body.agent || 'claude'),
+          agent,
+          model: (body.model && body.model !== 'default') ? body.model : v2.modelFor(agent),
+          pinned: false,
+          updatedAt: new Date().toISOString(),
+          messageCount: 0,
           title: String(body.title || 'Phiên mới'),
-          cwd: String(body.cwd || THANH_HOME),
+          cwd: String(body.cwd || v2.settings.defaultCwd),
           state: 'idle',
           createdAt: new Date().toISOString(),
           claudeSessionId: null,
@@ -451,14 +465,7 @@ export function createDaemon(options = {}) {
         await ensureSessionsDir();
         sessions.set(id, session);
         saveSessionMeta(session);
-        sendJson(res, 200, {
-          id: session.id,
-          agent: session.agent,
-          title: session.title,
-          cwd: session.cwd,
-          state: session.state,
-          createdAt: session.createdAt
-        });
+        sendJson(res, 200, sessionSummary(session));
         return;
       }
 
@@ -483,8 +490,15 @@ export function createDaemon(options = {}) {
           sendJson(res, 409, { error: `${session.agent} is busy; stop or wait for the current turn` }); return;
         }
 
+        if (session.preparing) { sendJson(res, 409, { error: 'Session is preparing a turn' }); return; }
+        session.preparing = true;
+        const epoch = session.turnEpoch || 0;
+        try { await v2.prepareSession(); } finally { session.preparing = false; }
+        if (session.deleted) { sendJson(res, 404, { error: 'Session was deleted' }); return; }
+        if ((session.turnEpoch || 0) !== epoch) { sendJson(res, 409, { error: 'Turn was stopped during preparation' }); return; }
+
         if (session.title === 'Phiên mới') {
-          session.title = oneLine(text, 48);
+          session.title = Array.from(text.replace(/\s+/g, ' ')).slice(0, 60).join('');
           saveSessionMeta(session);
         }
 
@@ -506,7 +520,15 @@ export function createDaemon(options = {}) {
           detail: runningDetail
         });
 
-        adapters[session.agent].send(session, text);
+        try {
+          Promise.resolve(adapters[session.agent].send(session, text)).catch(err => {
+            emitEvent(session, { type: 'error', message: err.message });
+            emitEvent(session, { type: 'status', state: 'error' });
+          });
+        } catch (err) {
+          emitEvent(session, { type: 'error', message: err.message });
+          emitEvent(session, { type: 'status', state: 'error' });
+        }
 
         sendJson(res, 202, { ok: true, seq: userEv.seq });
         return;
@@ -700,7 +722,7 @@ export function createDaemon(options = {}) {
         auditLog.append({ type: 'policy_deny', tool: 'screenshot', decision: 'deny',
           by: 'policy', summary: summarizeToolUse('screenshot') });
       }
-      sendJson(res, err?.code === 'POLICY_DENY' ? 403 : 500, { error: err?.message || String(err) });
+      sendJson(res, err?.code === 'POLICY_DENY' ? 403 : err.status || (err instanceof SyntaxError ? 400 : 500), { error: err?.message || String(err) });
     }
   }
 
@@ -711,7 +733,8 @@ export function createDaemon(options = {}) {
     pendingApprovals,
     handleRequest,
     emitEvent,
-    loadSessionsFromDisk
+    loadSessionsFromDisk,
+    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); }
   };
 }
 
@@ -722,6 +745,7 @@ export function startDaemonServer(options = {}) {
   const server = http.createServer((req, res) => {
     daemon.handleRequest(req, res);
   });
+  server.on('close', () => daemon.shutdown());
 
   return new Promise((resolve, reject) => {
     server.once('error', reject);

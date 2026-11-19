@@ -1,0 +1,122 @@
+# Daemon architecture and v2 API
+
+## 1. Scope
+
+This document describes the daemon side of `SPEC_V2.md`; it does not document or
+change the Android app. The runtime target is dependency-free Node 22 ESM.
+
+## 2. Request flow
+
+`createDaemon(options)` authenticates the app or scoped MCP token, dispatches v2
+management routes through `createV2(ctx)`, and retains the existing chat, SSE,
+approval, screen, and internal-tool handlers. Request bodies must be JSON objects.
+
+## 3. Modules
+
+| Module | Responsibility |
+| --- | --- |
+| `daemon/turbo-android-d.mjs` | Session JSONL, event ring/replay, auth, approvals, adapter lifecycle |
+| `daemon/v2.mjs` | Management routes, persistence, CLI discovery and config preparation |
+| `daemon/jobs.mjs` | Jobs, PTY login, bounded UTF-8 output, URL/code extraction, input and cancellation |
+| `daemon/user-files.mjs` | Directory/skill/registry operations under user permissions |
+| `daemon/mcp-registry.mjs` | Server validation, immutable built-in server, config generation, MCP initialize/tools-list probe |
+| `daemon/adapters/*.mjs` | Claude stream, Codex RPC, Gemini stream, OpenCode HTTP/SSE |
+
+## 4. Routes
+
+All routes below require the app bearer token and return JSON.
+
+| Method | Route |
+| --- | --- |
+| GET, POST, PATCH, DELETE | `/api/projects` (DELETE uses `?path=`) |
+| GET | `/api/fs/dirs?path=` |
+| GET, POST | `/api/sessions` (GET accepts `?query=`) |
+| PATCH, DELETE | `/api/sessions/:id` |
+| GET | `/api/agents` |
+| PATCH | `/api/agents/:id` |
+| POST | `/api/agents/:id/install`, `/update`, `/login` |
+| GET, DELETE | `/api/jobs/:id` |
+| POST | `/api/jobs/:id/input` |
+| GET, PATCH | `/api/github` |
+| POST | `/api/github/login`, `/api/github/logout` |
+| GET, POST | `/api/mcp` |
+| PATCH, DELETE | `/api/mcp/:name` |
+| POST | `/api/mcp/:name/test` |
+| GET, PATCH, DELETE | `/api/skills` (DELETE uses `?path=`) |
+| POST | `/api/skills/install` |
+| GET | `/api/plugins` |
+| POST | `/api/plugins/install`, `/enable`, `/disable`, `/uninstall` |
+| GET, PATCH | `/api/settings` |
+
+Plugin actions take `{agent, name}`; `plugin` is accepted as a name alias.
+Installed CLI help determines available actions and the Codex `add`/`remove`
+aliases. Unsupported actions return HTTP 422 without running a guessed command.
+Plugin lists contain per-agent `{agent, plugins, marketplaces, error?}` entries.
+MCP GET returns `{servers, found}`, with read-only vendor discoveries in `found`.
+MCP POST accepts `{name, command, args, env, url, enabled, agents}` or
+`{name, server:{...}}`; only one of command and URL is allowed.
+
+## 5. Storage
+
+- Root-owned `/var/lib/turbo-android/{settings,projects,agents}.json` use atomic replacement.
+- Session `*.jsonl` metadata adds model, pinned, and updatedAt. Message counts are
+  reconstructed from user and final assistant events. Search reads the full
+  persisted transcript, including entries outside the 500-event SSE ring.
+- Removing a project persists a hidden entry and leaves its sessions/files intact.
+- `/home/thanh/.turbo-android/mcp.json` is owned/written by `thanh`. Registry edits
+  are serialized. Generated adapter files are root-owned, group-readable, and
+  contain no app or MCP bearer token.
+- Jobs are in-memory; output retains the last 200 lines. Restart does not resume jobs.
+- Skills use the three roots specified by the contract. Mutations reject root
+  paths, traversal and symlink components; disabling renames to `.disabled`.
+
+## 6. Adapter configuration
+
+New sessions inherit the selected agent's default model. Claude receives
+`--model` and a merged `--mcp-config`; Codex receives model/MCP `-c` overrides and
+RPC model fields. Gemini receives `-m`, allowed server names, and an isolated
+system settings file via the documented
+[`GEMINI_CLI_SYSTEM_SETTINGS_PATH`](https://geminicli.com/docs/reference/configuration/).
+Remote MCP entries use Claude's HTTP type, Gemini's `httpUrl`, Codex's `url`, and
+OpenCode's remote config shape.
+
+OpenCode probes `/global/health`, reuses an existing healthy server, and otherwise
+spawns `serve` with `OPENCODE_CONFIG_CONTENT`. Runtime `/mcp` additions bind the
+built-in server to the active local session; removed managed servers disconnect.
+One turn per directory prevents a shared MCP instance from receiving another
+session's identity. Separate directories can run concurrently.
+
+## 7. OpenCode event contract
+
+Every scoped request, including `/event`, supplies the documented `directory`
+query. Session creation sends only supported body fields. Prompts use
+`/session/:id/prompt_async` and `{providerID, modelID}`, defaulting to
+`opencode/deepseek-v4.1-flash-free`.
+
+Text arrives through `message.part.updated` and `message.part.delta`; tool
+results through tool parts; usage through `message.updated`; completion through
+`session.status` idle or `session.idle`; failures through `session.error` or
+assistant message errors. User message echoes and unknown session IDs are ignored.
+Permissions use `permission.asked` (`permission.updated` remains a legacy alias),
+the documented deprecated session permission response, and the current
+`/permission/:requestID/reply` fallback with `{reply}`.
+
+Disconnected event streams fail the active turn. A 30-minute turn watchdog aborts
+stalled work; STOP aborts externally hosted sessions too. Only owned serve
+processes are killed on idle/shutdown. No vendor history is deleted.
+
+## 8. Verification and device checks
+
+Run the commands in `agent.md`. Tests cover authenticated management routes,
+persistence, jobs, registry concurrency, skills confinement, MCP probes and
+schema-backed HTTP/SSE OpenCode simulations.
+
+Device checks still required: Node 22 execution, chroot ownership and directory
+permissions, real vendor installs/logins and plugin command availability,
+Gemini settings precedence, and a live OpenCode turn with Android MCP tools.
+The browser flag is storage only; the CDP bridge is not implemented.
+
+## 9. Documentation changelog
+
+- 2026-11-19: Documented daemon v2 routes, storage, process ownership, adapter
+  configuration and OpenCode 1.19.6 schema regression coverage.

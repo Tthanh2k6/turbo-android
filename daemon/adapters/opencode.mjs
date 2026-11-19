@@ -1,10 +1,9 @@
-import fsSync from 'node:fs';
 import http from 'node:http';
+import crypto from 'node:crypto';
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
 
-const THANH_HOME_OC = '/home/thanh';
 export const FREE_MODEL = 'deepseek-v4.1-flash-free';
 export const LOGIN_ERROR =
   'OpenCode chưa đăng nhập, mở terminal chạy `opencode auth` bằng user thanh rồi thử lại.';
@@ -29,14 +28,14 @@ function normalizeToolName(raw) {
 function mapPermissionToPolicyInput(props) {
   const perm = props.permission && typeof props.permission === 'object' ? props.permission : props;
   const permId = String(perm.id || props.id || props.permissionID || props.permissionId || '');
-  const rawType = String(perm.type || perm.tool || props.type || props.tool || '');
+  const rawType = String((typeof props.permission === 'string' ? props.permission : '') || perm.type || perm.tool || props.type || props.tool || '');
   const metadata =
     (perm.metadata && typeof perm.metadata === 'object' ? perm.metadata : null) ||
     (props.metadata && typeof props.metadata === 'object' ? props.metadata : null) ||
     (perm.input && typeof perm.input === 'object' ? perm.input : null) ||
     (props.input && typeof props.input === 'object' ? props.input : null) ||
     {};
-  const pattern = perm.pattern ?? props.pattern;
+  const pattern = perm.patterns ?? props.patterns ?? perm.pattern ?? props.pattern;
   const patternStr = Array.isArray(pattern) ? pattern.join(' ') : String(pattern ?? '');
   const tool = normalizeToolName(rawType || (metadata.command ? 'Bash' : metadata.file_path || metadata.filePath || metadata.path ? 'Edit' : 'tool'));
 
@@ -63,10 +62,19 @@ function mapPermissionToPolicyInput(props) {
   };
 }
 
+export function parseModel(value) {
+  if (!value) return { providerID: 'opencode', modelID: FREE_MODEL };
+  if (typeof value === 'object' && value.providerID && value.modelID) return value;
+  const split = String(value).indexOf('/');
+  if (split < 1 || split === value.length - 1) throw new Error('OpenCode model must be provider/model');
+  return { providerID: value.slice(0, split), modelID: value.slice(split + 1) };
+}
+
 export function createOpenCodeAdapter(ctx) {
   const emit = ctx.emitEvent;
   const states = new Map();
   const byVendorId = new Map();
+  const configuredMcp = new Map();
 
   const port = Number(
     ctx.opencodePort ||
@@ -78,9 +86,9 @@ export function createOpenCodeAdapter(ctx) {
 
   let serverProc = null;
   let serverHolder = { proc: null, stopTimer: null };
-  let sseReq = null;
-  let sseConnected = false;
-  let sseConnectPromise = null;
+  const streams = new Map();
+  let startup = null;
+  let externalServer = false;
   let idleTimer = null;
 
   function hasBusySession() {
@@ -99,14 +107,10 @@ export function createOpenCodeAdapter(ctx) {
 
   function shutdownServer() {
     clearIdleTimer();
-    if (sseReq) {
-      try {
-        sseReq.destroy();
-      } catch {}
-      sseReq = null;
-    }
-    sseConnected = false;
-    sseConnectPromise = null;
+    for (const stream of streams.values()) { stream.closing = true; stream.req?.destroy(); }
+    streams.clear();
+    for (const st of states.values()) clearTimeout(st.watchdog);
+    externalServer = false;
     if (serverProc && serverProc.exitCode === null) {
       serverHolder.proc = serverProc;
       stopProcess(serverHolder);
@@ -143,6 +147,7 @@ export function createOpenCodeAdapter(ctx) {
 
   function failTurn(session, st, err) {
     if (!st || st.failed || st.stopped || st.finished) return;
+    clearTimeout(st.watchdog);
     st.failed = true;
     st.busy = false;
     st.partialText = '';
@@ -156,6 +161,7 @@ export function createOpenCodeAdapter(ctx) {
   function completeTurn(session, st) {
     if (!st || st.finished || st.stopped || st.failed) return;
     flushPartialText(session, st);
+    clearTimeout(st.watchdog);
     st.finished = true;
     st.busy = false;
     emit(session, {
@@ -174,9 +180,10 @@ export function createOpenCodeAdapter(ctx) {
     scheduleIdleShutdown();
   }
 
-  function httpJson(method, pathname, body, cwd) {
+  function httpJson(method, pathname, body, cwd, timeout = 30000) {
     return new Promise((resolve, reject) => {
       const url = new URL(pathname, baseUrl);
+      if (cwd) url.searchParams.set('directory', cwd);
       const payload = body !== undefined ? Buffer.from(JSON.stringify(body), 'utf8') : null;
       const req = http.request(
         url,
@@ -190,9 +197,9 @@ export function createOpenCodeAdapter(ctx) {
                   'Content-Length': payload.length
                 }
               : {}),
-            ...(cwd ? { 'x-opencode-directory': cwd } : {})
+            ...(cwd ? { 'x-opencode-directory': encodeURIComponent(cwd) } : {})
           },
-          timeout: 30000
+          timeout
         },
         (res) => {
           const chunks = [];
@@ -225,7 +232,7 @@ export function createOpenCodeAdapter(ctx) {
     const opencodeId = session.vendorSessionIds.opencode;
     if (!opencodeId || !permId) return;
     const responseVal = decision === 'allow' ? 'once' : 'reject';
-    const payload = { response: responseVal, decision: decision === 'allow' ? 'allow' : 'deny' };
+    const payload = { response: responseVal };
     const primary = await httpJson(
       'POST',
       `/session/${encodeURIComponent(opencodeId)}/permissions/${encodeURIComponent(permId)}`,
@@ -233,13 +240,14 @@ export function createOpenCodeAdapter(ctx) {
       session.cwd
     );
     if (primary.status === 404) {
-      await httpJson(
+      const fallback = await httpJson(
         'POST',
-        `/session/${encodeURIComponent(opencodeId)}/permission/${encodeURIComponent(permId)}`,
-        payload,
+        `/permission/${encodeURIComponent(permId)}/reply`,
+        { reply: responseVal },
         session.cwd
       );
-    }
+      if (fallback.status >= 400) throw new Error(`OpenCode permission reply HTTP ${fallback.status}: ${fallback.raw}`);
+    } else if (primary.status >= 400) throw new Error(`OpenCode permission reply HTTP ${primary.status}: ${primary.raw}`);
   }
 
   async function handlePermissionEvent(session, st, props) {
@@ -291,11 +299,6 @@ export function createOpenCodeAdapter(ctx) {
     if (vendorId && byVendorId.has(vendorId)) {
       return byVendorId.get(vendorId);
     }
-    for (const [sessionId, st] of states.entries()) {
-      if (st.busy && !st.stopped && !st.finished && !st.failed) {
-        return st.session;
-      }
-    }
     return null;
   }
 
@@ -331,21 +334,32 @@ export function createOpenCodeAdapter(ctx) {
       return;
     }
     if (!obj || typeof obj !== 'object') return;
+    if (obj.payload) obj = obj.payload;
 
     const props =
       obj.properties && typeof obj.properties === 'object'
         ? { ...obj, ...obj.properties }
         : obj;
-    const type = String(sseEventName || obj.type || '');
+    const type = String(obj.type || sseEventName || '');
 
     const session = resolveSessionForEvent(props);
     if (!session) return;
     const st = states.get(session.id);
-    if (!st || st.stopped || st.finished || st.failed) return;
+    if (!st || !st.promptSent || st.stopped || st.finished || st.failed) return;
 
-    if (type === 'message.part.updated' || type === 'message.delta' || type === 'assistant_text') {
+    if (type === 'message.part.delta') {
+      if (props.field !== 'text' || st.userMessages.has(props.messageID)) return;
+      const delta = String(props.delta || '');
+      st.partTexts.set(props.partID, (st.partTexts.get(props.partID) || '') + delta);
+      st.partialText += delta;
+      if (delta) emit(session, { type: 'assistant_text', text: delta, partial: true });
+      return;
+    }
+
+    if (type === 'message.part.updated') {
       const part = props.part && typeof props.part === 'object' ? props.part : props;
-      const partType = String(part.type || (type === 'assistant_text' ? 'text' : ''));
+      const partType = String(part.type || '');
+      if (st.userMessages.has(part.messageID)) return;
 
       if (partType === 'tool' || partType === 'tool_use') {
         const toolUseId = String(part.callID || part.toolUseId || part.tool_id || part.id || 'tool-1');
@@ -398,8 +412,10 @@ export function createOpenCodeAdapter(ctx) {
         return;
       }
 
+      if (partType !== 'text') return;
       const delta = props.delta ?? part.delta;
       if (typeof delta === 'string' && delta) {
+        st.partTexts.set(part.id, (st.partTexts.get(part.id) || '') + delta);
         st.partialText += delta;
         emit(session, { type: 'assistant_text', text: delta, partial: true });
         return;
@@ -426,42 +442,10 @@ export function createOpenCodeAdapter(ctx) {
       return;
     }
 
-    if (type === 'tool_use' || type === 'tool.started') {
-      const toolUseId = String(props.toolUseId || props.tool_id || props.callID || props.id || 'tool-1');
-      const tool = normalizeToolName(props.tool || props.tool_name || props.name || '');
-      const rawInput = props.input ?? props.parameters ?? props.args ?? {};
-      const input = rawInput && typeof rawInput === 'object' ? rawInput : {};
-      flushPartialText(session, st);
-      st.emittedTools.add(toolUseId);
-      const summary = summarizeToolUse(tool, input);
-      if (!tool.startsWith('mcp__android__')) {
-        st.nativeTools.set(toolUseId, { tool, summary });
-      }
-      emit(session, { type: 'tool_use', toolUseId, tool, input, summary });
-      return;
-    }
-
-    if (type === 'tool_result' || type === 'tool.completed') {
-      const toolUseId = String(props.toolUseId || props.tool_id || props.callID || props.id || 'tool-1');
-      const ok = props.ok !== undefined ? Boolean(props.ok) : !props.is_error && !props.error && props.status !== 'error';
-      const text = String(props.output ?? props.text ?? props.content ?? props.error ?? '').slice(0, 500);
-      st.completedTools.add(toolUseId);
-      if (st.nativeTools.has(toolUseId)) {
-        ctx.auditLog.append({
-          type: 'tool_executed',
-          session: session.id,
-          ...st.nativeTools.get(toolUseId),
-          decision: ok ? 'allow' : 'error',
-          by: 'agent'
-        });
-        st.nativeTools.delete(toolUseId);
-      }
-      emit(session, { type: 'tool_result', toolUseId, ok, text, hasImage: false });
-      return;
-    }
-
-    if (type === 'message.updated' || type === 'message.completed') {
+    if (type === 'message.updated') {
       const info = props.info && typeof props.info === 'object' ? props.info : props;
+      if (info.role === 'user') { st.userMessages.add(info.id); return; }
+      if (info.error) { failTurn(session, st, new Error(info.error.data?.message || info.error.message || 'OpenCode message error')); return; }
       updateUsageFrom(st, info);
       if ((info.role === 'assistant' || !info.role) && typeof info.text === 'string' && info.text) {
         st.partialText = '';
@@ -471,10 +455,8 @@ export function createOpenCodeAdapter(ctx) {
     }
 
     if (
-      type === 'permission.updated' ||
-      type === 'permission.asked' ||
-      type === 'permission.requested' ||
-      type === 'permission_request'
+      type === 'permission.updated' || // Compatibility with older servers; 1.19.6 emits permission.asked.
+      type === 'permission.asked'
     ) {
       handlePermissionEvent(session, st, props).catch((err) => {
         failTurn(session, st, err);
@@ -484,9 +466,7 @@ export function createOpenCodeAdapter(ctx) {
 
     if (
       type === 'session.status' ||
-      type === 'session.idle' ||
-      type === 'turn.completed' ||
-      type === 'result'
+      type === 'session.idle'
     ) {
       updateUsageFrom(st, props);
       if (type === 'session.status') {
@@ -496,13 +476,13 @@ export function createOpenCodeAdapter(ctx) {
           failTurn(session, st, new Error(props.status?.message || 'OpenCode báo lỗi'));
           return;
         }
-        if (statusType && statusType !== 'idle') return;
+        if (statusType !== 'idle') return;
       }
       completeTurn(session, st);
       return;
     }
 
-    if (type === 'session.error' || type === 'error') {
+    if (type === 'session.error') {
       const errMsg =
         props.error?.data?.message ||
         props.error?.message ||
@@ -513,151 +493,131 @@ export function createOpenCodeAdapter(ctx) {
     }
   }
 
-  function connectSseOnce() {
-    return new Promise((resolve, reject) => {
+  function connectSseOnce(cwd) {
+    const previous = streams.get(cwd);
+    if (previous) return previous.promise;
+    const stream = { req: null, closing: false };
+    streams.set(cwd, stream);
+    stream.promise = new Promise((resolve, reject) => {
       const url = new URL('/event', baseUrl);
-      const req = http.request(
-        url,
-        {
-          method: 'GET',
-          headers: { Accept: 'text/event-stream', 'Cache-Control': 'no-cache' }
-        },
-        (res) => {
-          if ((res.statusCode || 500) >= 400) {
-            res.resume();
-            reject(new Error(`OpenCode SSE /event trả mã ${res.statusCode}`));
-            return;
+      url.searchParams.set('directory', cwd);
+      let connected = false;
+      const req = http.request(url, { headers: { Accept: 'text/event-stream' } }, res => {
+        if (res.statusCode !== 200 || !res.headers['content-type']?.includes('text/event-stream')) {
+          res.resume(); reject(new Error(`OpenCode SSE HTTP ${res.statusCode}`)); return;
+        }
+        connected = true;
+        clearTimeout(connectTimer);
+        const rl = readline.createInterface({ input: res, crlfDelay: Infinity });
+        rl.on('error', () => {});
+        let eventName = '', lines = [];
+        rl.on('line', line => {
+          if (!line) {
+            if (lines.length) handleSsePayload(lines.join('\n'), eventName);
+            lines = []; eventName = ''; return;
           }
-          sseReq = req;
-          sseConnected = true;
-
-          const rl = readline.createInterface({ input: res, crlfDelay: Infinity });
-          // readline re-emits input stream errors; an aborted SSE stream must not become an uncaught exception.
-          rl.on('error', () => {});
-          let eventName = '';
-          let dataLines = [];
-
-          rl.on('line', (line) => {
-            if (line === '') {
-              if (dataLines.length > 0) {
-                const payload = dataLines.join('\n');
-                const ev = eventName;
-                dataLines = [];
-                eventName = '';
-                handleSsePayload(payload, ev);
-              }
-              return;
-            }
-            if (line.startsWith(':')) return;
-            if (line.startsWith('event:')) {
-              eventName = line.slice('event:'.length).trim();
-            } else if (line.startsWith('data:')) {
-              dataLines.push(line.slice('data:'.length).trimStart());
-            }
-          });
-
-          // Without this listener an "aborted" stream (opencode serve stopped or restarted) is an uncaught
-          // exception that takes the whole daemon down. Treat it like a close.
-          res.on('error', () => {});
-          res.on('close', () => {
-            if (sseReq === req) {
-              sseConnected = false;
-              sseReq = null;
-              sseConnectPromise = null;
-            }
-          });
-
-          resolve();
-        }
-      );
-
-      req.on('error', (err) => {
-        if (sseReq === req) {
-          sseConnected = false;
-          sseReq = null;
-          sseConnectPromise = null;
-        }
+          if (line.startsWith('event:')) eventName = line.slice(6).trim();
+          else if (line.startsWith('data:')) lines.push(line.slice(5).trimStart());
+        });
+        res.on('error', () => {});
+        res.on('close', () => {
+          const current = streams.get(cwd) === stream;
+          if (current) streams.delete(cwd);
+          if (current && !stream.closing) for (const st of states.values()) {
+            if (st.busy && st.session.cwd === cwd) failTurn(st.session, st, new Error('OpenCode event stream disconnected; retry the turn'));
+          }
+        });
+        resolve();
+      });
+      stream.req = req;
+      const connectTimer = setTimeout(() => req.destroy(new Error('OpenCode SSE connection timed out')), ctx.opencodeSseConnectMs ?? 15000);
+      req.on('error', err => {
+        clearTimeout(connectTimer);
+        const current = streams.get(cwd) === stream;
+        if (current) streams.delete(cwd);
+        if (current && connected && !stream.closing) for (const st of states.values()) if (st.busy && st.session.cwd === cwd) failTurn(st.session, st, err);
         reject(err);
       });
-
       req.end();
-    });
+    }).catch(err => { if (streams.get(cwd) === stream) streams.delete(cwd); stream.req?.destroy(); throw err; });
+    return stream.promise;
   }
 
   async function ensureServer(session) {
     clearIdleTimer();
-
-    if (!serverProc || serverProc.exitCode !== null || serverProc.killed) {
-      const child = spawnAsThanh(
-        findBinaryInPath('opencode') || 'opencode',
-        ['serve', '--hostname', '127.0.0.1', '--port', String(port)],
-        session,
-        ctx.mcpToken,
-        ctx.spawnImpl
-      );
-      serverProc = child;
-      serverHolder = { proc: child, stopTimer: null };
-      child.stdin?.end();
-
-      let stderrBuf = '';
-      child.stderr?.on('data', (chunk) => {
-        stderrBuf = (stderrBuf + chunk.toString('utf8')).slice(-8192);
-      });
-
-      child.on('error', (err) => {
-        for (const st of states.values()) {
-          if (st.busy) failTurn(st.session, st, err);
-        }
-      });
-
-      child.on('close', (code) => {
-        clearIdleTimer();
-        if (sseReq) {
-          try {
-            sseReq.destroy();
-          } catch {}
-          sseReq = null;
-        }
-        sseConnected = false;
-        sseConnectPromise = null;
-        if (serverProc === child) {
-          serverProc = null;
-        }
-        for (const st of states.values()) {
-          if (st.busy && !st.stopped && !st.finished && !st.failed) {
-            const detail = stderrBuf.trim().slice(-400) || `opencode serve thoát với mã ${code}`;
-            failTurn(st.session, st, new Error(detail));
-          }
-        }
-      });
-    }
-
-    if (sseConnected) return;
-    if (sseConnectPromise) return sseConnectPromise;
-
-    sseConnectPromise = (async () => {
-      const deadline = Date.now() + 5000;
-      let lastErr;
-      while (Date.now() < deadline) {
-        if (!serverProc || serverProc.exitCode !== null) {
-          throw lastErr || new Error('opencode serve đã thoát trước khi mở cổng HTTP');
-        }
+    if (!externalServer && (!serverProc || serverProc.exitCode !== null || serverProc.killed)) {
+      if (!startup) startup = (async () => {
+        // Reuse a healthy server already listening on the device; never kill it.
         try {
-          await connectSseOnce();
-          return;
-        } catch (err) {
-          lastErr = err;
-          await new Promise((r) => setTimeout(r, 30));
-        }
-      }
-      throw lastErr || new Error('Không thể kết nối tới opencode serve /event');
-    })();
-
-    try {
-      await sseConnectPromise;
-    } finally {
-      sseConnectPromise = null;
+          const health = await httpJson('GET', '/global/health', undefined, undefined, 1000);
+          if (health.status === 200 && health.body.healthy === true) { externalServer = true; return; }
+        } catch {}
+        const config = ctx.adapterConfig?.('opencode', session);
+        const mcp = {};
+        for (const [name, server] of Object.entries(config?.servers || {})) mcp[name] = server.url
+          ? { type: 'remote', url: server.url, enabled: true }
+          : { type: 'local', command: [server.command, ...(server.args || [])], environment: server.env || {}, enabled: true };
+        const child = spawnAsThanh(findBinaryInPath('opencode') || 'opencode',
+          ['serve', '--hostname', '127.0.0.1', '--port', String(port)], session, ctx.mcpToken, ctx.spawnImpl,
+          { OPENCODE_CONFIG_CONTENT: JSON.stringify({ mcp }) });
+        serverProc = child; serverHolder = { proc: child, stopTimer: null };
+        child.stdin?.end();
+        let stderr = '';
+        child.stdout?.resume();
+        child.stderr?.on('data', chunk => { stderr = (stderr + chunk).slice(-8192); });
+        const fail = error => { for (const st of states.values()) if (st.busy) failTurn(st.session, st, error); };
+        child.on('error', fail);
+        child.on('close', code => {
+          if (serverProc !== child) return;
+          serverProc = null;
+          for (const stream of streams.values()) { stream.closing = true; stream.req?.destroy(); }
+          streams.clear();
+          fail(new Error(stderr.trim().slice(-400) || `opencode serve exited ${code}`));
+        });
+      })().finally(() => { startup = null; });
+      await startup;
     }
+    // A cold `opencode serve` on the tablet can take tens of seconds before it answers
+    // (it loads providers and starts MCP servers), so wait for /global/health first.
+    const deadline = Date.now() + (ctx.opencodeStartupMs ?? 90000);
+    while (!externalServer) {
+      try {
+        // Any HTTP answer means the server is listening and serving requests.
+        await httpJson('GET', '/global/health', undefined, undefined, 2000);
+        break;
+      } catch {}
+      if (Date.now() >= deadline || !serverProc || serverProc.exitCode !== null) break;
+      await new Promise(resolve => setTimeout(resolve, 250));
+    }
+    while (true) {
+      try { await connectSseOnce(session.cwd); return; }
+      catch (err) {
+        if (Date.now() >= deadline || (!externalServer && (!serverProc || serverProc.exitCode !== null))) throw err;
+        await new Promise(resolve => setTimeout(resolve, 30));
+      }
+    }
+  }
+
+  async function configureMcp(session) {
+    const config = ctx.adapterConfig?.('opencode', session);
+    if (!config) return;
+    for (const name of configuredMcp.get(session.cwd) || []) {
+      if (!Object.hasOwn(config.servers, name)) {
+        const result = await httpJson('POST', `/mcp/${encodeURIComponent(name)}/disconnect`, undefined, session.cwd);
+        if (result.status >= 400) throw new Error(`OpenCode MCP disconnect ${name}: HTTP ${result.status}`);
+      }
+    }
+    for (const [name, server] of Object.entries(config.servers)) {
+      const native = server.url ? { type: 'remote', url: server.url, enabled: true }
+        : { type: 'local', command: [server.command, ...(server.args || [])], environment: {
+          ...server.env, ...(name === 'android' ? { TURBO_ANDROID_TOKEN: ctx.mcpToken, TURBO_SESSION_ID: session.id } : {})
+        }, enabled: true };
+      // /mcp is a runtime add, not a write to the vendor's config file.
+      const result = await httpJson('POST', '/mcp', { name, config: native }, session.cwd);
+      if (result.status === 404 && !externalServer) continue; // Older serve versions use the spawn config.
+      if (result.status >= 400) throw new Error(`OpenCode MCP ${name}: HTTP ${result.status}`);
+    }
+    configuredMcp.set(session.cwd, new Set(Object.keys(config.servers)));
   }
 
   async function send(session, text) {
@@ -682,23 +642,37 @@ export function createOpenCodeAdapter(ctx) {
       emittedTools: new Set(),
       completedTools: new Set(),
       nativeTools: new Map(),
-      usage: {}
+      usage: {},
+      userMessages: new Set()
     };
+    for (const other of states.values()) {
+      if (other.busy && other.session.cwd === session.cwd && other.session.id !== session.id) {
+        failTurn(session, st, new Error('Another OpenCode turn is using this project; wait for it to finish')); return;
+      }
+    }
     states.set(session.id, st);
+    st.watchdog = setTimeout(() => {
+      failTurn(session, st, new Error('OpenCode turn timed out without completion'));
+      const id = session.vendorSessionIds?.opencode;
+      if (id) httpJson('POST', `/session/${encodeURIComponent(id)}/abort`, {}, session.cwd).catch(() => {});
+    }, ctx.opencodeTurnTimeoutMs ?? 30 * 60 * 1000);
+    st.watchdog.unref?.();
 
     try {
       await ensureServer(session);
-      if (st.stopped) return;
+      if (st.stopped || st.failed) return;
+      await configureMcp(session);
+      if (st.stopped || st.failed) return;
 
       let opencodeId = session.vendorSessionIds?.opencode;
       if (!opencodeId) {
         const created = await httpJson(
           'POST',
           '/session',
-          { directory: session.cwd, title: session.title },
+          { title: session.title },
           session.cwd
         );
-        if (st.stopped) return;
+        if (st.stopped || st.failed) return;
         if (created.status >= 400) {
           throw new Error(
             created.body?.error || created.raw || `OpenCode POST /session trả mã ${created.status}`
@@ -715,28 +689,21 @@ export function createOpenCodeAdapter(ctx) {
       }
 
       const promptBody = {
+        messageID: `msg_${crypto.randomUUID().replace(/-/g, '')}`,
         parts: [{ type: 'text', text: String(text ?? '') }],
-        // Without an OpenCode account, default to a free Zen model (works with no login).
-        model: session.model || (fsSync.existsSync(`${THANH_HOME_OC}/.local/share/opencode/auth.json`)
-          ? undefined : { providerID: 'opencode', modelID: FREE_MODEL }),
+        model: parseModel(session.model),
         system: SYSTEM_PROMPT_APPEND
       };
+      st.userMessages.add(promptBody.messageID);
+      st.promptSent = true;
 
-      let promptRes = await httpJson(
+      const promptRes = await httpJson(
         'POST',
         `/session/${encodeURIComponent(opencodeId)}/prompt_async`,
         promptBody,
         session.cwd
       );
-      if (promptRes.status === 404 && !st.stopped) {
-        promptRes = await httpJson(
-          'POST',
-          `/session/${encodeURIComponent(opencodeId)}/message`,
-          promptBody,
-          session.cwd
-        );
-      }
-      if (st.stopped) return;
+      if (st.stopped || st.failed) return;
       if (promptRes.status >= 400) {
         throw new Error(
           promptRes.body?.error ||
@@ -752,13 +719,14 @@ export function createOpenCodeAdapter(ctx) {
   function stop(session) {
     const st = states.get(session.id);
     if (st) {
+      clearTimeout(st.watchdog);
       st.stopped = true;
       st.busy = false;
       st.partialText = '';
     }
     ctx.cancelSessionApprovals(session.id, 'Người dùng đã bấm Dừng');
     const opencodeId = session.vendorSessionIds?.opencode;
-    if (opencodeId && serverProc && serverProc.exitCode === null) {
+    if (opencodeId && (externalServer || (serverProc && serverProc.exitCode === null))) {
       httpJson(
         'POST',
         `/session/${encodeURIComponent(opencodeId)}/abort`,
@@ -778,6 +746,10 @@ export function createOpenCodeAdapter(ctx) {
     send,
     stop,
     answerApproval: handlePermissionEvent,
+    forget(session) {
+      states.delete(session.id);
+      for (const [id, owner] of byVendorId) if (owner === session) byVendorId.delete(id);
+    },
     shutdown: shutdownServer
   };
 }

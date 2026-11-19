@@ -348,13 +348,16 @@ export function createGeminiAdapter(ctx) {
     };
     states.set(session.id, st);
 
+    const config = ctx.adapterConfig?.('gemini', session);
     const args = buildGeminiArgs(session, text);
+    if (config) args.splice(args.indexOf('android'), 1, ...Object.keys(config.servers));
     const child = spawnAsThanh(
       findBinaryInPath('gemini') || 'gemini',
       args,
       session,
       ctx.mcpToken,
-      ctx.spawnImpl
+      ctx.spawnImpl,
+      config ? { GEMINI_CLI_SYSTEM_SETTINGS_PATH: config.file } : {}
     );
     st.child = child;
     session.proc = child;
