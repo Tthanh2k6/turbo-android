@@ -36,9 +36,14 @@
                 android:value="agent run monitor" />
         </service>
 
+        <receiver
+            android:name=".ApprovalActionReceiver"
+            android:exported="false" />
+
         <activity
             android:name=".MainActivity"
             android:exported="true"
+            android:launchMode="singleTop"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />

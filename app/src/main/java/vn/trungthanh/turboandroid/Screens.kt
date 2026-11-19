@@ -1,9 +1,13 @@
 package vn.trungthanh.turboandroid
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -38,8 +42,10 @@ import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -49,6 +55,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -58,6 +65,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private val DEMO_PROMPTS = listOf(
@@ -107,7 +117,7 @@ fun ChatWorkspaceScreen(
     onDeleteSession: (SessionSummary) -> Unit,
     onSearchContent: (String) -> Unit,
     onClearSearchContent: () -> Unit,
-    onSendMessage: (String) -> Unit,
+    onSendMessage: (text: String, attachments: List<PendingAttachment>) -> Unit,
     onStopSession: () -> Unit,
     onRefreshScreen: (Boolean) -> Unit,
     onOpenAgentsPage: () -> Unit,
@@ -116,12 +126,136 @@ fun ChatWorkspaceScreen(
     onConsumePrefillDraft: () -> Unit = {},
     onOpenTerminalAtProject: (String) -> Unit = {},
     onOpenCommandPalette: () -> Unit = {},
+    onChangeModelFromSlash: ((agentId: String, model: String) -> Unit)? = null,
 ) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+
     var draftText by rememberSaveable { mutableStateOf("") }
     var showDrawer by rememberSaveable { mutableStateOf(false) }
     var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
     var thumbMinimized by rememberSaveable { mutableStateOf(false) }
+
+    // v4: Attachments state
+    val pendingAttachments = remember { mutableStateListOf<PendingAttachment>() }
+    var showAttachmentPickerMenu by rememberSaveable { mutableStateOf(false) }
+    var attachmentNoticeError by remember { mutableStateOf<String?>(null) }
+
+    // v4: Composer Popups (@ file picker & / command menu)
+    var dismissedTriggerSignature by remember { mutableStateOf<String?>(null) }
+    var showSlashModelDialog by rememberSaveable { mutableStateOf(false) }
+    var showSlashStatusDialog by rememberSaveable { mutableStateOf(false) }
+
+    // v4: Message Actions state (long-press trên tin nhắn)
+    var actionTargetItem by remember { mutableStateOf<TimelineItem?>(null) }
+    var selectTextTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    var editResendTarget by remember { mutableStateOf<TimelineItem.UserMessage?>(null) }
+
+    fun uploadPendingAttachmentInBackground(item: PendingAttachment) {
+        val sid = activeSessionId ?: return
+        val idx = pendingAttachments.indexOfFirst { it.localId == item.localId }
+        if (idx < 0) return
+        pendingAttachments[idx] = pendingAttachments[idx].copy(uploading = true, error = null)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.uploadAttachment(
+                    baseUrl = daemonUrl,
+                    token = daemonToken,
+                    sessionId = sid,
+                    name = item.name,
+                    mime = item.mime,
+                    dataBase64 = item.dataBase64,
+                )
+            }
+            val curIdx = pendingAttachments.indexOfFirst { it.localId == item.localId }
+            if (curIdx >= 0) {
+                res.onSuccess { uploaded ->
+                    if (item.thumbnail != null) {
+                        AttachmentThumbnailCache.put(uploaded.path, item.thumbnail)
+                    }
+                    pendingAttachments[curIdx] = pendingAttachments[curIdx].copy(
+                        uploadedPath = uploaded.path,
+                        uploading = false,
+                        error = null,
+                    )
+                }.onFailure { err ->
+                    pendingAttachments[curIdx] = pendingAttachments[curIdx].copy(
+                        uploading = false,
+                        error = err.message ?: "Lỗi tải lên",
+                    )
+                }
+            }
+        }
+    }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                for (u in uris) {
+                    val parsed = withContext(Dispatchers.IO) { readUriToPendingAttachment(context, u) }
+                    parsed.onSuccess { att ->
+                        pendingAttachments.add(att)
+                        uploadPendingAttachmentInBackground(att)
+                    }.onFailure { err ->
+                        attachmentNoticeError = err.message
+                    }
+                }
+            }
+        }
+    }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            scope.launch {
+                for (u in uris) {
+                    val parsed = withContext(Dispatchers.IO) { readUriToPendingAttachment(context, u) }
+                    parsed.onSuccess { att ->
+                        pendingAttachments.add(att)
+                        uploadPendingAttachmentInBackground(att)
+                    }.onFailure { err ->
+                        attachmentNoticeError = err.message
+                    }
+                }
+            }
+        }
+    }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview(),
+    ) { bitmap ->
+        if (bitmap != null) {
+            scope.launch {
+                val parsed = withContext(Dispatchers.IO) { bitmapToPendingAttachment(bitmap) }
+                parsed.onSuccess { att ->
+                    pendingAttachments.add(att)
+                    uploadPendingAttachmentInBackground(att)
+                }.onFailure { err ->
+                    attachmentNoticeError = err.message
+                }
+            }
+        }
+    }
+
+    val lastUserMessageId = remember(timeline) {
+        timeline.lastOrNull { it is TimelineItem.UserMessage }?.id
+    }
+
+    val activeTrigger = remember(draftText) { detectComposerPopupTrigger(draftText) }
+    val currentTriggerSignature = when (activeTrigger) {
+        is ComposerPopupTrigger.FileMention -> "at:${activeTrigger.tokenStart}:${activeTrigger.query}"
+        is ComposerPopupTrigger.SlashCommand -> "slash:${activeTrigger.query}"
+        null -> null
+    }
+    val visiblePopupTrigger = if (currentTriggerSignature != null && currentTriggerSignature != dismissedTriggerSignature) {
+        activeTrigger
+    } else {
+        null
+    }
 
     LaunchedEffect(prefillDraftText) {
         val prefill = prefillDraftText?.trim().orEmpty()
@@ -219,7 +353,7 @@ fun ChatWorkspaceScreen(
                                 draftText = prompt
                             },
                             onSendPromptImmediate = { prompt ->
-                                onSendMessage(prompt)
+                                onSendMessage(prompt, emptyList())
                             },
                         )
                     } else {
@@ -235,7 +369,17 @@ fun ChatWorkspaceScreen(
                             verticalArrangement = Arrangement.spacedBy(10.dp),
                         ) {
                             items(timeline, key = { it.id }) { item ->
-                                TimelineRow(item, activeSessionAgentId)
+                                TimelineRow(
+                                    item = item,
+                                    activeAgentId = activeSessionAgentId,
+                                    daemonUrl = daemonUrl,
+                                    daemonToken = daemonToken,
+                                    sessionCwd = activeSessionCwd,
+                                    isLastUserMessage = item.id == lastUserMessageId,
+                                    onLongPressMessage = { target ->
+                                        actionTargetItem = target
+                                    },
+                                )
                             }
                         }
                     }
@@ -270,17 +414,154 @@ fun ChatWorkspaceScreen(
                     }
                 }
 
+                // v4: Thông báo lỗi đính kèm nếu vượt 20 MB hoặc lỗi đọc tệp
+                if (attachmentNoticeError != null) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(DangerRed.copy(alpha = 0.14f))
+                            .padding(horizontal = 16.dp, vertical = 6.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 14.dp)
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = attachmentNoticeError.orEmpty(),
+                            color = DangerRed,
+                            fontSize = 12.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "Đóng",
+                            color = TextSecondary,
+                            fontSize = 11.sp,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.clickable { attachmentNoticeError = null },
+                        )
+                    }
+                }
+
+                // v4: Popup @ chọn tệp hoặc / chọn lệnh hiển thị ngay trên ô nhập
+                when (val trig = visiblePopupTrigger) {
+                    is ComposerPopupTrigger.FileMention -> {
+                        ComposerAtFilePopup(
+                            daemonUrl = daemonUrl,
+                            daemonToken = daemonToken,
+                            sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+                            query = trig.query,
+                            onSelectFile = { hit ->
+                                draftText = applyFileMentionToDraft(
+                                    draftText = draftText,
+                                    trigger = trig,
+                                    rawFilePath = hit.path,
+                                    sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+                                )
+                                dismissedTriggerSignature = null
+                            },
+                            onDismiss = {
+                                dismissedTriggerSignature = currentTriggerSignature
+                            },
+                        )
+                    }
+                    is ComposerPopupTrigger.SlashCommand -> {
+                        ComposerSlashCommandPopup(
+                            daemonUrl = daemonUrl,
+                            daemonToken = daemonToken,
+                            activeAgentId = activeSessionAgentId,
+                            sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+                            query = trig.query,
+                            onSelectCommand = { cmd ->
+                                when (cmd.name.lowercase()) {
+                                    "clear" -> {
+                                        draftText = ""
+                                        dismissedTriggerSignature = null
+                                        onCreateSession(
+                                            activeSessionCwd.ifEmpty { selectedProjectPath },
+                                            activeSessionAgentId,
+                                            activeSessionModel,
+                                        )
+                                    }
+                                    "model" -> {
+                                        draftText = ""
+                                        dismissedTriggerSignature = null
+                                        showSlashModelDialog = true
+                                    }
+                                    "status" -> {
+                                        draftText = ""
+                                        dismissedTriggerSignature = null
+                                        showSlashStatusDialog = true
+                                    }
+                                    else -> {
+                                        draftText = "${cmd.displayCommand} "
+                                        dismissedTriggerSignature = null
+                                    }
+                                }
+                            },
+                            onDismiss = {
+                                dismissedTriggerSignature = currentTriggerSignature
+                            },
+                        )
+                    }
+                    null -> {}
+                }
+
+                // v4: Thanh chọn nguồn đính kèm (khi chạm nút kẹp giấy)
+                if (showAttachmentPickerMenu) {
+                    HDivider()
+                    AttachmentPickerMenuBar(
+                        onPickImages = { imagePickerLauncher.launch("image/*") },
+                        onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                        onTakeCameraPhoto = { cameraLauncher.launch(null) },
+                        onDismiss = { showAttachmentPickerMenu = false },
+                    )
+                }
+
+                // v4: Các chip đính kèm có thumbnail/tên và nút x phía trên ô nhập
+                if (pendingAttachments.isNotEmpty()) {
+                    HDivider()
+                    ComposerAttachmentsChipRow(
+                        attachments = pendingAttachments,
+                        onRemove = { item -> pendingAttachments.remove(item) },
+                        onRetryUpload = { item -> uploadPendingAttachmentInBackground(item) },
+                    )
+                }
+
                 HDivider()
                 MessageComposerBar(
                     text = draftText,
-                    onTextChange = { draftText = it },
+                    onTextChange = {
+                        draftText = it
+                        if (it.isEmpty()) dismissedTriggerSignature = null
+                    },
                     sessionState = sessionState,
                     activeAgentId = activeSessionAgentId,
+                    hasAttachments = pendingAttachments.isNotEmpty(),
+                    uploadingAttachments = pendingAttachments.any { it.uploading },
+                    attachmentMenuExpanded = showAttachmentPickerMenu,
+                    onToggleAttachmentMenu = { showAttachmentPickerMenu = !showAttachmentPickerMenu },
+                    onCameraShortcut = { cameraLauncher.launch(null) },
+                    onInsertAtSymbol = {
+                        draftText = if (draftText.isEmpty() || draftText.endsWith(" ")) {
+                            "${draftText}@"
+                        } else {
+                            "$draftText @"
+                        }
+                        dismissedTriggerSignature = null
+                    },
+                    onInsertSlashSymbol = {
+                        if (draftText.isBlank()) {
+                            draftText = "/"
+                            dismissedTriggerSignature = null
+                        }
+                    },
                     onSend = {
                         val clean = draftText.trim()
-                        if (clean.isNotEmpty()) {
+                        if ((clean.isNotEmpty() || pendingAttachments.isNotEmpty()) && pendingAttachments.none { it.uploading }) {
+                            val snapshotAttachments = pendingAttachments.toList()
                             draftText = ""
-                            onSendMessage(clean)
+                            pendingAttachments.clear()
+                            showAttachmentPickerMenu = false
+                            onSendMessage(clean, snapshotAttachments)
                         }
                     },
                 )
@@ -365,6 +646,127 @@ fun ChatWorkspaceScreen(
             updatedLabel = screenUpdatedLabel,
             onRefresh = { onRefreshScreen(true) },
             onDismiss = { showFullScreenModal = false },
+        )
+    }
+
+    // v4: Hộp thoại thao tác khi nhấn giữ tin nhắn (Sao chép, Chọn văn bản; tin nhắn cuối: Sửa & gửi lại, Gửi lại)
+    val currentActionTarget = actionTargetItem
+    if (currentActionTarget != null) {
+        val (roleLabel, msgText) = when (currentActionTarget) {
+            is TimelineItem.UserMessage -> "Bạn" to currentActionTarget.text
+            is TimelineItem.AssistantMessage -> agentVisualFor(activeSessionAgentId).displayName to currentActionTarget.text
+            else -> "Sự kiện" to ""
+        }
+        val isLastUser = currentActionTarget is TimelineItem.UserMessage && currentActionTarget.id == lastUserMessageId
+        MessageActionsDialog(
+            roleLabel = roleLabel,
+            messagePreview = msgText,
+            isLastUserMessage = isLastUser,
+            onCopy = {
+                copyTextToClipboard(context, msgText)
+            },
+            onSelectText = {
+                selectTextTarget = roleLabel to msgText
+            },
+            onEditAndResend = if (isLastUser) {
+                {
+                    editResendTarget = currentActionTarget as TimelineItem.UserMessage
+                }
+            } else {
+                null
+            },
+            onResend = if (isLastUser) {
+                {
+                    val userItem = currentActionTarget as TimelineItem.UserMessage
+                    val resendAttachments = userItem.attachments.map { att ->
+                        PendingAttachment(
+                            localId = "resend-${att.path}-${System.currentTimeMillis()}",
+                            name = att.name,
+                            mime = att.mime,
+                            size = att.size,
+                            dataBase64 = "",
+                            thumbnail = att.thumbnail,
+                            uploadedPath = att.path,
+                        )
+                    }
+                    onSendMessage(userItem.text, resendAttachments)
+                }
+            } else {
+                null
+            },
+            onDismiss = { actionTargetItem = null },
+        )
+    }
+
+    if (selectTextTarget != null) {
+        val (title, txt) = selectTextTarget!!
+        SelectMessageTextDialog(
+            title = title,
+            text = txt,
+            onDismiss = { selectTextTarget = null },
+        )
+    }
+
+    if (editResendTarget != null) {
+        val target = editResendTarget!!
+        EditAndResendMessageDialog(
+            initialText = target.text,
+            onSendEdited = { edited ->
+                val resendAttachments = target.attachments.map { att ->
+                    PendingAttachment(
+                        localId = "edit-resend-${att.path}-${System.currentTimeMillis()}",
+                        name = att.name,
+                        mime = att.mime,
+                        size = att.size,
+                        dataBase64 = "",
+                        thumbnail = att.thumbnail,
+                        uploadedPath = att.path,
+                    )
+                }
+                onSendMessage(edited, resendAttachments)
+            },
+            onMoveToComposer = { edited ->
+                draftText = edited
+            },
+            onDismiss = { editResendTarget = null },
+        )
+    }
+
+    if (showSlashModelDialog) {
+        SlashModelPickerDialog(
+            activeAgentId = activeSessionAgentId,
+            currentModel = activeSessionModel,
+            agentDetails = agentDetails,
+            onSelectModel = { chosenModel ->
+                if (onChangeModelFromSlash != null) {
+                    onChangeModelFromSlash(activeSessionAgentId, chosenModel)
+                } else {
+                    onCreateSession(
+                        activeSessionCwd.ifEmpty { selectedProjectPath },
+                        activeSessionAgentId,
+                        chosenModel,
+                    )
+                }
+            },
+            onDismiss = { showSlashModelDialog = false },
+        )
+    }
+
+    if (showSlashStatusDialog) {
+        SlashStatusDialog(
+            sessionId = activeSessionId,
+            sessionTitle = activeSessionTitle,
+            sessionState = sessionState,
+            agentId = activeSessionAgentId,
+            model = activeSessionModel,
+            cwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+            sseConnected = sseConnected,
+            healthOk = healthOk,
+            messageCount = timeline.size,
+            onSendStatusToCli = {
+                onSendMessage("/status", emptyList())
+            },
+            onDismiss = { showSlashStatusDialog = false },
         )
     }
 }
@@ -703,10 +1105,29 @@ private fun EmptyChatCockpit(
 // ───────────────────────────── Dòng sự kiện trong Timeline ─────────────────────────────
 
 @Composable
-private fun TimelineRow(item: TimelineItem, activeAgentId: String) {
+private fun TimelineRow(
+    item: TimelineItem,
+    activeAgentId: String,
+    daemonUrl: String,
+    daemonToken: String,
+    sessionCwd: String,
+    isLastUserMessage: Boolean,
+    onLongPressMessage: (TimelineItem) -> Unit,
+) {
     when (item) {
-        is TimelineItem.UserMessage -> UserBubble(item)
-        is TimelineItem.AssistantMessage -> AssistantBubble(item, activeAgentId)
+        is TimelineItem.UserMessage -> UserBubble(
+            item = item,
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            sessionCwd = sessionCwd,
+            isLastUserMessage = isLastUserMessage,
+            onLongPress = { onLongPressMessage(item) },
+        )
+        is TimelineItem.AssistantMessage -> AssistantBubble(
+            item = item,
+            activeAgentId = activeAgentId,
+            onLongPress = { onLongPressMessage(item) },
+        )
         is TimelineItem.ToolStep -> ToolStepRow(item)
         is TimelineItem.ApprovalNotice -> ApprovalNoticeRow(item)
         is TimelineItem.TurnResult -> TurnResultRow(item)
@@ -714,8 +1135,20 @@ private fun TimelineRow(item: TimelineItem, activeAgentId: String) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun UserBubble(item: TimelineItem.UserMessage) {
+private fun UserBubble(
+    item: TimelineItem.UserMessage,
+    daemonUrl: String,
+    daemonToken: String,
+    sessionCwd: String,
+    isLastUserMessage: Boolean,
+    onLongPress: () -> Unit,
+) {
+    val effectiveAttachments = remember(item.attachments, item.text) {
+        item.attachments.ifEmpty { extractFallbackAttachmentsFromText(item.text) }
+    }
+
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
@@ -728,21 +1161,57 @@ private fun UserBubble(item: TimelineItem.UserMessage) {
                     bg = ClaudeAmber.copy(alpha = 0.16f),
                     borderColor = ClaudeAmber.copy(alpha = 0.42f),
                 )
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = onLongPress,
+                )
                 .padding(horizontal = 15.dp, vertical = 11.dp),
         ) {
-            Text(
-                text = item.text,
-                color = TextPrimary,
-                fontSize = 15.sp,
-                lineHeight = 21.sp,
-                fontWeight = FontWeight.Medium,
-            )
+            if (effectiveAttachments.isNotEmpty()) {
+                SentMessageAttachmentsRow(
+                    attachments = effectiveAttachments,
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    sessionCwd = sessionCwd,
+                )
+                if (item.text.isNotBlank()) {
+                    Spacer(Modifier.height(8.dp))
+                }
+            }
+            if (item.text.isNotBlank()) {
+                Text(
+                    text = item.text,
+                    color = TextPrimary,
+                    fontSize = 15.sp,
+                    lineHeight = 21.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+            }
+            if (isLastUserMessage) {
+                Spacer(Modifier.height(4.dp))
+                Row(
+                    modifier = Modifier.align(Alignment.End),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        text = "Nhấn giữ: Sao chép · Sửa & gửi lại",
+                        color = TextMuted,
+                        fontSize = 10.sp,
+                        modifier = Modifier.clickable(onClick = onLongPress),
+                    )
+                }
+            }
         }
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AssistantBubble(item: TimelineItem.AssistantMessage, activeAgentId: String) {
+private fun AssistantBubble(
+    item: TimelineItem.AssistantMessage,
+    activeAgentId: String,
+    onLongPress: () -> Unit,
+) {
     val vis = agentVisualFor(activeAgentId)
     Row(
         modifier = Modifier.fillMaxWidth(),
@@ -752,6 +1221,10 @@ private fun AssistantBubble(item: TimelineItem.AssistantMessage, activeAgentId: 
             modifier = Modifier
                 .widthIn(max = 640.dp)
                 .surfaceCard(radius = CardRadius, bg = CardSurface)
+                .combinedClickable(
+                    onClick = {},
+                    onLongClick = onLongPress,
+                )
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -765,14 +1238,26 @@ private fun AssistantBubble(item: TimelineItem.AssistantMessage, activeAgentId: 
                     color = TextMuted,
                     fontSize = 11.sp,
                     fontWeight = FontWeight.SemiBold,
+                    modifier = Modifier.weight(1f),
                 )
+                Box(
+                    modifier = Modifier
+                        .size(22.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .clickable(onClick = onLongPress),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LineIcon(Ic.MORE_VERT, TextMuted, size = 13.dp)
+                }
             }
             Spacer(Modifier.height(6.dp))
-            Text(
-                text = item.text,
-                color = TextPrimary,
+            MarkdownText(
+                markdown = item.text,
+                textColor = TextPrimary,
                 fontSize = 15.sp,
                 lineHeight = 22.sp,
+                onLongPress = onLongPress,
+                modifier = Modifier.fillMaxWidth(),
             )
         }
     }
@@ -1239,56 +1724,150 @@ private fun MessageComposerBar(
     onTextChange: (String) -> Unit,
     sessionState: String,
     activeAgentId: String,
+    hasAttachments: Boolean = false,
+    uploadingAttachments: Boolean = false,
+    attachmentMenuExpanded: Boolean = false,
+    onToggleAttachmentMenu: () -> Unit = {},
+    onCameraShortcut: () -> Unit = {},
+    onInsertAtSymbol: () -> Unit = {},
+    onInsertSlashSymbol: () -> Unit = {},
     onSend: () -> Unit,
 ) {
-    val canSend = text.trim().isNotEmpty()
+    val canSend = (text.trim().isNotEmpty() || hasAttachments) && !uploadingAttachments
     val agentVis = agentVisualFor(activeAgentId)
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .background(PanelBg)
-            .padding(horizontal = 16.dp, vertical = 12.dp),
+            .padding(horizontal = 14.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        // Nút kẹp giấy (Paperclip) mở menu chọn ảnh / tệp / camera
         Box(
             modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 46.dp, max = 120.dp)
+                .size(42.dp)
                 .surfaceCard(
-                    radius = CardRadius,
-                    bg = CardSurface,
-                    borderColor = if (text.isNotEmpty()) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                    radius = 12.dp,
+                    bg = if (attachmentMenuExpanded || hasAttachments) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
+                    borderColor = if (attachmentMenuExpanded || hasAttachments) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
                 )
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-            contentAlignment = Alignment.CenterStart,
+                .clickable(onClick = onToggleAttachmentMenu),
+            contentAlignment = Alignment.Center,
         ) {
-            if (text.isEmpty()) {
-                Text(
-                    text = if (sessionState == "running") {
-                        "Nhập tin nhắn tiếp theo cho ${agentVis.displayName}…"
-                    } else {
-                        "Nhập yêu cầu cho ${agentVis.displayName} (vd: Mở Cài đặt rồi vào mục Wi-Fi)…"
-                    },
-                    color = TextMuted,
-                    fontSize = 14.sp,
-                )
-            }
-            BasicTextField(
-                value = text,
-                onValueChange = onTextChange,
-                textStyle = TextStyle(
-                    color = TextPrimary,
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp,
-                ),
-                cursorBrush = SolidColor(ClaudeAmber),
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                modifier = Modifier.fillMaxWidth(),
+            LineIcon(
+                d = Ic.PAPERCLIP,
+                color = if (attachmentMenuExpanded || hasAttachments) ClaudeAmber else TextSecondary,
+                size = 18.dp,
+                stroke = 1.9.dp,
             )
         }
 
-        Spacer(Modifier.width(10.dp))
+        Spacer(Modifier.width(6.dp))
+
+        // Phím tắt Camera trực tiếp theo SPEC_V4 Mục 2
+        Box(
+            modifier = Modifier
+                .size(42.dp)
+                .surfaceCard(radius = 12.dp, bg = CardSurface)
+                .clickable(onClick = onCameraShortcut),
+            contentAlignment = Alignment.Center,
+        ) {
+            LineIcon(
+                d = Ic.CAMERA,
+                color = TextSecondary,
+                size = 17.dp,
+                stroke = 1.85.dp,
+            )
+        }
+
+        Spacer(Modifier.width(8.dp))
+
+        // Ô nhập văn bản kèm nút gợi ý nhanh @ và /
+        Row(
+            modifier = Modifier
+                .weight(1f)
+                .heightIn(min = 46.dp, max = 124.dp)
+                .surfaceCard(
+                    radius = CardRadius,
+                    bg = CardSurface,
+                    borderColor = if (text.isNotEmpty() || hasAttachments) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                )
+                .padding(start = 13.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier.weight(1f),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                if (text.isEmpty()) {
+                    Text(
+                        text = if (sessionState == "running") {
+                            "Nhập tin nhắn tiếp theo cho ${agentVis.displayName} (gõ @ chèn tệp, / lệnh)…"
+                        } else {
+                            "Nhập yêu cầu cho ${agentVis.displayName} (gõ @ chèn tệp, / mở menu lệnh)…"
+                        },
+                        color = TextMuted,
+                        fontSize = 14.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                BasicTextField(
+                    value = text,
+                    onValueChange = onTextChange,
+                    textStyle = TextStyle(
+                        color = TextPrimary,
+                        fontSize = 15.sp,
+                        lineHeight = 21.sp,
+                    ),
+                    cursorBrush = SolidColor(ClaudeAmber),
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
+                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
+
+            Spacer(Modifier.width(6.dp))
+
+            // Hai nút nhỏ @ và / để chèn nhanh trên máy tính bảng
+            Box(
+                modifier = Modifier
+                    .size(28.dp)
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(ElevatedSurface)
+                    .clickable(onClick = onInsertAtSymbol),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = "@",
+                    color = TextSecondary,
+                    fontSize = 13.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+            if (text.isEmpty()) {
+                Spacer(Modifier.width(4.dp))
+                Box(
+                    modifier = Modifier
+                        .size(28.dp)
+                        .clip(RoundedCornerShape(7.dp))
+                        .background(ElevatedSurface)
+                        .clickable(onClick = onInsertSlashSymbol),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "/",
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        fontFamily = FontFamily.Monospace,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+
+        Spacer(Modifier.width(8.dp))
 
         Box(
             modifier = Modifier
@@ -1299,12 +1878,16 @@ private fun MessageComposerBar(
                 .clickable(enabled = canSend, onClick = onSend),
             contentAlignment = Alignment.Center,
         ) {
-            LineIcon(
-                d = Ic.SEND,
-                color = if (canSend) Color(0xFF0B0C0E) else TextMuted,
-                size = 19.dp,
-                stroke = 2.2.dp,
-            )
+            if (uploadingAttachments) {
+                SpinningRing(color = ClaudeAmber, size = 18.dp, stroke = 2.dp)
+            } else {
+                LineIcon(
+                    d = Ic.SEND,
+                    color = if (canSend) Color(0xFF0B0C0E) else TextMuted,
+                    size = 19.dp,
+                    stroke = 2.2.dp,
+                )
+            }
         }
     }
 }

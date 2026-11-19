@@ -328,6 +328,106 @@ data class UsageResponse(
     val ports: List<ListeningPortItem> = emptyList(),
 )
 
+// ───────────────────────────── v4 Data Models (Đính kèm, Lệnh /, Thông báo, Pull Request) ─────────────────────────────
+
+data class UploadedAttachment(
+    val path: String,
+    val name: String,
+    val mime: String,
+    val size: Long,
+)
+
+data class MessageAttachment(
+    val path: String,
+    val name: String,
+    val mime: String = "",
+    val size: Long = 0L,
+    val thumbnail: ImageBitmap? = null,
+) {
+    val isImage: Boolean
+        get() {
+            val lowerMime = mime.lowercase()
+            val ext = name.ifEmpty { path }.substringAfterLast('.', "").lowercase()
+            return lowerMime.startsWith("image/") || ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp")
+        }
+}
+
+data class SlashCommandItem(
+    val name: String, // e.g. "clear", "model", "compact", "status", or custom command name without leading '/'
+    val description: String,
+    val isBuiltIn: Boolean = false,
+    val agent: String = "",
+    val source: String = "",
+) {
+    val displayCommand: String get() = if (name.startsWith("/")) name else "/$name"
+}
+
+data class GitHubPrCheckItem(
+    val name: String,
+    val status: String,
+    val conclusion: String,
+    val stateKind: String, // "success" | "failure" | "pending" | "neutral"
+    val url: String = "",
+    val workflow: String = "",
+    val description: String = "",
+)
+
+data class GitHubPrSummary(
+    val number: Int,
+    val title: String,
+    val headRefName: String,
+    val baseRefName: String = "",
+    val state: String, // "OPEN" | "CLOSED" | "MERGED"
+    val isDraft: Boolean = false,
+    val url: String = "",
+    val updatedAt: String = "",
+    val author: String = "",
+    val checkState: String = "none", // "success" | "failure" | "pending" | "none"
+    val checksPassed: Int = 0,
+    val checksFailed: Int = 0,
+    val checksPending: Int = 0,
+    val checksTotal: Int = 0,
+)
+
+data class GitHubPrReviewItem(
+    val id: String,
+    val author: String,
+    val state: String, // "APPROVED" | "CHANGES_REQUESTED" | "COMMENTED" | "PENDING"
+    val body: String,
+    val submittedAt: String,
+)
+
+data class GitHubPrCommentItem(
+    val id: String,
+    val author: String,
+    val body: String,
+    val createdAt: String,
+    val path: String = "",
+    val line: Int? = null,
+)
+
+data class GitHubPrFileItem(
+    val path: String,
+    val additions: Int = 0,
+    val deletions: Int = 0,
+    val status: String = "",
+)
+
+data class GitHubPrDetail(
+    val summary: GitHubPrSummary,
+    val body: String,
+    val checks: List<GitHubPrCheckItem>,
+    val reviews: List<GitHubPrReviewItem>,
+    val comments: List<GitHubPrCommentItem>,
+    val files: List<GitHubPrFileItem>,
+)
+
+data class GitHubCreatePrResponse(
+    val job: JobStatus? = null,
+    val number: Int? = null,
+    val url: String = "",
+)
+
 sealed class TimelineItem {
     abstract val id: String
     abstract val seq: Int
@@ -338,6 +438,7 @@ sealed class TimelineItem {
         override val seq: Int,
         override val ts: String,
         val text: String,
+        val attachments: List<MessageAttachment> = emptyList(),
     ) : TimelineItem()
 
     data class AssistantMessage(
@@ -400,6 +501,7 @@ object DaemonConfig {
     private const val KEY_TOKEN_FILE_MTIME = "token_file_mtime"
     private const val KEY_SELECTED_AGENT = "selected_agent"
     private const val KEY_SELECTED_PROJECT = "selected_project_path"
+    private const val KEY_NOTIFY_ON_DONE = "notify_on_done"
     const val DEFAULT_URL = "http://127.0.0.1:8765"
     const val DEFAULT_AGENT = "claude"
     const val DEFAULT_PROJECT_PATH = "/home/thanh"
@@ -432,6 +534,17 @@ object DaemonConfig {
         val clean = path.trim().ifEmpty { DEFAULT_PROJECT_PATH }
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putString(KEY_SELECTED_PROJECT, clean)
+            .apply()
+    }
+
+    fun loadNotifyOnDone(context: Context): Boolean {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        return prefs.getBoolean(KEY_NOTIFY_ON_DONE, true)
+    }
+
+    fun saveNotifyOnDone(context: Context, notifyOnDone: Boolean) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putBoolean(KEY_NOTIFY_ON_DONE, notifyOnDone)
             .apply()
     }
 
@@ -938,9 +1051,64 @@ object DaemonApi {
         return requestJson(baseUrl, "/api/sessions/$encId", token, method = "DELETE").map { }
     }
 
-    fun sendMessage(baseUrl: String, token: String, sessionId: String, text: String): Result<Unit> {
+    fun uploadAttachment(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        name: String,
+        mime: String,
+        dataBase64: String,
+    ): Result<UploadedAttachment> {
+        val encId = URLEncoder.encode(sessionId, "UTF-8")
+        val body = JSONObject()
+            .put("name", name.trim().ifEmpty { "attachment.bin" })
+            .put("mime", mime.trim().ifEmpty { "application/octet-stream" })
+            .put("dataBase64", dataBase64)
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encId/attachments",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+            readTimeoutMs = 45000,
+        ).mapCatching { raw ->
+            val root = JSONObject(raw.ifBlank { "{}" })
+            val obj = root.optJSONObject("attachment") ?: root
+            val savedPath = obj.optString("path").ifEmpty { obj.optString("file") }
+            if (savedPath.isEmpty()) {
+                throw IllegalStateException("Daemon không trả về đường dẫn tệp đính kèm")
+            }
+            val savedName = obj.optString("name").ifEmpty {
+                savedPath.trimEnd('/').substringAfterLast('/').ifEmpty { name }
+            }
+            val savedMime = obj.optString("mime").ifEmpty { mime }
+            val savedSize = obj.optLong("size", 0L)
+            UploadedAttachment(
+                path = savedPath,
+                name = savedName,
+                mime = savedMime,
+                size = savedSize,
+            )
+        }
+    }
+
+    fun sendMessage(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        text: String,
+        attachments: List<String> = emptyList(),
+    ): Result<Unit> {
         val encId = URLEncoder.encode(sessionId, "UTF-8")
         val body = JSONObject().put("text", text)
+        if (attachments.isNotEmpty()) {
+            val arr = JSONArray()
+            attachments.forEach { p ->
+                val clean = p.trim()
+                if (clean.isNotEmpty()) arr.put(clean)
+            }
+            body.put("attachments", arr)
+        }
         return requestJson(baseUrl, "/api/sessions/$encId/messages", token, method = "POST", bodyObj = body).map { }
     }
 
@@ -1972,14 +2140,15 @@ object DaemonApi {
         root: String,
         query: String,
         mode: String = "name", // "name" | "content"
+        allowEmptyQuery: Boolean = false,
     ): Result<List<FileSearchHit>> {
         val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
         val cleanQ = query.trim()
-        if (cleanQ.isEmpty()) return Result.success(emptyList())
+        if (cleanQ.isEmpty() && !allowEmptyQuery) return Result.success(emptyList())
         val encRoot = URLEncoder.encode(cleanRoot, "UTF-8")
         val encQ = URLEncoder.encode(cleanQ, "UTF-8")
         val encMode = URLEncoder.encode(if (mode == "content") "content" else "name", "UTF-8")
-        return requestJson(baseUrl, "/api/files/search?root=$encRoot&q=$encQ&mode=$encMode", token).mapCatching { raw ->
+        val searchRes = requestJson(baseUrl, "/api/files/search?root=$encRoot&q=$encQ&mode=$encMode", token).mapCatching { raw ->
             val trimmed = raw.trim()
             val arr = when {
                 trimmed.startsWith("[") -> JSONArray(trimmed)
@@ -2044,6 +2213,23 @@ object DaemonApi {
             }
             hits
         }
+
+        if (cleanQ.isEmpty() && (searchRes.isFailure || searchRes.getOrNull().isNullOrEmpty())) {
+            val treeFallback = fetchFileTree(baseUrl, token, root = cleanRoot, path = cleanRoot).map { tree ->
+                tree.entries
+                    .filter { it.name != ".git" && it.name != "node_modules" && it.name != ".turbo-trash" }
+                    .map { e ->
+                        val fullP = if (e.path.startsWith("/")) e.path else "${cleanRoot.trimEnd('/')}/${e.path}"
+                        FileSearchHit(
+                            path = fullP,
+                            name = e.name,
+                            type = if (e.type == "dir") "dir" else "file",
+                        )
+                    }
+            }
+            if (treeFallback.isSuccess) return treeFallback
+        }
+        return searchRes
     }
 
     // ───────────────────────────── v3: 2. Git (Source Control) ─────────────────────────────
@@ -2875,6 +3061,674 @@ object DaemonApi {
                 system = finalSystem,
                 ports = finalPorts,
             )
+        }
+    }
+
+    /** Optional v4 Codex live limit refresh route if supported by backend. */
+    fun refreshCodexLimits(baseUrl: String, token: String): Result<Unit> =
+        requestJson(baseUrl, "/api/usage/codex/refresh", token, method = "POST", bodyObj = JSONObject()).map { }
+
+    // ───────────────────────────── v4: 2. Thumbnail Helper cho Attachments ─────────────────────────────
+
+    fun fetchAttachmentBitmap(
+        baseUrl: String,
+        token: String,
+        rawPath: String,
+        sessionCwd: String = "/home/thanh",
+    ): ImageBitmap? {
+        val cleanPath = rawPath.trim()
+        if (cleanPath.isEmpty()) return null
+        val cleanCwd = sessionCwd.trim().trimEnd('/').ifEmpty { "/home/thanh" }
+        val relativeToCwd = when {
+            cleanPath.startsWith("$cleanCwd/") -> cleanPath.removePrefix("$cleanCwd/")
+            cleanPath.startsWith("/") -> cleanPath.trimStart('/')
+            else -> cleanPath
+        }
+        // Thử tải với path tương đối theo chuẩn V3_API.md trước, sau đó thử trực tiếp
+        fetchFileRawBitmap(baseUrl, token, path = relativeToCwd, root = cleanCwd)?.let { return it }
+        if (relativeToCwd != cleanPath) {
+            fetchFileRawBitmap(baseUrl, token, path = cleanPath, root = cleanCwd)?.let { return it }
+        }
+        return null
+    }
+
+    // ───────────────────────────── v4: 3. Composer Commands (GET /api/commands) ─────────────────────────────
+
+    fun builtInCommandsFor(agentId: String): List<SlashCommandItem> {
+        val cleanAgent = agentId.trim().lowercase().ifEmpty { "claude" }
+        val list = mutableListOf(
+            SlashCommandItem(
+                name = "clear",
+                description = "Tạo phiên trò chuyện mới trong thư mục dự án hiện tại",
+                isBuiltIn = true,
+                agent = cleanAgent,
+                source = "Mặc định",
+            ),
+            SlashCommandItem(
+                name = "model",
+                description = "Chọn hoặc đổi model cho phiên và agent hiện tại",
+                isBuiltIn = true,
+                agent = cleanAgent,
+                source = "Mặc định",
+            ),
+        )
+        if (cleanAgent == "claude") {
+            list.add(
+                SlashCommandItem(
+                    name = "compact",
+                    description = "Thu gọn ngữ cảnh hội thoại Claude Code để tiết kiệm token",
+                    isBuiltIn = true,
+                    agent = "claude",
+                    source = "Claude Code",
+                ),
+            )
+        }
+        list.add(
+            SlashCommandItem(
+                name = "status",
+                description = "Xem trạng thái phiên, thư mục làm việc, model và kết nối daemon",
+                isBuiltIn = true,
+                agent = cleanAgent,
+                source = "Mặc định",
+            ),
+        )
+        return list
+    }
+
+    fun fetchCommands(
+        baseUrl: String,
+        token: String,
+        agent: String,
+        cwd: String,
+    ): Result<List<SlashCommandItem>> {
+        val cleanAgent = agent.trim().lowercase().ifEmpty { "claude" }
+        val cleanCwd = cwd.trim().ifEmpty { "/home/thanh" }
+        val encAgent = URLEncoder.encode(cleanAgent, "UTF-8")
+        val encCwd = URLEncoder.encode(cleanCwd, "UTF-8")
+        val builtIns = builtInCommandsFor(cleanAgent)
+
+        return requestJson(baseUrl, "/api/commands?agent=$encAgent&cwd=$encCwd", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    val merged = JSONArray()
+                    for (key in listOf("commands", "builtins", "builtIns", "custom", "items")) {
+                        val sub = obj.optJSONArray(key) ?: continue
+                        for (i in 0 until sub.length()) {
+                            merged.put(sub.opt(i))
+                        }
+                    }
+                    merged
+                }
+                else -> JSONArray()
+            }
+
+            val parsed = LinkedHashMap<String, SlashCommandItem>()
+            // Đưa built-ins chuẩn lên đầu trước
+            for (b in builtIns) {
+                parsed[b.name.lowercase()] = b
+            }
+
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                when (item) {
+                    is String -> {
+                        val n = item.trim().removePrefix("/").trim()
+                        if (n.isNotEmpty() && !parsed.containsKey(n.lowercase())) {
+                            parsed[n.lowercase()] = SlashCommandItem(
+                                name = n,
+                                description = "Lệnh /$n",
+                                isBuiltIn = n.lowercase() in setOf("clear", "model", "compact", "status"),
+                                agent = cleanAgent,
+                            )
+                        }
+                    }
+                    is JSONObject -> {
+                        val rawName = item.optString("name")
+                            .ifEmpty { item.optString("command") }
+                            .ifEmpty { item.optString("id") }
+                            .trim()
+                            .removePrefix("/")
+                            .trim()
+                        if (rawName.isEmpty()) continue
+                        val key = rawName.lowercase()
+                        if (key == "compact" && cleanAgent != "claude") continue
+                        val existing = parsed[key]
+                        val desc = item.optString("description")
+                            .ifEmpty { item.optString("summary") }
+                            .ifEmpty { item.optString("title") }
+                            .ifEmpty { existing?.description.orEmpty() }
+                            .ifEmpty { "Lệnh tuỳ chỉnh /$rawName" }
+                        val kind = item.optString("kind", item.optString("type", "")).lowercase()
+                        val isBuiltIn = existing?.isBuiltIn == true ||
+                            item.optBoolean("builtin", item.optBoolean("builtIn", false)) ||
+                            kind == "builtin" ||
+                            key in setOf("clear", "model", "compact", "status")
+                        val src = item.optString("source")
+                            .ifEmpty { item.optString("scope") }
+                            .ifEmpty { item.optString("path") }
+                            .ifEmpty { existing?.source.orEmpty() }
+                        parsed[key] = SlashCommandItem(
+                            name = rawName,
+                            description = desc,
+                            isBuiltIn = isBuiltIn,
+                            agent = item.optString("agent", cleanAgent).ifEmpty { cleanAgent },
+                            source = src,
+                        )
+                    }
+                }
+            }
+            parsed.values.toList()
+        }.recover {
+            builtIns
+        }
+    }
+
+    // ───────────────────────────── v4: 6. GitHub Pull Requests (/api/github/pr*) ─────────────────────────────
+
+    private fun normalizeRelativeRepo(root: String, repo: String): String {
+        val cleanRoot = root.trim().trimEnd('/')
+        val cleanRepo = repo.trim().trimEnd('/')
+        if (cleanRepo.isEmpty() || cleanRepo == cleanRoot) return ""
+        if (cleanRoot.isNotEmpty() && cleanRepo.startsWith("$cleanRoot/")) {
+            return cleanRepo.removePrefix("$cleanRoot/").trim('/')
+        }
+        return cleanRepo
+    }
+
+    private fun classifySingleCheckState(statusRaw: String, conclusionRaw: String, stateRaw: String): String {
+        val status = statusRaw.trim().uppercase()
+        val conclusion = conclusionRaw.trim().uppercase()
+        val state = stateRaw.trim().uppercase()
+
+        if (conclusion in setOf("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "ERROR") ||
+            state in setOf("FAILURE", "ERROR")
+        ) {
+            return "failure"
+        }
+        if (status in setOf("IN_PROGRESS", "QUEUED", "PENDING", "WAITING", "REQUESTED") ||
+            state in setOf("PENDING", "EXPECTED") ||
+            (status.isNotEmpty() && status != "COMPLETED" && conclusion.isEmpty())
+        ) {
+            return "pending"
+        }
+        if (conclusion in setOf("SUCCESS", "NEUTRAL", "SKIPPED") || state == "SUCCESS") {
+            return "success"
+        }
+        return "neutral"
+    }
+
+    private fun parsePrChecksList(prObj: JSONObject): List<GitHubPrCheckItem> {
+        val arr = prObj.optJSONArray("checks")
+            ?: prObj.optJSONArray("statusCheckRollup")
+            ?: prObj.optJSONObject("statusCheckRollup")?.optJSONArray("contexts")
+            ?: prObj.optJSONObject("statusCheckRollup")?.optJSONArray("nodes")
+            ?: return emptyList()
+
+        val list = mutableListOf<GitHubPrCheckItem>()
+        for (i in 0 until arr.length()) {
+            val c = arr.optJSONObject(i) ?: continue
+            val name = c.optString("name")
+                .ifEmpty { c.optString("context") }
+                .ifEmpty { c.optString("title") }
+                .ifEmpty { "Check #${i + 1}" }
+            val status = c.optString("status", "")
+            val conclusion = c.optString("conclusion", "")
+            val state = c.optString("state", "")
+            val kind = classifySingleCheckState(status, conclusion, state)
+            val url = c.optString("detailsUrl")
+                .ifEmpty { c.optString("targetUrl") }
+                .ifEmpty { c.optString("url") }
+            val workflow = c.optString("workflowName", "")
+            val desc = c.optString("description", c.optString("summary", ""))
+            list.add(
+                GitHubPrCheckItem(
+                    name = name,
+                    status = status,
+                    conclusion = conclusion.ifEmpty { state },
+                    stateKind = kind,
+                    url = url,
+                    workflow = workflow,
+                    description = desc,
+                ),
+            )
+        }
+        return list
+    }
+
+    private fun parsePrAuthor(node: Any?): String {
+        return when (node) {
+            is JSONObject -> node.optString("login").ifEmpty { node.optString("name") }
+            is String -> node.trim()
+            else -> ""
+        }
+    }
+
+    private fun parsePrSummaryObject(obj: JSONObject): GitHubPrSummary? {
+        val number = obj.optInt("number", 0)
+        if (number <= 0) return null
+        val title = obj.optString("title", "PR #$number").ifEmpty { "PR #$number" }
+        val headRef = obj.optString("headRefName")
+            .ifEmpty { obj.optString("head") }
+            .ifEmpty { obj.optString("branch") }
+        val baseRef = obj.optString("baseRefName")
+            .ifEmpty { obj.optString("base") }
+        val rawState = obj.optString("state", "OPEN").uppercase()
+        val isDraft = obj.optBoolean("isDraft", obj.optBoolean("draft", false))
+        val url = obj.optString("url", obj.optString("htmlUrl", ""))
+        val updatedAt = obj.optString("updatedAt", obj.optString("createdAt", ""))
+        val author = parsePrAuthor(obj.opt("author") ?: obj.opt("user"))
+
+        val checks = parsePrChecksList(obj)
+        var passed = 0
+        var failed = 0
+        var pending = 0
+        for (ch in checks) {
+            when (ch.stateKind) {
+                "failure" -> failed++
+                "pending" -> pending++
+                "success" -> passed++
+            }
+        }
+
+        // Hỗ trợ trường hợp backend trả sẵn chuỗi hoặc object tóm tắt check
+        val explicitCheckState = obj.optString("checkState", obj.optString("checksState", obj.optString("checkStatus", ""))).lowercase()
+        val rollupObj = obj.optJSONObject("statusCheckRollup")
+        val rollupState = rollupObj?.optString("state", "")?.lowercase().orEmpty()
+
+        val computedCheckState = when {
+            failed > 0 || explicitCheckState in setOf("failure", "failed", "error") || rollupState in setOf("failure", "error") -> "failure"
+            pending > 0 || explicitCheckState in setOf("pending", "in_progress", "running") || rollupState == "pending" -> "pending"
+            passed > 0 || explicitCheckState in setOf("success", "passed", "ok") || rollupState == "success" -> "success"
+            else -> "none"
+        }
+
+        val total = if (checks.isNotEmpty()) checks.size else (passed + failed + pending)
+        return GitHubPrSummary(
+            number = number,
+            title = title,
+            headRefName = headRef,
+            baseRefName = baseRef,
+            state = rawState,
+            isDraft = isDraft,
+            url = url,
+            updatedAt = updatedAt,
+            author = author,
+            checkState = computedCheckState,
+            checksPassed = passed,
+            checksFailed = failed,
+            checksPending = pending,
+            checksTotal = total,
+        )
+    }
+
+    fun fetchGitHubPrs(
+        baseUrl: String,
+        token: String,
+        root: String,
+        repo: String,
+    ): Result<List<GitHubPrSummary>> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val relRepo = normalizeRelativeRepo(cleanRoot, repo)
+        val encRoot = URLEncoder.encode(cleanRoot, "UTF-8")
+        val encRepo = URLEncoder.encode(relRepo, "UTF-8")
+        return requestJson(baseUrl, "/api/github/prs?root=$encRoot&repo=$encRepo", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    obj.optJSONArray("prs")
+                        ?: obj.optJSONArray("pullRequests")
+                        ?: obj.optJSONArray("items")
+                        ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            val list = mutableListOf<GitHubPrSummary>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                parsePrSummaryObject(item)?.let { list.add(it) }
+            }
+            list
+        }
+    }
+
+    fun fetchGitHubPrDetail(
+        baseUrl: String,
+        token: String,
+        root: String,
+        repo: String,
+        number: Int,
+    ): Result<GitHubPrDetail> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val relRepo = normalizeRelativeRepo(cleanRoot, repo)
+        val encRoot = URLEncoder.encode(cleanRoot, "UTF-8")
+        val encRepo = URLEncoder.encode(relRepo, "UTF-8")
+        return requestJson(baseUrl, "/api/github/pr?root=$encRoot&repo=$encRepo&number=$number", token).mapCatching { raw ->
+            val rootObj = JSONObject(raw)
+            val obj = rootObj.optJSONObject("pr") ?: rootObj.optJSONObject("pullRequest") ?: rootObj
+            val summary = parsePrSummaryObject(obj.apply { if (!has("number")) put("number", number) })
+                ?: GitHubPrSummary(
+                    number = number,
+                    title = obj.optString("title", "PR #$number"),
+                    headRefName = obj.optString("headRefName", ""),
+                    baseRefName = obj.optString("baseRefName", ""),
+                    state = obj.optString("state", "OPEN"),
+                )
+            val body = obj.optString("body", rootObj.optString("body", ""))
+            val checks = parsePrChecksList(obj).ifEmpty { parsePrChecksList(rootObj) }
+
+            val reviews = mutableListOf<GitHubPrReviewItem>()
+            val revArr = obj.optJSONArray("reviews") ?: rootObj.optJSONArray("reviews")
+            if (revArr != null) {
+                for (i in 0 until revArr.length()) {
+                    val r = revArr.optJSONObject(i) ?: continue
+                    val author = parsePrAuthor(r.opt("author") ?: r.opt("user"))
+                    val state = r.optString("state", "COMMENTED").uppercase()
+                    val rBody = r.optString("body", "").trim()
+                    val submittedAt = r.optString("submittedAt", r.optString("createdAt", ""))
+                    if (rBody.isNotEmpty() || state != "COMMENTED") {
+                        reviews.add(
+                            GitHubPrReviewItem(
+                                id = r.optString("id", "rev-$i"),
+                                author = author.ifEmpty { "reviewer" },
+                                state = state,
+                                body = rBody,
+                                submittedAt = submittedAt,
+                            ),
+                        )
+                    }
+                }
+            }
+
+            val comments = mutableListOf<GitHubPrCommentItem>()
+            for (cKey in listOf("comments", "reviewComments")) {
+                val cArr = obj.optJSONArray(cKey) ?: rootObj.optJSONArray(cKey) ?: continue
+                for (i in 0 until cArr.length()) {
+                    val c = cArr.optJSONObject(i) ?: continue
+                    val author = parsePrAuthor(c.opt("author") ?: c.opt("user"))
+                    val cBody = c.optString("body", "").trim()
+                    if (cBody.isEmpty()) continue
+                    val createdAt = c.optString("createdAt", c.optString("updatedAt", ""))
+                    val path = c.optString("path", "")
+                    val line = if (c.has("line") && !c.isNull("line")) c.optInt("line", 0).takeIf { it > 0 } else null
+                    comments.add(
+                        GitHubPrCommentItem(
+                            id = c.optString("id", "$cKey-$i"),
+                            author = author.ifEmpty { "user" },
+                            body = cBody,
+                            createdAt = createdAt,
+                            path = path,
+                            line = line,
+                        ),
+                    )
+                }
+            }
+
+            val files = mutableListOf<GitHubPrFileItem>()
+            val fArr = obj.optJSONArray("files") ?: rootObj.optJSONArray("files")
+            if (fArr != null) {
+                for (i in 0 until fArr.length()) {
+                    val fItem = fArr.opt(i)
+                    when (fItem) {
+                        is String -> {
+                            if (fItem.isNotBlank()) files.add(GitHubPrFileItem(path = fItem.trim()))
+                        }
+                        is JSONObject -> {
+                            val p = fItem.optString("path").ifEmpty { fItem.optString("filename") }.trim()
+                            if (p.isNotEmpty()) {
+                                files.add(
+                                    GitHubPrFileItem(
+                                        path = p,
+                                        additions = fItem.optInt("additions", 0),
+                                        deletions = fItem.optInt("deletions", 0),
+                                        status = fItem.optString("status", ""),
+                                    ),
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            GitHubPrDetail(
+                summary = summary,
+                body = body,
+                checks = checks,
+                reviews = reviews,
+                comments = comments,
+                files = files,
+            )
+        }
+    }
+
+    fun createGitHubPr(
+        baseUrl: String,
+        token: String,
+        root: String,
+        repo: String,
+        title: String,
+        body: String,
+        base: String,
+        draft: Boolean,
+    ): Result<GitHubCreatePrResponse> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val relRepo = normalizeRelativeRepo(cleanRoot, repo)
+        val payload = JSONObject()
+            .put("root", cleanRoot)
+            .put("repo", relRepo)
+            .put("title", title.trim())
+            .put("body", body)
+            .put("base", base.trim())
+            .put("draft", draft)
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/github/pr",
+            token = token,
+            method = "POST",
+            bodyObj = payload,
+            readTimeoutMs = 30000,
+        ).mapCatching { raw ->
+            val maybeJob = parseJobResponse(raw, fallbackKind = "github:pr:create").getOrNull()
+            val obj = try {
+                JSONObject(raw.ifBlank { "{}" })
+            } catch (_: Exception) {
+                JSONObject()
+            }
+            val num = obj.optInt("number", 0).takeIf { it > 0 }
+                ?: obj.optJSONObject("pr")?.optInt("number", 0)?.takeIf { it > 0 }
+            val url = obj.optString("url")
+                .ifEmpty { obj.optJSONObject("pr")?.optString("url").orEmpty() }
+                .ifEmpty { maybeJob?.urls?.firstOrNull().orEmpty() }
+            GitHubCreatePrResponse(
+                job = maybeJob,
+                number = num,
+                url = url,
+            )
+        }
+    }
+
+    fun checkoutGitHubPr(
+        baseUrl: String,
+        token: String,
+        root: String,
+        repo: String,
+        number: Int,
+    ): Result<JobStatus?> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val relRepo = normalizeRelativeRepo(cleanRoot, repo)
+        val payload = JSONObject()
+            .put("root", cleanRoot)
+            .put("repo", relRepo)
+            .put("number", number)
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/github/pr/checkout",
+            token = token,
+            method = "POST",
+            bodyObj = payload,
+            readTimeoutMs = 30000,
+        ).map { raw ->
+            parseJobResponse(raw, fallbackKind = "github:pr:checkout").getOrNull()
+        }
+    }
+}
+
+/**
+ * Kết nối SSE toàn cục tới GET /api/events?since=<seq> (SPEC_V4 Mục 4).
+ * Nhận các sự kiện: session_state, approval, turn_done, error trên tất cả các phiên;
+ * tự động nối lại với since=<lastSeq>.
+ */
+class GlobalEventsSseStream(
+    private val baseUrl: String,
+    private val token: String,
+    initialSinceSeq: Int = 0,
+    private val onConnectionState: (connected: Boolean) -> Unit = {},
+    private val onEvent: (JSONObject) -> Unit,
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var cancelled = false
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+    @Volatile
+    private var lastSeq: Int = initialSinceSeq
+    private var workerThread: Thread? = null
+
+    fun currentSeq(): Int = lastSeq
+
+    fun start() {
+        if (workerThread != null) return
+        workerThread = Thread({ runLoop() }, "TurboAndroid-GlobalEventsSSE").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        cancelled = true
+        try {
+            activeConnection?.disconnect()
+        } catch (_: Exception) {
+        }
+        workerThread?.interrupt()
+        workerThread = null
+    }
+
+    private fun runLoop() {
+        var attempt = 0
+        while (!cancelled) {
+            var conn: HttpURLConnection? = null
+            try {
+                val cleanBase = baseUrl.trim().trimEnd('/')
+                val sinceQuery = if (lastSeq > 0) "?since=$lastSeq" else ""
+                val url = URL("$cleanBase/api/events$sinceQuery")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 50000
+                    setRequestProperty("Accept", "text/event-stream")
+                    setRequestProperty("Cache-Control", "no-cache")
+                    if (lastSeq > 0) {
+                        setRequestProperty("Last-Event-ID", lastSeq.toString())
+                    }
+                    if (token.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                    }
+                }
+                activeConnection = conn
+                val code = conn.responseCode
+                if (code !in 200..299) {
+                    throw IllegalStateException("Global SSE HTTP $code")
+                }
+
+                attempt = 0
+                mainHandler.post {
+                    if (!cancelled) onConnectionState(true)
+                }
+
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                    var currentEventName = ""
+                    val dataLines = mutableListOf<String>()
+                    while (!cancelled) {
+                        val line = reader.readLine() ?: break
+                        when {
+                            line.startsWith(":") -> {
+                                // Heartbeat
+                            }
+                            line.startsWith("event:") -> {
+                                currentEventName = line.removePrefix("event:").trim()
+                            }
+                            line.startsWith("id:") -> {
+                                val idSeq = line.removePrefix("id:").trim().toIntOrNull()
+                                if (idSeq != null && idSeq > lastSeq) {
+                                    lastSeq = idSeq
+                                }
+                            }
+                            line.startsWith("data:") -> {
+                                dataLines.add(line.removePrefix("data:").trimStart())
+                            }
+                            line.isEmpty() -> {
+                                if (dataLines.isNotEmpty()) {
+                                    val payload = dataLines.joinToString("\n").trim()
+                                    val ev = currentEventName
+                                    dataLines.clear()
+                                    currentEventName = ""
+                                    handleGlobalEventPayload(ev, payload)
+                                }
+                            }
+                        }
+                    }
+                    if (!cancelled && dataLines.isNotEmpty()) {
+                        val payload = dataLines.joinToString("\n").trim()
+                        val ev = currentEventName
+                        dataLines.clear()
+                        handleGlobalEventPayload(ev, payload)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                }
+                activeConnection = null
+            }
+
+            if (cancelled) break
+            attempt++
+            mainHandler.post {
+                if (!cancelled) onConnectionState(false)
+            }
+            val backoffMs = (1500L * attempt.coerceAtMost(5))
+            try {
+                Thread.sleep(backoffMs)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+    }
+
+    private fun handleGlobalEventPayload(eventName: String, payload: String) {
+        if (payload.isEmpty() || !payload.startsWith("{")) return
+        try {
+            val json = JSONObject(payload)
+            if (!json.has("type") && eventName.isNotEmpty()) {
+                json.put("type", eventName)
+            }
+            val seq = json.optInt("seq", -1)
+            if (seq > lastSeq) {
+                lastSeq = seq
+            }
+            mainHandler.post {
+                if (!cancelled) {
+                    onEvent(json)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 }

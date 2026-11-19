@@ -1707,181 +1707,17 @@ private fun MonospaceCodeEditor(
 
 @Composable
 private fun MarkdownPreviewContent(markdown: String) {
-    val lines = remember(markdown) { markdown.lines() }
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
             .verticalScroll(rememberScrollState())
             .padding(horizontal = 24.dp, vertical = 18.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        var inCodeBlock = false
-        val codeBlockBuffer = mutableListOf<String>()
-        var codeBlockLang = ""
-
-        lines.forEach { rawLine ->
-            val trimmed = rawLine.trim()
-            if (trimmed.startsWith("```")) {
-                if (!inCodeBlock) {
-                    inCodeBlock = true
-                    codeBlockLang = trimmed.removePrefix("```").trim()
-                    codeBlockBuffer.clear()
-                } else {
-                    val codeContent = codeBlockBuffer.joinToString("\n")
-                    val langLabel = codeBlockLang
-                    inCodeBlock = false
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                            .padding(12.dp),
-                    ) {
-                        if (langLabel.isNotEmpty()) {
-                            Text(
-                                text = langLabel.uppercase(),
-                                color = ClaudeAmber,
-                                fontSize = 10.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.height(4.dp))
-                        }
-                        Text(
-                            text = codeContent,
-                            color = TextPrimary,
-                            fontSize = 12.5.sp,
-                            lineHeight = 18.sp,
-                            fontFamily = FontFamily.Monospace,
-                            modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        )
-                    }
-                }
-            } else if (inCodeBlock) {
-                codeBlockBuffer.add(rawLine)
-            } else {
-                when {
-                    trimmed.isEmpty() -> {
-                        Spacer(Modifier.height(4.dp))
-                    }
-                    trimmed.startsWith("# ") -> {
-                        Text(
-                            text = trimmed.removePrefix("# "),
-                            color = TextPrimary,
-                            fontSize = 21.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        HDivider()
-                    }
-                    trimmed.startsWith("## ") -> {
-                        Spacer(Modifier.height(4.dp))
-                        Text(
-                            text = trimmed.removePrefix("## "),
-                            color = TextPrimary,
-                            fontSize = 17.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    trimmed.startsWith("### ") -> {
-                        Text(
-                            text = trimmed.removePrefix("### "),
-                            color = ClaudeAmber,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    trimmed == "---" || trimmed == "***" -> {
-                        HDivider()
-                    }
-                    trimmed.startsWith("> ") -> {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(CardSurface)
-                                .padding(10.dp),
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .width(3.dp)
-                                    .height(20.dp)
-                                    .background(ClaudeAmber),
-                            )
-                            Spacer(Modifier.width(10.dp))
-                            Text(
-                                text = formatInlineMarkdown(trimmed.removePrefix("> ")),
-                                color = TextSecondary,
-                                fontSize = 13.5.sp,
-                                fontStyle = FontStyle.Italic,
-                            )
-                        }
-                    }
-                    trimmed.startsWith("- ") || trimmed.startsWith("* ") -> {
-                        Row(
-                            modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
-                            verticalAlignment = Alignment.Top,
-                        ) {
-                            Text(
-                                text = "•",
-                                color = ClaudeAmber,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = formatInlineMarkdown(trimmed.substring(2)),
-                                color = TextPrimary,
-                                fontSize = 14.sp,
-                                lineHeight = 20.sp,
-                            )
-                        }
-                    }
-                    else -> {
-                        Text(
-                            text = formatInlineMarkdown(rawLine),
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            lineHeight = 21.sp,
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-private fun formatInlineMarkdown(line: String): AnnotatedString {
-    return buildAnnotatedString {
-        var i = 0
-        while (i < line.length) {
-            if (line[i] == '`') {
-                val close = line.indexOf('`', i + 1)
-                if (close > i) {
-                    pushStyle(
-                        SpanStyle(
-                            color = Color(0xFF60A5FA),
-                            fontFamily = FontFamily.Monospace,
-                            background = Color(0xFF1D2128),
-                        ),
-                    )
-                    append(line.substring(i + 1, close))
-                    pop()
-                    i = close + 1
-                    continue
-                }
-            } else if (i + 1 < line.length && line[i] == '*' && line[i + 1] == '*') {
-                val close = line.indexOf("**", i + 2)
-                if (close > i) {
-                    pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                    append(line.substring(i + 2, close))
-                    pop()
-                    i = close + 2
-                    continue
-                }
-            }
-            append(line[i])
-            i++
-        }
+        MarkdownText(
+            markdown = markdown,
+            modifier = Modifier.fillMaxWidth(),
+        )
     }
 }
 
@@ -2425,7 +2261,48 @@ fun ProjectQuickSwitchDialog(
 
 // ───────────────────────────── Tô màu cú pháp (Simple Syntax Highlighting) ─────────────────────────────
 
-private class SimpleSyntaxVisualTransformation(
+fun normalizeSyntaxExtension(rawLangOrExt: String): String {
+    val clean = rawLangOrExt.trim().lowercase()
+        .removePrefix(".")
+        .substringBefore(' ')
+        .substringBefore(':')
+    return when (clean) {
+        "kotlin", "kt", "kts" -> "kt"
+        "java" -> "java"
+        "javascript", "js", "mjs", "cjs", "node" -> "js"
+        "typescript", "ts" -> "ts"
+        "tsx" -> "tsx"
+        "jsx" -> "jsx"
+        "python", "py", "python3" -> "py"
+        "shell", "sh", "bash", "zsh", "console", "terminal" -> "sh"
+        "json", "jsonc", "jsonl" -> "json"
+        "markdown", "md", "mdx" -> "md"
+        "html", "htm" -> "html"
+        "xml", "svg" -> "xml"
+        "css", "scss", "less" -> "css"
+        "yaml", "yml" -> "yml"
+        "toml", "ini" -> "toml"
+        "rust", "rs" -> "rs"
+        "golang", "go" -> "go"
+        "c", "h" -> "c"
+        "cpp", "c++", "cc", "hpp" -> "cpp"
+        else -> clean
+    }
+}
+
+fun highlightCodeSyntax(
+    raw: String,
+    extOrLanguage: String,
+    isDark: Boolean = AppThemeState.palette.isDark,
+): AnnotatedString {
+    if (raw.isEmpty() || raw.length > 60_000) {
+        return AnnotatedString(raw)
+    }
+    val ext = normalizeSyntaxExtension(extOrLanguage)
+    return SimpleSyntaxVisualTransformation(ext, isDark).highlightToAnnotatedString(raw)
+}
+
+internal class SimpleSyntaxVisualTransformation(
     private val ext: String,
     private val isDark: Boolean,
 ) : VisualTransformation {
@@ -2467,16 +2344,18 @@ private class SimpleSyntaxVisualTransformation(
             "border", "width", "height", "font-size", "font-weight", "position",
             "top", "left", "right", "bottom", "important",
         )
+        "rs", "go", "c", "cpp" -> setOf(
+            "fn", "func", "let", "mut", "const", "var", "struct", "enum", "impl",
+            "trait", "interface", "type", "pub", "use", "package", "import", "return",
+            "if", "else", "match", "switch", "case", "for", "while", "loop", "break",
+            "continue", "true", "false", "nil", "null", "void", "int", "float", "double",
+            "char", "bool", "string", "defer", "go", "async", "await",
+        )
         else -> emptySet()
     }
 
-    override fun filter(text: AnnotatedString): TransformedText {
-        val raw = text.text
-        if (raw.isEmpty() || raw.length > 60_000) {
-            return TransformedText(text, OffsetMapping.Identity)
-        }
-
-        val annotated = buildAnnotatedString {
+    fun highlightToAnnotatedString(raw: String): AnnotatedString {
+        return buildAnnotatedString {
             append(raw)
 
             val useHashComment = ext in setOf("py", "sh", "bash", "zsh", "yml", "yaml", "toml")
@@ -2502,7 +2381,14 @@ private class SimpleSyntaxVisualTransformation(
                 lineStart = lineEnd + 1
             }
         }
-        return TransformedText(annotated, OffsetMapping.Identity)
+    }
+
+    override fun filter(text: AnnotatedString): TransformedText {
+        val raw = text.text
+        if (raw.isEmpty() || raw.length > 60_000) {
+            return TransformedText(text, OffsetMapping.Identity)
+        }
+        return TransformedText(highlightToAnnotatedString(raw), OffsetMapping.Identity)
     }
 
     private fun AnnotatedString.Builder.highlightSingleLine(

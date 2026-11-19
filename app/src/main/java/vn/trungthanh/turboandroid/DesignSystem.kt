@@ -195,6 +195,13 @@ object Ic {
     const val MINUS = "M5 12h14"
     const val CPU = "M7 7h10v10H7z M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"
     const val INFO = "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z M12 11v5M12 8h.01"
+
+    // v4 Daily-Driver Polish Icons
+    const val PAPERCLIP = "M21.44 11.05l-9.19 9.19a6 6 0 0 1-8.49-8.49l9.19-9.19a4 4 0 0 1 5.66 5.66l-9.2 9.19a2 2 0 0 1-2.83-2.83l8.49-8.48"
+    const val AT_SIGN = "M12 12m-4 0a4 4 0 1 0 8 0a4 4 0 1 0-8 0 M16 8v5a3 3 0 0 0 6 0v-1a10 10 0 1 0-3.92 7.94"
+    const val SLASH = "M7 21L17 3"
+    const val GIT_PR = "M18 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 9a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M6 9v6 M18 15V9a3 3 0 0 0-3-3h-3 M14 4l-2 2 2 2"
+    const val BELL = "M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9 M13.73 21a2 2 0 0 1-3.46 0"
 }
 
 @Composable

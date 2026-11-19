@@ -82,7 +82,8 @@ fun GitScreen(
     var discoveredRepos by remember { mutableStateOf<List<GitRepoItem>>(emptyList()) }
     var activeRepoPath by rememberSaveable(projectRoot) { mutableStateOf(projectRoot) }
 
-    var subTab by rememberSaveable { mutableStateOf("changes") } // "changes" | "log" | "branches"
+    var subTab by rememberSaveable { mutableStateOf("changes") } // "changes" | "log" | "branches" | "prs"
+    var prRefreshCounter by remember { mutableStateOf(0) }
     var gitStatus by remember {
         mutableStateOf(
             GitStatusResponse(
@@ -236,6 +237,7 @@ fun GitScreen(
         loadGitStatus(autoSelectFirstDiff = true)
         if (subTab == "log") loadGitLog()
         if (subTab == "branches") loadGitBranches()
+        if (subTab == "prs") prRefreshCounter++
     }
 
     // Tìm các kho Git dưới projectRoot (tối đa độ sâu 2) rồi nạp trạng thái
@@ -598,70 +600,96 @@ fun GitScreen(
                 HDivider()
             }
 
-            Row(Modifier.weight(1f).fillMaxWidth()) {
-                if (isWide || showLeftOnCompact) {
-                    Box(
-                        modifier = if (isWide) {
-                            Modifier.width(320.dp).fillMaxHeight()
-                        } else {
-                            Modifier.fillMaxSize()
-                        },
-                    ) {
-                        when (subTab) {
-                            "log" -> GitLogListPane(
-                                commits = commitLog,
-                                loading = loadingLog,
-                                selectedHash = selectedCommitEntry?.hash,
-                                onSelectCommit = { commit -> loadCommitDiff(commit) },
-                            )
-                            "branches" -> GitBranchesPane(
-                                branchesResp = branchesResp,
-                                loading = loadingBranches,
-                                busy = busyGitAction,
-                                onCheckout = { br -> performCheckout(br.name, createNew = false) },
-                                onOpenCreateBranch = { showCreateBranchDialog = true },
-                            )
-                            else -> GitChangesLeftPane(
-                                gitStatus = gitStatus,
-                                commitMessage = commitMessage,
-                                onCommitMessageChange = { commitMessage = it },
-                                busy = busyGitAction,
-                                generatingCommitMsg = generatingCommitMsg,
-                                selectedFilePath = selectedDiffFilePath,
-                                selectedIsStaged = selectedDiffIsStaged,
-                                collapsedSections = collapsedSections,
-                                onCommit = { performCommit() },
-                                onGenerateCommitMessage = { generateCommitMessageWithAgent() },
-                                onSelectFile = { file, staged -> loadFileDiff(file.path, staged) },
-                                onStageFiles = { paths -> performStage(paths) },
-                                onUnstageFiles = { paths -> performUnstage(paths) },
-                                onRequestDiscardFiles = { paths -> confirmDiscardPaths = paths },
-                            )
+            if (subTab == "prs") {
+                PullRequestsWorkspacePane(
+                    daemonUrl = daemonUrl,
+                    daemonToken = daemonToken,
+                    projectRoot = projectRoot,
+                    activeRepoPath = activeRepoPath,
+                    currentBranch = gitStatus.branch,
+                    commitLog = commitLog,
+                    branches = branchesResp.branches,
+                    isWide = isWide,
+                    showLeftOnCompact = showLeftOnCompact,
+                    refreshTrigger = refreshTrigger + prRefreshCounter,
+                    onRequestShowDetailOnCompact = { showLeftOnCompact = false },
+                    onRequestShowListOnCompact = { showLeftOnCompact = true },
+                    onOpenJob = onOpenJob,
+                    onCheckedOutBranch = {
+                        loadGitStatus()
+                        loadGitBranches()
+                        loadGitLog()
+                    },
+                    onStatusNotice = { msg -> statusNotice = msg },
+                    onErrorNotice = { err -> errorNotice = err },
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
+            } else {
+                Row(Modifier.weight(1f).fillMaxWidth()) {
+                    if (isWide || showLeftOnCompact) {
+                        Box(
+                            modifier = if (isWide) {
+                                Modifier.width(320.dp).fillMaxHeight()
+                            } else {
+                                Modifier.fillMaxSize()
+                            },
+                        ) {
+                            when (subTab) {
+                                "log" -> GitLogListPane(
+                                    commits = commitLog,
+                                    loading = loadingLog,
+                                    selectedHash = selectedCommitEntry?.hash,
+                                    onSelectCommit = { commit -> loadCommitDiff(commit) },
+                                )
+                                "branches" -> GitBranchesPane(
+                                    branchesResp = branchesResp,
+                                    loading = loadingBranches,
+                                    busy = busyGitAction,
+                                    onCheckout = { br -> performCheckout(br.name, createNew = false) },
+                                    onOpenCreateBranch = { showCreateBranchDialog = true },
+                                )
+                                else -> GitChangesLeftPane(
+                                    gitStatus = gitStatus,
+                                    commitMessage = commitMessage,
+                                    onCommitMessageChange = { commitMessage = it },
+                                    busy = busyGitAction,
+                                    generatingCommitMsg = generatingCommitMsg,
+                                    selectedFilePath = selectedDiffFilePath,
+                                    selectedIsStaged = selectedDiffIsStaged,
+                                    collapsedSections = collapsedSections,
+                                    onCommit = { performCommit() },
+                                    onGenerateCommitMessage = { generateCommitMessageWithAgent() },
+                                    onSelectFile = { file, staged -> loadFileDiff(file.path, staged) },
+                                    onStageFiles = { paths -> performStage(paths) },
+                                    onUnstageFiles = { paths -> performUnstage(paths) },
+                                    onRequestDiscardFiles = { paths -> confirmDiscardPaths = paths },
+                                )
+                            }
+                        }
+                        if (isWide) {
+                            VDivider()
                         }
                     }
-                    if (isWide) {
-                        VDivider()
-                    }
-                }
 
-                if (isWide || !showLeftOnCompact) {
-                    GitDiffViewerPane(
-                        repoPath = activeRepoPath,
-                        title = selectedDiffTitle,
-                        selectedFilePath = selectedDiffFilePath,
-                        selectedIsStaged = selectedDiffIsStaged,
-                        selectedCommit = selectedCommitEntry,
-                        diffText = diffText,
-                        loading = loadingDiff,
-                        onStageSingle = { path -> performStage(listOf(path)) },
-                        onUnstageSingle = { path -> performUnstage(listOf(path)) },
-                        onDiscardSingle = { path -> confirmDiscardPaths = listOf(path) },
-                        onOpenInExplorer = { relPath ->
-                            val full = if (relPath.startsWith("/")) relPath else "${activeRepoPath.trimEnd('/')}/$relPath"
-                            onOpenFileInExplorer(full)
-                        },
-                        modifier = Modifier.weight(1f).fillMaxHeight(),
-                    )
+                    if (isWide || !showLeftOnCompact) {
+                        GitDiffViewerPane(
+                            repoPath = activeRepoPath,
+                            title = selectedDiffTitle,
+                            selectedFilePath = selectedDiffFilePath,
+                            selectedIsStaged = selectedDiffIsStaged,
+                            selectedCommit = selectedCommitEntry,
+                            diffText = diffText,
+                            loading = loadingDiff,
+                            onStageSingle = { path -> performStage(listOf(path)) },
+                            onUnstageSingle = { path -> performUnstage(listOf(path)) },
+                            onDiscardSingle = { path -> confirmDiscardPaths = listOf(path) },
+                            onOpenInExplorer = { relPath ->
+                                val full = if (relPath.startsWith("/")) relPath else "${activeRepoPath.trimEnd('/')}/$relPath"
+                                onOpenFileInExplorer(full)
+                            },
+                            modifier = Modifier.weight(1f).fillMaxHeight(),
+                        )
+                    }
                 }
             }
         }
@@ -868,12 +896,16 @@ private fun GitTopBar(
 
         Spacer(Modifier.width(10.dp))
 
-        // 3 Sub-tabs: Thay đổi | Lịch sử | Nhánh
-        Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+        // 4 Sub-tabs: Thay đổi | Lịch sử | Nhánh | Pull request
+        Row(
+            modifier = Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(5.dp),
+        ) {
             val tabs = listOf(
                 "changes" to "Thay đổi ($totalChanges)",
                 "log" to "Lịch sử",
                 "branches" to "Nhánh",
+                "prs" to "Pull request",
             )
             tabs.forEach { (id, label) ->
                 val selected = subTab == id

@@ -70,6 +70,7 @@ class AgentRunService : Service() {
         instance = this
         lastRunningAtElapsed = SystemClock.elapsedRealtime()
         ensureNotificationChannel()
+        AgentNotificationCenter.acquireHolder("service", this)
         promoteToForeground()
         startPollingLoop()
     }
@@ -77,6 +78,7 @@ class AgentRunService : Service() {
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         instance = this
         ensureNotificationChannel()
+        AgentNotificationCenter.acquireHolder("service", this)
         promoteToForeground()
 
         when (intent?.action) {
@@ -121,6 +123,7 @@ class AgentRunService : Service() {
         if (instance === this) {
             instance = null
         }
+        AgentNotificationCenter.releaseHolder("service")
         hideStoppedJob?.cancel()
         pollJob?.cancel()
         sseStream?.stop()
@@ -374,6 +377,7 @@ class AgentRunService : Service() {
 
         val now = SystemClock.elapsedRealtime()
         res.onSuccess { list ->
+            AgentNotificationCenter.updateSessionTitles(list)
             val liveRunning = LinkedHashSet<String>()
             if (now >= stopCooldownUntilElapsed) {
                 for (session in list) {

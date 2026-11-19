@@ -1,7 +1,9 @@
 package vn.trungthanh.turboandroid
 
+import android.Manifest
 import android.content.Intent
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import androidx.activity.ComponentActivity
@@ -9,6 +11,7 @@ import androidx.activity.SystemBarStyle
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Box
@@ -104,6 +107,15 @@ class MainActivity : ComponentActivity() {
     private var screenUpdatedLabel by mutableStateOf("")
     private var canDrawOverlays by mutableStateOf(false)
 
+    private var isActivityResumed by mutableStateOf(false)
+    private var pendingNotificationSessionId by mutableStateOf<String?>(null)
+
+    private val postNotificationsPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { _ ->
+        AgentNotificationPermission.markRequested(this)
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         themeSettings = AppThemeState.load(this)
         enableEdgeToEdge(
@@ -117,6 +129,17 @@ class MainActivity : ComponentActivity() {
         selectedAgent = DaemonConfig.loadSelectedAgent(this)
         selectedProjectPath = DaemonConfig.loadSelectedProjectPath(this)
         canDrawOverlays = Settings.canDrawOverlays(this)
+
+        handleNotificationIntent(intent)
+        requestPostNotificationsPermissionOnFirstUse()
+
+        AgentNotificationCenter.ensureChannel(this)
+        AgentNotificationCenter.onGlobalEventListener = { json ->
+            handleGlobalEventFromCenter(json)
+        }
+        AgentNotificationCenter.onApprovalResolvedListener = { approvalId, _ ->
+            pendingApprovals = pendingApprovals.filterNot { it.approvalId == approvalId }
+        }
 
         AgentRunService.onStopTriggeredListener = {
             sessionState = "idle"
@@ -147,6 +170,12 @@ class MainActivity : ComponentActivity() {
 
                 BackHandler(enabled = currentScreen != "chat") {
                     currentScreen = "chat"
+                }
+
+                // Đồng bộ phiên đang mở trên màn hình để AgentNotificationCenter không bắn thông báo trùng
+                LaunchedEffect(isActivityResumed, currentScreen, activeSessionId) {
+                    val onScreen = if (isActivityResumed && currentScreen == "chat") activeSessionId else null
+                    AgentNotificationCenter.setOnScreenSession(onScreen)
                 }
 
                 // Tự động cuộn xuống cuối khi có tin nhắn hoặc bước công cụ mới
@@ -302,6 +331,10 @@ class MainActivity : ComponentActivity() {
                                                 },
                                                 onUpdateDaemonSettings = { newDaemonSettings ->
                                                     daemonSettings = newDaemonSettings
+                                                    DaemonConfig.saveNotifyOnDone(
+                                                        this@MainActivity,
+                                                        newDaemonSettings.notifyOnDone,
+                                                    )
                                                     if (newDaemonSettings.defaultAgent.isNotEmpty()) {
                                                         selectedAgent = newDaemonSettings.defaultAgent
                                                         DaemonConfig.saveSelectedAgent(
@@ -377,7 +410,9 @@ class MainActivity : ComponentActivity() {
                                             onDeleteSession = { sess -> deleteSession(sess) },
                                             onSearchContent = { query -> searchSessionsContent(query) },
                                             onClearSearchContent = { searchResults = null },
-                                            onSendMessage = { text -> sendUserMessage(text) },
+                                            onSendMessage = { text, attachments ->
+                                                sendUserMessage(text, attachments)
+                                            },
                                             onStopSession = { stopActiveSession() },
                                             onRefreshScreen = { fullRes -> refreshScreenThumbnail(fullRes) },
                                             onOpenAgentsPage = {
@@ -392,6 +427,9 @@ class MainActivity : ComponentActivity() {
                                             onConsumePrefillDraft = { prefillChatDraft = null },
                                             onOpenTerminalAtProject = { cwd -> openTerminalAtDirectory(cwd) },
                                             onOpenCommandPalette = { showCommandPalette = true },
+                                            onChangeModelFromSlash = { agId, newModel ->
+                                                applySlashModelSelection(agId, newModel)
+                                            },
                                         )
                                     }
                                 }
@@ -487,8 +525,15 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleNotificationIntent(intent)
+    }
+
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         canDrawOverlays = Settings.canDrawOverlays(this)
         AgentRunService.refreshOverlayIfRunning()
         val latestToken = DaemonConfig.loadToken(this)
@@ -496,15 +541,140 @@ class MainActivity : ComponentActivity() {
         if (tokenChanged) {
             daemonToken = latestToken
         }
+        AgentNotificationCenter.setOnScreenSession(if (currentScreen == "chat") activeSessionId else null)
+        AgentNotificationCenter.acquireHolder(
+            holderId = "activity",
+            context = this,
+            baseUrl = daemonUrl,
+            token = daemonToken,
+            forceReconnect = tokenChanged,
+        )
         refreshAll(forceReconnectSse = tokenChanged || sseStream == null)
     }
 
+    override fun onPause() {
+        isActivityResumed = false
+        AgentNotificationCenter.setOnScreenSession(null)
+        super.onPause()
+    }
+
     override fun onDestroy() {
+        isActivityResumed = false
+        AgentNotificationCenter.setOnScreenSession(null)
+        AgentNotificationCenter.onGlobalEventListener = null
+        AgentNotificationCenter.onApprovalResolvedListener = null
+        AgentNotificationCenter.releaseHolder("activity")
         AgentRunService.onStopTriggeredListener = null
         sseStream?.stop()
         sseStream = null
         ioScope.cancel()
         super.onDestroy()
+    }
+
+    private fun requestPostNotificationsPermissionOnFirstUse() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            AgentNotificationPermission.shouldRequestOnFirstUse(this)
+        ) {
+            try {
+                postNotificationsPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun handleNotificationIntent(intent: Intent?) {
+        val openSessionId = intent?.getStringExtra(AgentNotificationCenter.EXTRA_OPEN_SESSION_ID)?.trim().orEmpty()
+        if (openSessionId.isNotEmpty()) {
+            intent?.removeExtra(AgentNotificationCenter.EXTRA_OPEN_SESSION_ID)
+            pendingNotificationSessionId = openSessionId
+            currentScreen = "chat"
+            val matched = sessions.find { it.id == openSessionId }
+            if (matched != null) {
+                pendingNotificationSessionId = null
+                selectSession(matched.id, matched.cwd)
+            }
+        }
+    }
+
+    private fun handleGlobalEventFromCenter(json: JSONObject) {
+        val type = json.optString("type", "").trim()
+        when (type) {
+            "session_state" -> {
+                val id = json.optString("id").ifEmpty { json.optString("sessionId") }.trim()
+                val state = json.optString("state", "").trim()
+                val title = json.optString("title", "").trim()
+                if (id.isNotEmpty()) {
+                    updateSessionInLocalLists(id) { prev ->
+                        prev.copy(
+                            state = state.ifEmpty { prev.state },
+                            title = title.ifEmpty { prev.title },
+                            updatedAt = nowIsoString(),
+                        )
+                    }
+                    if (id == activeSessionId && state.isNotEmpty()) {
+                        sessionState = state
+                    }
+                    if (state == "running") {
+                        AgentRunService.startForSession(
+                            context = this,
+                            sessionId = id,
+                            afterSeq = 0,
+                            assumeRunning = false,
+                        )
+                    }
+                }
+            }
+
+            "approval", "approval_request" -> {
+                syncPendingApprovals()
+            }
+
+            "turn_done" -> {
+                val id = json.optString("sessionId").ifEmpty { json.optString("id") }.trim()
+                val title = json.optString("title", "").trim()
+                if (id.isNotEmpty()) {
+                    updateSessionInLocalLists(id) { prev ->
+                        prev.copy(
+                            state = "idle",
+                            title = title.ifEmpty { prev.title },
+                            updatedAt = nowIsoString(),
+                        )
+                    }
+                }
+            }
+
+            "error" -> {
+                val id = json.optString("sessionId").ifEmpty { json.optString("id") }.trim()
+                if (id.isNotEmpty()) {
+                    updateSessionInLocalLists(id) { prev ->
+                        prev.copy(state = "error", updatedAt = nowIsoString())
+                    }
+                }
+            }
+        }
+    }
+
+    private fun applySlashModelSelection(agentId: String, chosenModel: String) {
+        val cleanModel = chosenModel.trim()
+        if (cleanModel.isEmpty()) return
+        val url = daemonUrl
+        val token = daemonToken
+        agentDetails = agentDetails.map {
+            if (it.id.equals(agentId, ignoreCase = true)) it.copy(defaultModel = cleanModel) else it
+        }
+        updateSessionInLocalLists(activeSessionId) { it.copy(model = cleanModel) }
+        ioScope.launch {
+            withContext(Dispatchers.IO) {
+                DaemonApi.updateAgentDefaultModel(url, token, agentId, cleanModel)
+            }
+            if (timeline.isNotEmpty()) {
+                createNewSessionAndSwitch(
+                    cwd = selectedProjectPath,
+                    agentId = agentId,
+                    model = cleanModel,
+                )
+            }
+        }
     }
 
     // ───────────────────────────── Điều phối mạng & dữ liệu ─────────────────────────────
@@ -634,6 +804,7 @@ class MainActivity : ComponentActivity() {
             }
             res.onSuccess { s ->
                 daemonSettings = s
+                DaemonConfig.saveNotifyOnDone(this@MainActivity, s.notifyOnDone)
             }
         }
     }
@@ -699,6 +870,7 @@ class MainActivity : ComponentActivity() {
         allSessions: List<SessionSummary>,
         forceReconnectSse: Boolean,
     ) {
+        AgentNotificationCenter.updateSessionTitles(allSessions)
         val running = allSessions.firstOrNull { it.state == "running" }
         if (running != null) {
             AgentRunService.startForSession(
@@ -707,6 +879,16 @@ class MainActivity : ComponentActivity() {
                 afterSeq = seenSeqs.maxOrNull() ?: 0,
                 assumeRunning = false,
             )
+        }
+        val notifTargetId = pendingNotificationSessionId
+        if (!notifTargetId.isNullOrBlank()) {
+            val notifSession = allSessions.find { it.id == notifTargetId }
+            pendingNotificationSessionId = null
+            if (notifSession != null) {
+                currentScreen = "chat"
+                selectSession(notifSession.id, notifSession.cwd)
+                return
+            }
         }
         val currentId = activeSessionId
         when {
@@ -1027,29 +1209,40 @@ class MainActivity : ComponentActivity() {
 
     // ───────────────────────────── Gửi tin nhắn & Dừng phiên ─────────────────────────────
 
-    private fun sendUserMessage(text: String) {
+    private fun sendUserMessage(
+        text: String,
+        attachments: List<PendingAttachment> = emptyList(),
+    ) {
+        requestPostNotificationsPermissionOnFirstUse()
         val currentId = activeSessionId
         if (currentId == null) {
             createNewSessionAndSwitch(
                 cwd = selectedProjectPath,
                 agentId = selectedAgent,
             ) { createdId ->
-                postMessageToSession(createdId, text)
+                postMessageToSession(createdId, text, attachments)
             }
         } else {
-            postMessageToSession(currentId, text)
+            postMessageToSession(currentId, text, attachments)
         }
     }
 
-    private fun postMessageToSession(sessionId: String, text: String) {
+    private fun postMessageToSession(
+        sessionId: String,
+        text: String,
+        pendingAttachments: List<PendingAttachment> = emptyList(),
+    ) {
         val url = daemonUrl
         val token = daemonToken
 
+        val optimisticAttachments = pendingAttachments.map { it.toMessageAttachment() }
+        val optimisticId = "opt-${System.currentTimeMillis()}"
         val optimistic = TimelineItem.UserMessage(
-            id = "opt-${System.currentTimeMillis()}",
+            id = optimisticId,
             seq = -1,
             ts = nowTimeLabel(),
             text = text,
+            attachments = optimisticAttachments,
         )
         timeline = timeline + optimistic
         sessionState = "running"
@@ -1057,7 +1250,7 @@ class MainActivity : ComponentActivity() {
         updateSessionInLocalLists(sessionId) {
             it.copy(state = "running", updatedAt = nowIso, messageCount = it.messageCount + 1)
         }
-        updateSessionTitleIfNeeded(sessionId, text)
+        updateSessionTitleIfNeeded(sessionId, text.ifBlank { pendingAttachments.firstOrNull()?.name.orEmpty() })
 
         AgentRunService.startForSession(
             context = this,
@@ -1067,8 +1260,71 @@ class MainActivity : ComponentActivity() {
         )
 
         ioScope.launch {
+            val uploadedPaths = mutableListOf<String>()
+            val resolvedMessageAttachments = mutableListOf<MessageAttachment>()
+
+            for (att in pendingAttachments) {
+                val existingPath = att.uploadedPath?.trim().orEmpty()
+                if (existingPath.isNotEmpty()) {
+                    if (att.thumbnail != null) {
+                        AttachmentThumbnailCache.put(existingPath, att.thumbnail)
+                    }
+                    uploadedPaths.add(existingPath)
+                    resolvedMessageAttachments.add(
+                        MessageAttachment(
+                            path = existingPath,
+                            name = att.name,
+                            mime = att.mime,
+                            size = att.size,
+                            thumbnail = att.thumbnail,
+                        ),
+                    )
+                } else if (att.dataBase64.isNotEmpty()) {
+                    val uploadRes = withContext(Dispatchers.IO) {
+                        DaemonApi.uploadAttachment(
+                            baseUrl = url,
+                            token = token,
+                            sessionId = sessionId,
+                            name = att.name,
+                            mime = att.mime,
+                            dataBase64 = att.dataBase64,
+                        )
+                    }
+                    val uploaded = uploadRes.getOrElse { err ->
+                        sessionState = "error"
+                        updateSessionInLocalLists(sessionId) { it.copy(state = "error") }
+                        AgentRunService.notifySessionStopped(sessionId)
+                        appendLocalError("Tải tệp đính kèm \"${att.name}\" thất bại: ${err.message}")
+                        return@launch
+                    }
+                    if (att.thumbnail != null) {
+                        AttachmentThumbnailCache.put(uploaded.path, att.thumbnail)
+                    }
+                    uploadedPaths.add(uploaded.path)
+                    resolvedMessageAttachments.add(
+                        MessageAttachment(
+                            path = uploaded.path,
+                            name = uploaded.name,
+                            mime = uploaded.mime,
+                            size = uploaded.size,
+                            thumbnail = att.thumbnail,
+                        ),
+                    )
+                }
+            }
+
+            if (resolvedMessageAttachments.isNotEmpty()) {
+                timeline = timeline.map {
+                    if (it is TimelineItem.UserMessage && it.id == optimisticId) {
+                        it.copy(attachments = resolvedMessageAttachments)
+                    } else {
+                        it
+                    }
+                }
+            }
+
             val res = withContext(Dispatchers.IO) {
-                DaemonApi.sendMessage(url, token, sessionId, text)
+                DaemonApi.sendMessage(url, token, sessionId, text, uploadedPaths)
             }
             res.onFailure { err ->
                 sessionState = "error"
@@ -1165,14 +1421,27 @@ class MainActivity : ComponentActivity() {
             "user_text" -> {
                 val text = json.optString("text", "")
                 updateSessionTitleIfNeeded(sessionId, text)
+                val sseAttachments = parseSseUserAttachments(json)
                 val optIdx = timeline.indexOfFirst {
-                    it is TimelineItem.UserMessage && it.seq == -1 && it.text.trim() == text.trim()
+                    it is TimelineItem.UserMessage && it.seq == -1 &&
+                        (it.text.trim() == text.trim() || (it.attachments.isNotEmpty() && text.contains(it.text.trim())))
+                }
+                val optimisticAttachments = if (optIdx >= 0) {
+                    (timeline[optIdx] as? TimelineItem.UserMessage)?.attachments.orEmpty()
+                } else {
+                    emptyList()
+                }
+                val mergedAttachments = when {
+                    optimisticAttachments.isNotEmpty() -> optimisticAttachments
+                    sseAttachments.isNotEmpty() -> sseAttachments
+                    else -> extractFallbackAttachmentsFromText(text)
                 }
                 val realItem = TimelineItem.UserMessage(
                     id = "user-$seq",
                     seq = seq,
                     ts = ts,
                     text = text,
+                    attachments = mergedAttachments,
                 )
                 timeline = if (optIdx >= 0) {
                     timeline.toMutableList().apply { set(optIdx, realItem) }
@@ -1383,6 +1652,48 @@ class MainActivity : ComponentActivity() {
                 appendLocalError(message, seq = seq, ts = ts)
             }
         }
+    }
+
+    private fun parseSseUserAttachments(json: JSONObject): List<MessageAttachment> {
+        val arr = json.optJSONArray("attachments") ?: return emptyList()
+        val list = mutableListOf<MessageAttachment>()
+        for (i in 0 until arr.length()) {
+            val item = arr.opt(i)
+            when (item) {
+                is String -> {
+                    val p = item.trim()
+                    if (p.isNotEmpty()) {
+                        val n = p.substringAfterLast('/')
+                        list.add(
+                            MessageAttachment(
+                                path = p,
+                                name = n,
+                                mime = guessMimeFromFilename(n),
+                                thumbnail = AttachmentThumbnailCache.get(p) ?: AttachmentThumbnailCache.get(n),
+                            ),
+                        )
+                    }
+                }
+                is JSONObject -> {
+                    val p = item.optString("path").ifEmpty { item.optString("file") }.trim()
+                    if (p.isNotEmpty()) {
+                        val n = item.optString("name").ifEmpty { p.substringAfterLast('/') }
+                        val m = item.optString("mime").ifEmpty { guessMimeFromFilename(n) }
+                        val sz = item.optLong("size", 0L)
+                        list.add(
+                            MessageAttachment(
+                                path = p,
+                                name = n,
+                                mime = m,
+                                size = sz,
+                                thumbnail = AttachmentThumbnailCache.get(p) ?: AttachmentThumbnailCache.get(n),
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+        return list
     }
 
     private fun updateSessionTitleIfNeeded(sessionId: String, firstMessage: String) {
