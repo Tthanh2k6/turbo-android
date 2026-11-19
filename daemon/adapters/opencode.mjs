@@ -1,8 +1,11 @@
+import fsSync from 'node:fs';
 import http from 'node:http';
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
 
+const THANH_HOME_OC = '/home/thanh';
+export const FREE_MODEL = 'deepseek-v4.1-flash-free';
 export const LOGIN_ERROR =
   'OpenCode chưa đăng nhập, mở terminal chạy `opencode auth` bằng user thanh rồi thử lại.';
 export const DEFAULT_OPENCODE_PORT = 4096;
@@ -713,7 +716,9 @@ export function createOpenCodeAdapter(ctx) {
 
       const promptBody = {
         parts: [{ type: 'text', text: String(text ?? '') }],
-        ...(session.model ? { model: session.model } : {}),
+        // Without an OpenCode account, default to a free Zen model (works with no login).
+        model: session.model || (fsSync.existsSync(`${THANH_HOME_OC}/.local/share/opencode/auth.json`)
+          ? undefined : { providerID: 'opencode', modelID: FREE_MODEL }),
         system: SYSTEM_PROMPT_APPEND
       };
 

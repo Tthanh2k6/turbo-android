@@ -42,6 +42,8 @@ function detectBinaryVersion(binPath) {
 }
 
 export function agentLoggedIn(agent, home = THANH_HOME) {
+ // OpenCode has free "opencode/*-free" models that need no account (owner uses them since 03/11), so it is always usable.
+ if (agent === 'opencode') return true;
  const files = {claude:'.claude/.credentials.json',codex:'.codex/auth.json',gemini:'.gemini/oauth_creds.json',opencode:'.local/share/opencode/auth.json'};
  return Boolean(files[agent] && fsSync.existsSync(path.join(home, files[agent])));
 }
