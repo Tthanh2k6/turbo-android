@@ -73,6 +73,7 @@ fun ProjectsSidebar(
     onDeleteSession: (SessionSummary) -> Unit,
     onSearchContent: (String) -> Unit,
     onClearSearchContent: () -> Unit,
+    onOpenTerminalAtProject: (path: String) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     var showSearchBox by rememberSaveable { mutableStateOf(false) }
@@ -583,6 +584,11 @@ fun ProjectsSidebar(
                 menuProject = null
                 newSessionDialogProjectPath = proj.path
             },
+            onOpenTerminalHere = {
+                menuProject = null
+                onSelectProjectPath(proj.path)
+                onOpenTerminalAtProject(proj.path)
+            },
             onTogglePin = {
                 menuProject = null
                 onTogglePinProject(proj)
@@ -828,6 +834,7 @@ private fun AntigravitySessionRow(
 private fun ProjectActionDialog(
     project: ProjectItem,
     onNewSessionHere: () -> Unit,
+    onOpenTerminalHere: () -> Unit,
     onTogglePin: () -> Unit,
     onRemoveFromList: () -> Unit,
     onDismiss: () -> Unit,
@@ -868,6 +875,12 @@ private fun ProjectActionDialog(
                 label = "Phiên mới ở đây",
                 tint = ClaudeAmber,
                 onClick = onNewSessionHere,
+            )
+            MenuActionItem(
+                icon = Ic.TERMINAL,
+                label = "Mở Terminal ở đây",
+                tint = CodexGreen,
+                onClick = onOpenTerminalHere,
             )
             MenuActionItem(
                 icon = Ic.PIN,

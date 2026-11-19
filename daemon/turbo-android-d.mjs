@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { createV2, sessionSummary } from './v2.mjs';
+import { createV3 } from './v3.mjs';
 import { spawn, execFileSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fsSync from 'node:fs';
@@ -382,6 +383,8 @@ export function createDaemon(options = {}) {
     forgetSession: session => adapters[session.agent]?.forget?.(session),
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)) });
 
+  const v3 = createV3({ options, v2, sessionsDir, readBody: readJsonBody, sendJson, auditLog });
+
   const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)),
@@ -416,6 +419,7 @@ export function createDaemon(options = {}) {
       }
 
       if (await v2.handle(req, res, url)) return;
+      if (await v3.handle(req, res, url)) return;
 
       if (method === 'GET' && pathname === '/api/audit/verify') {
         sendJson(res, 200, auditLog.verifyAuditChain());
@@ -734,7 +738,7 @@ export function createDaemon(options = {}) {
     handleRequest,
     emitEvent,
     loadSessionsFromDisk,
-    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); }
+    shutdown() { for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); }
   };
 }
 

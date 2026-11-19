@@ -58,6 +58,8 @@ fun SettingsScreen(
     canDrawOverlays: Boolean = true,
     themeSettings: AppThemeSettings,
     daemonSettings: DaemonSettings,
+    selectedSection: String = "all",
+    onShowAllSections: (() -> Unit)? = null,
     onUpdateThemeSettings: (AppThemeSettings) -> Unit,
     onUpdateDaemonSettings: (DaemonSettings) -> Unit,
     onOpenOverlayPermission: () -> Unit = {},
@@ -71,6 +73,15 @@ fun SettingsScreen(
     var localSavedNotice by remember { mutableStateOf<String?>(null) }
     var settingsError by remember { mutableStateOf<String?>(null) }
     var showDefaultCwdPicker by rememberSaveable { mutableStateOf(false) }
+    var showAllOverride by rememberSaveable(selectedSection) { mutableStateOf(false) }
+
+    val effectiveSection = if (showAllOverride || selectedSection.isBlank()) "all" else selectedSection
+    val showAppearance = effectiveSection == "all" || effectiveSection == "appearance"
+    val showSafety = effectiveSection == "all" || effectiveSection == "safety"
+    val showBrowser = effectiveSection == "all" || effectiveSection == "browser"
+    val showNotifications = effectiveSection == "all" || effectiveSection == "notifications"
+    val showConnection = effectiveSection == "all" || effectiveSection == "connection"
+    val showAbout = effectiveSection == "all" || effectiveSection == "about"
 
     // Đồng bộ GET /api/settings khi mở trang Cài đặt
     LaunchedEffect(initialUrl, initialToken) {
@@ -124,6 +135,15 @@ fun SettingsScreen(
             .background(ObsidianBg),
     ) {
         // Top bar
+        val (sectionTitle, sectionSubtitle) = when (effectiveSection) {
+            "appearance" -> "Giao diện & Hiển thị" to "Chế độ nền tối/sáng, 6 màu nhấn chủ đạo, tỷ lệ cỡ chữ và mật độ thu gọn"
+            "safety" -> "An toàn & Phê duyệt" to "Chính sách phê duyệt công cụ (easy / strict), thư mục và agent mặc định"
+            "browser" -> "Điều khiển Trình duyệt" to "Cầu nối Chrome / Brave qua giao thức CDP (cờ browserEnabled)"
+            "notifications" -> "Thông báo & Hiển thị nổi" to "Thông báo khi hoàn tất lượt chạy và quyền nút DỪNG nổi trên ứng dụng khác"
+            "connection" -> "Kết nối Daemon" to "Địa chỉ HTTP cục bộ và khoá xác thực Bearer token (/etc/turbo-android/token)"
+            "about" -> "Giới thiệu & Phiên bản" to "Phiên bản APK, Daemon, Debian 13 chroot và các CLI tác nhân AI"
+            else -> "Cài đặt hệ thống" to "Giao diện, chính sách an toàn, trình duyệt, thông báo và kết nối daemon"
+        }
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -136,16 +156,43 @@ fun SettingsScreen(
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
-                    text = "Cài đặt hệ thống",
+                    text = sectionTitle,
                     color = TextPrimary,
                     fontSize = 17.sp,
                     fontWeight = FontWeight.Bold,
                 )
                 Text(
-                    text = "Giao diện, chính sách an toàn, trình duyệt, thông báo và kết nối daemon",
+                    text = sectionSubtitle,
                     color = TextMuted,
                     fontSize = 12.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
+            }
+            if (selectedSection != "all" && selectedSection.isNotBlank()) {
+                Spacer(Modifier.width(10.dp))
+                Box(
+                    modifier = Modifier
+                        .height(32.dp)
+                        .surfaceCard(
+                            radius = 9.dp,
+                            bg = if (showAllOverride) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
+                            borderColor = if (showAllOverride) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                        )
+                        .clickable {
+                            showAllOverride = !showAllOverride
+                            if (showAllOverride) onShowAllSections?.invoke()
+                        }
+                        .padding(horizontal = 11.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (showAllOverride) "Thu về 1 mục" else "Hiện tất cả 6 mục",
+                        color = if (showAllOverride) ClaudeAmber else TextSecondary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
             }
         }
         HDivider()
@@ -174,7 +221,7 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 1. GIAO DIỆN (APPEARANCE) ─────────────────────────────
-            Column(
+            if (showAppearance) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -375,7 +422,7 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 2. AN TOÀN (APPROVAL LEVEL & DEFAULTS) ─────────────────────────────
-            Column(
+            if (showSafety) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -556,7 +603,7 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 3. TRÌNH DUYỆT (BROWSER CDP BRIDGE) ─────────────────────────────
-            Column(
+            if (showBrowser) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -624,7 +671,7 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 4. THÔNG BÁO & NÚT DỪNG NỔI ─────────────────────────────
-            Column(
+            if (showNotifications) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -722,7 +769,7 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 5. KẾT NỐI DAEMON ─────────────────────────────
-            Column(
+            if (showConnection) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -927,7 +974,7 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 6. GIỚI THIỆU (VERSIONS) ─────────────────────────────
-            Column(
+            if (showAbout) Column(
                 modifier = Modifier
                     .widthIn(max = 720.dp)
                     .fillMaxWidth()
@@ -943,8 +990,8 @@ fun SettingsScreen(
                 )
                 Spacer(Modifier.height(12.dp))
 
-                VersionInfoRow("Ứng dụng Turbo Android APK", "v0.2.0 (CloudCLI Native)")
-                VersionInfoRow("Turbo Android Daemon", "v${healthStatus?.version?.ifEmpty { "0.2.0" } ?: "0.2.0"}")
+                VersionInfoRow("Ứng dụng Turbo Android APK", "v0.3.0 (CloudCLI + VS Code Native)")
+                VersionInfoRow("Turbo Android Daemon", "v${healthStatus?.version?.ifEmpty { "0.3.0" } ?: "0.3.0"}")
                 VersionInfoRow("Môi trường thực thi", "Debian 13 (trixie) chroot · /home/thanh")
 
                 val agentsList = agentDetails.ifEmpty { DaemonApi.defaultAgentDetails }

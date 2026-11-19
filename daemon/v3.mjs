@@ -1,0 +1,149 @@
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { spawnAsThanh, stopProcess, THANH_HOME } from './adapters/base.mjs';
+import { operation } from './v3-worker.mjs';
+import { fail, relativePath } from './v3-files.mjs';
+import { createTerminals, terminalSize } from './terminals.mjs';
+import { turboUsage } from './v3-usage.mjs';
+
+const worker = fileURLToPath(new URL('./v3-worker.mjs', import.meta.url));
+function bool(value, fallback = false) {
+  if (value === undefined || value === null) return fallback;
+  if (value === true || value === 'true') return true;
+  if (value === false || value === 'false') return false;
+  throw fail('Expected true or false');
+}
+export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLog }) {
+  const home = options.home || THANH_HOME, pending = new Set(), cache = new Map();
+  const terminals = createTerminals({ spawn: options.terminalSpawn || options.spawn, home, auditLog, idleMs: options.terminalIdleMs });
+  let mutations = Promise.resolve();
+  async function call(request) {
+    try {
+      if (options.v3Operation) return await options.v3Operation(request);
+      // Same explicit Windows development exception as user-files.mjs. The
+      // Linux daemon always launches a privilege-dropped, fail-closed worker.
+      if (process.platform === 'win32' && !options.managementSpawn) return await operation(request);
+      return await new Promise((resolve, reject) => {
+        const child = spawnAsThanh(process.execPath, [worker], { id: 'v3', cwd: home }, '', options.managementSpawn, { HOME: home });
+        const holder = { proc: child, stopTimer: null }; pending.add(holder);
+        let output = '', error = '', settled = false;
+        const finish = (err, value) => { if (settled) return; settled = true; clearTimeout(timer); pending.delete(holder); err ? reject(err) : resolve(value); };
+        const timer = setTimeout(() => { stopProcess(holder); finish(fail('Operation timed out', 504)); }, 60000);
+        child.stdout.on('data', data => { output += data; if (output.length > 48 * 1024 * 1024) { stopProcess(holder); finish(fail('Output too large', 413)); } });
+        child.stderr.on('data', data => { error = (error + data).slice(-4096); });
+        child.on('error', finish); child.stdin.on('error', finish);
+        child.on('close', code => {
+          if (code) return finish(fail(error || 'Worker failed', 400));
+          try { const result = JSON.parse(output); finish(result.error ? fail(result.error, result.status) : null, result.value); } catch (err) { finish(err); }
+        });
+        child.stdin.end(JSON.stringify(request));
+      });
+    } catch (err) { if (!err.status) err.status = { ENOENT: 404, EEXIST: 409, EACCES: 403, EPERM: 403 }[err.code] || 400; throw err; }
+  }
+  function mutate(request) {
+    // Serialise save/check/rename pairs across worker processes.
+    const result = mutations.then(() => call(request)); mutations = result.catch(() => {}); return result;
+  }
+  function scope(values, field) {
+    let root = values.root;
+    let value = field ? values[field] : undefined;
+    if (root === undefined || root === null || root === '') {
+      // Absolute repo/cwd selects an existing project, never an arbitrary new
+      // root. Explicit root is the project selector used by the Explorer.
+      root = v2.settings.defaultCwd;
+      if (typeof value === 'string' && path.isAbsolute(value)) {
+        const known = v2.projectRoots.filter(candidate => value === candidate || value.startsWith(candidate + path.sep) || value.startsWith(candidate + '/')).sort((a, b) => b.length - a.length);
+        if (!known.length) throw fail('Absolute repo/cwd must belong to a known project', 403);
+        root = known[0];
+      }
+    }
+    if (typeof root !== 'string' || !path.isAbsolute(root) || root.split(/[\\/]/).includes('..')) throw fail('root must be an absolute project directory');
+    if (field && typeof value === 'string' && path.isAbsolute(value)) {
+      if (value.split(/[\\/]/).includes('..')) throw fail('Traversal is forbidden');
+      value = path.relative(root, value).split(path.sep).join('/');
+    }
+    return { root, ...(field ? { [field]: relativePath(value ?? '') } : {}) };
+  }
+  async function handle(req, res, url) {
+    const route = url.pathname, method = req.method || 'GET';
+    if (!/^\/api\/(files|git|terminals|usage|system|ports)(?:\/|$)/.test(route)) return false;
+    const reply = (value, code = 200) => { sendJson(res, code, value); return true; };
+    const query = Object.fromEntries(url.searchParams);
+    if (method === 'GET' && ['/api/system', '/api/ports'].includes(route)) return reply(await call({ kind: route.slice(5) }));
+    if (route.startsWith('/api/files')) {
+      const action = { 'GET /api/files/tree': 'tree', 'GET /api/files/content': 'content', 'GET /api/files/raw': 'raw', 'PUT /api/files/content': 'save', 'POST /api/files': 'create', 'POST /api/files/rename': 'rename', 'DELETE /api/files': 'delete', 'GET /api/files/search': 'search' }[`${method} ${route}`];
+      if (!action) return false;
+      const values = ['PUT', 'POST'].includes(method) ? { ...query, ...await readBody(req, 13 * 1024 * 1024) } : query;
+      // The app may send absolute paths (and may omit root for single-file calls): map them to
+      // the project that contains them and to a project-relative path, like repo/cwd above.
+      const target = action === 'rename' ? values.from : values.path;
+      const scoped = action === 'search' ? scope(values) : scope({ ...values, path: target }, 'path');
+      const request = { ...values, ...scoped, kind: 'files', action };
+      if (action === 'rename' && typeof values.to === 'string' && path.isAbsolute(values.to)) {
+        if (values.to.split(/[\/]/).includes('..')) throw fail('Traversal is forbidden');
+        request.to = path.relative(scoped.root, values.to).split(path.sep).join('/');
+      }
+      if (action === 'delete') request.permanent = bool(values.permanent);
+      if (action === 'search') { request.mode ||= 'name'; request.path = ''; }
+      if (!['tree', 'search'].includes(action) && (typeof target !== 'string' || !target || !request.path)) throw fail('path is required');
+      let value = await (['save', 'create', 'rename', 'delete'].includes(action) ? mutate(request) : call(request));
+      if (action === 'tree') {
+        try {
+          const status = await call({ kind: 'git', action: 'status', root: request.root, repo: '' });
+          const states = new Map([...status.untracked, ...status.staged, ...status.unstaged, ...status.conflicts].map(item => [item.path, item.status]));
+          value.entries = value.entries.map(entry => ({ ...entry, ...(states.has(entry.path) ? { gitStatus: states.get(entry.path) } : {}) }));
+        } catch { /* A project need not be a Git repository. */ }
+      }
+      if (action === 'raw') {
+        const bytes = Buffer.from(value.data, 'base64');
+        res.writeHead(200, { 'Content-Type': value.mime, 'Content-Length': bytes.length, 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff', 'Content-Security-Policy': "sandbox; default-src 'none'" }); res.end(bytes); return true;
+      }
+      return reply(value, action === 'create' ? 201 : 200);
+    }
+    const git = route.match(/^\/api\/git\/(repos|status|diff|stage|unstage|discard|commit|log|show|branches|checkout|fetch|pull|push)$/);
+    if (git) {
+      const action = git[1], read = ['repos', 'status', 'diff', 'log', 'show', 'branches'].includes(action);
+      if (method !== (read ? 'GET' : 'POST')) return false;
+      const values = read ? query : await readBody(req), request = { ...values, ...scope(values, 'repo'), kind: 'git', action };
+      if (action === 'diff') request.staged = bool(values.staged);
+      if (action === 'checkout') request.create = bool(values.create);
+      if (['fetch', 'pull', 'push'].includes(action)) {
+        await call({ ...request, action: 'validate' });
+        return reply(v2.jobs.start(`git.${action}`, process.execPath, [worker, '--git-job', Buffer.from(JSON.stringify(request)).toString('base64url')], { cwd: home }), 202);
+      }
+      return reply(await (read ? call(request) : mutate(request)));
+    }
+    if (route === '/api/terminals') {
+      if (method === 'GET') return reply(terminals.list());
+      if (method === 'POST') {
+        const values = await readBody(req), scoped = scope(values, 'cwd'), size = terminalSize(values.cols, values.rows);
+        const { cwd } = await call({ kind: 'directory', root: scoped.root, path: scoped.cwd });
+        return reply(terminals.start({ root: scoped.root, path: scoped.cwd, cwd, ...size }), 201);
+      }
+    }
+    const terminal = route.match(/^\/api\/terminals\/([^/]+)(?:\/(stream|input|resize))?$/);
+    if (terminal) {
+      const [, id, action] = terminal;
+      if (method === 'DELETE' && !action) return reply(terminals.stop(id));
+      if (method === 'GET' && action === 'stream') { terminals.stream(id, Number(query.since ?? req.headers['last-event-id'] ?? 0), res); return true; }
+      if (method === 'POST' && ['input', 'resize'].includes(action)) {
+        const body = await readBody(req);
+        return reply(action === 'input' ? terminals.input(id, body.data) : terminals.resize(id, body.cols, body.rows));
+      }
+    }
+    if (route === '/api/usage' && method === 'GET') {
+      const range = query.range || '7d';
+      if (!['today', '7d', '30d'].includes(range)) throw fail('Invalid usage range');
+      let entry = cache.get(range);
+      if (!entry || entry.expires <= Date.now()) {
+        const generatedAt = new Date().toISOString();
+        const promise = Promise.all([call({ kind: 'usage', home, range, now: generatedAt }), turboUsage(sessionsDir, range, generatedAt)]).then(([agents, own]) => ({ generatedAt, agents: [...agents, ...own] }));
+        entry = { promise, expires: Date.now() + 60000 }; cache.set(range, entry);
+        promise.catch(() => { if (cache.get(range) === entry) cache.delete(range); });
+      }
+      return reply(await entry.promise);
+    }
+    return false;
+  }
+  return { handle, shutdown() { terminals.shutdown(); for (const holder of pending) stopProcess(holder); } };
+}

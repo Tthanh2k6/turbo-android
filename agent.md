@@ -1,6 +1,6 @@
 # Daemon maintenance guide
 
-This guide covers the daemon implementation of `SPEC_V2.md`. Read that API
+This guide covers the daemon implementation of `SPEC_V2.md` and `SPEC_V3.md`. Read those API
 contract and `CODEBASE.md` before changing the backend.
 
 ## Routing
@@ -15,6 +15,11 @@ contract and `CODEBASE.md` before changing the backend.
 | Vendor execution and event translation | `daemon/adapters/*.mjs` |
 | Device provisioning | `scripts/install.sh` |
 | V2 and OpenCode contract regression tests | `test/v2.test.mjs` |
+| V3 routing and worker entry point | `daemon/v3.mjs`, `daemon/v3-worker.mjs` |
+| Project files and Git helpers (thanh only) | `daemon/v3-files.mjs`, `daemon/v3-git.mjs` |
+| Terminal lifecycle and replay | `daemon/terminals.mjs` |
+| Local usage/system/ports | `daemon/v3-usage.mjs`, `daemon/v3-system.mjs` |
+| V3 contracts and regression tests | `docs/V3_API.md`, `test/v3.test.mjs` |
 
 ## Guardrails
 
@@ -29,11 +34,15 @@ contract and `CODEBASE.md` before changing the backend.
 - Check OpenCode routes and event shapes against `docs/cli-help/opencode-openapi.json`.
 - CloudCLI is AGPL reference material, not code to copy.
 - Keep backend changes separate from `app/` changes.
+- V3 project I/O runs in `v3-worker.mjs` as UID 10297, never root. Preserve
+  relative-path validation and symlink-component rejection. Long Git actions
+  use v2 jobs with the same unprivileged worker. Terminal input/output must
+  never enter the audit log. Only daemon-owned usage JSONL is read by the daemon.
 
 ## Verification
 
 ```sh
-node --test test/backend.test.mjs test/security.test.mjs test/type-text-unicode.test.mjs test/adapters.test.mjs test/adapters-gemini-opencode.test.mjs test/v2.test.mjs
+node --test test/*.test.mjs
 bash -n scripts/install.sh
 ```
 

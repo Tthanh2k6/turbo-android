@@ -30,6 +30,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -51,6 +58,12 @@ class MainActivity : ComponentActivity() {
 
     // ───────────────────────────── UI State ─────────────────────────────
     private var currentScreen by mutableStateOf("chat")
+    private var selectedSettingsTab by mutableStateOf("agents")
+    private var showCommandPalette by mutableStateOf(false)
+    private var pendingOpenFilePath by mutableStateOf<String?>(null)
+    private var pendingTerminalCwd by mutableStateOf<String?>(null)
+    private var prefillChatDraft by mutableStateOf<String?>(null)
+
     private var daemonUrl by mutableStateOf(DaemonConfig.DEFAULT_URL)
     private var daemonToken by mutableStateOf("")
     private var selectedAgent by mutableStateOf(DaemonConfig.DEFAULT_AGENT)
@@ -165,7 +178,18 @@ class MainActivity : ComponentActivity() {
                         .background(ObsidianBg)
                         .statusBarsPadding()
                         .navigationBarsPadding()
-                        .imePadding(),
+                        .imePadding()
+                        .onPreviewKeyEvent { event ->
+                            if (event.type == KeyEventType.KeyDown &&
+                                (event.isCtrlPressed || event.isMetaPressed) &&
+                                event.key == Key.K
+                            ) {
+                                showCommandPalette = !showCommandPalette
+                                true
+                            } else {
+                                false
+                            }
+                        },
                 ) {
                     val showLeftRail = maxWidth >= 560.dp
 
@@ -177,6 +201,7 @@ class MainActivity : ComponentActivity() {
                                     healthOk = healthStatus?.ok == true,
                                     runningCount = runningCount,
                                     onNavigate = { dest -> currentScreen = dest },
+                                    onOpenCommandPalette = { showCommandPalette = true },
                                 )
                                 VDivider()
                             }
@@ -184,109 +209,127 @@ class MainActivity : ComponentActivity() {
                             Box(Modifier.weight(1f).fillMaxHeight()) {
                                 Crossfade(targetState = currentScreen, label = "screen") { screen ->
                                     when (screen) {
-                                        "agents" -> AgentsScreen(
+                                        "files" -> ExplorerScreen(
                                             daemonUrl = daemonUrl,
                                             daemonToken = daemonToken,
-                                            agents = agentDetails,
-                                            loading = loadingAgents,
-                                            selectedDefaultAgentId = selectedAgent,
-                                            onRefresh = { refreshAgentsDetail() },
-                                            onAgentsUpdated = { updated ->
-                                                agentDetails = updated
-                                            },
-                                            onSelectDefaultAgent = { agId ->
-                                                selectDefaultAgent(agId)
-                                            },
-                                            onStartSessionWithAgent = { agId, model ->
-                                                selectDefaultAgent(agId)
-                                                currentScreen = "chat"
-                                                createNewSessionAndSwitch(
-                                                    cwd = selectedProjectPath,
-                                                    agentId = agId,
-                                                    model = model,
-                                                )
-                                            },
-                                            onOpenJob = { job, title ->
-                                                activeJob = job
-                                                activeJobTitle = title
-                                            },
+                                            selectedProjectPath = selectedProjectPath,
+                                            projects = projects,
+                                            pendingOpenFilePath = pendingOpenFilePath,
+                                            onConsumePendingOpenFile = { pendingOpenFilePath = null },
+                                            onSelectProjectPath = { path -> switchSharedProject(path) },
+                                            onOpenTerminalAt = { cwd -> openTerminalAtDirectory(cwd) },
+                                            onAskAgentAboutFile = { filePath -> askAgentAboutFile(filePath) },
+                                            onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
-                                        "mcp" -> McpScreen(
+                                        "git" -> GitScreen(
                                             daemonUrl = daemonUrl,
                                             daemonToken = daemonToken,
-                                        )
-
-                                        "skills" -> SkillsScreen(
-                                            daemonUrl = daemonUrl,
-                                            daemonToken = daemonToken,
+                                            selectedProjectPath = selectedProjectPath,
+                                            projects = projects,
+                                            selectedAgentId = selectedAgent,
                                             refreshTrigger = jobRefreshCounter,
+                                            onSelectProjectPath = { path -> switchSharedProject(path) },
+                                            onOpenFileInExplorer = { filePath ->
+                                                pendingOpenFilePath = filePath
+                                                currentScreen = "files"
+                                            },
                                             onOpenJob = { job, title ->
                                                 activeJob = job
                                                 activeJobTitle = title
                                             },
+                                            onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
-                                        "plugins" -> PluginsScreen(
+                                        "terminal" -> TerminalScreen(
                                             daemonUrl = daemonUrl,
                                             daemonToken = daemonToken,
-                                            refreshTrigger = jobRefreshCounter,
-                                            onOpenJob = { job, title ->
-                                                activeJob = job
-                                                activeJobTitle = title
-                                            },
+                                            selectedProjectPath = selectedProjectPath,
+                                            projects = projects,
+                                            pendingTerminalCwd = pendingTerminalCwd,
+                                            onConsumePendingTerminalCwd = { pendingTerminalCwd = null },
+                                            onSelectProjectPath = { path -> switchSharedProject(path) },
+                                            onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
-                                        "github" -> GitHubScreen(
+                                        "usage" -> UsageScreen(
                                             daemonUrl = daemonUrl,
                                             daemonToken = daemonToken,
-                                            refreshTrigger = jobRefreshCounter,
-                                            onOpenJob = { job, title ->
-                                                activeJob = job
-                                                activeJobTitle = title
-                                            },
+                                            onOpenCommandPalette = { showCommandPalette = true },
                                         )
 
-                                        "settings" -> SettingsScreen(
-                                            initialUrl = daemonUrl,
-                                            initialToken = daemonToken,
-                                            tokenFilePath = File(filesDir, "token").absolutePath,
-                                            healthStatus = healthStatus,
-                                            agentDetails = agentDetails,
-                                            checkingHealth = checkingHealth,
-                                            canDrawOverlays = canDrawOverlays,
-                                            themeSettings = themeSettings,
-                                            daemonSettings = daemonSettings,
-                                            onUpdateThemeSettings = { newTheme ->
-                                                themeSettings = newTheme
-                                                AppThemeState.save(this@MainActivity, newTheme)
-                                            },
-                                            onUpdateDaemonSettings = { newDaemonSettings ->
-                                                daemonSettings = newDaemonSettings
-                                                if (newDaemonSettings.defaultAgent.isNotEmpty()) {
-                                                    selectedAgent = newDaemonSettings.defaultAgent
-                                                    DaemonConfig.saveSelectedAgent(this@MainActivity, newDaemonSettings.defaultAgent)
-                                                }
-                                            },
-                                            onOpenOverlayPermission = { openOverlayPermissionSettings() },
-                                            onSaveAndCheckHealth = { newUrl, newToken ->
-                                                val cleanUrl = newUrl.trim().trimEnd('/').ifEmpty { DaemonConfig.DEFAULT_URL }
-                                                val cleanToken = newToken.trim()
-                                                daemonUrl = cleanUrl
-                                                daemonToken = cleanToken
-                                                DaemonConfig.saveConfig(this@MainActivity, cleanUrl, cleanToken)
-                                                refreshAll(forceReconnectSse = true)
-                                            },
-                                            onReloadFileToken = {
-                                                val fileTok = DaemonConfig.readTokenFromFileOnly(this@MainActivity)
-                                                if (fileTok.isNotEmpty()) {
-                                                    daemonToken = fileTok
-                                                    DaemonConfig.saveConfig(this@MainActivity, daemonUrl, fileTok)
+                                        "settings", "agents", "mcp", "skills", "plugins", "github" -> {
+                                            val effectiveTab = if (screen != "settings") screen else selectedSettingsTab
+                                            SettingsHubScreen(
+                                                selectedTabId = effectiveTab,
+                                                onSelectTab = { tabId ->
+                                                    selectedSettingsTab = tabId
+                                                    if (currentScreen != "settings") {
+                                                        currentScreen = "settings"
+                                                    }
+                                                },
+                                                daemonUrl = daemonUrl,
+                                                daemonToken = daemonToken,
+                                                tokenFilePath = File(filesDir, "token").absolutePath,
+                                                healthStatus = healthStatus,
+                                                agentDetails = agentDetails,
+                                                loadingAgents = loadingAgents,
+                                                selectedDefaultAgentId = selectedAgent,
+                                                checkingHealth = checkingHealth,
+                                                canDrawOverlays = canDrawOverlays,
+                                                themeSettings = themeSettings,
+                                                daemonSettings = daemonSettings,
+                                                jobRefreshCounter = jobRefreshCounter,
+                                                onRefreshAgents = { refreshAgentsDetail() },
+                                                onAgentsUpdated = { updated -> agentDetails = updated },
+                                                onSelectDefaultAgent = { agId -> selectDefaultAgent(agId) },
+                                                onStartSessionWithAgent = { agId, model ->
+                                                    selectDefaultAgent(agId)
+                                                    currentScreen = "chat"
+                                                    createNewSessionAndSwitch(
+                                                        cwd = selectedProjectPath,
+                                                        agentId = agId,
+                                                        model = model,
+                                                    )
+                                                },
+                                                onOpenJob = { job, title ->
+                                                    activeJob = job
+                                                    activeJobTitle = title
+                                                },
+                                                onUpdateThemeSettings = { newTheme ->
+                                                    themeSettings = newTheme
+                                                    AppThemeState.save(this@MainActivity, newTheme)
+                                                },
+                                                onUpdateDaemonSettings = { newDaemonSettings ->
+                                                    daemonSettings = newDaemonSettings
+                                                    if (newDaemonSettings.defaultAgent.isNotEmpty()) {
+                                                        selectedAgent = newDaemonSettings.defaultAgent
+                                                        DaemonConfig.saveSelectedAgent(
+                                                            this@MainActivity,
+                                                            newDaemonSettings.defaultAgent,
+                                                        )
+                                                    }
+                                                },
+                                                onOpenOverlayPermission = { openOverlayPermissionSettings() },
+                                                onSaveAndCheckHealth = { newUrl, newToken ->
+                                                    val cleanUrl = newUrl.trim().trimEnd('/').ifEmpty { DaemonConfig.DEFAULT_URL }
+                                                    val cleanToken = newToken.trim()
+                                                    daemonUrl = cleanUrl
+                                                    daemonToken = cleanToken
+                                                    DaemonConfig.saveConfig(this@MainActivity, cleanUrl, cleanToken)
                                                     refreshAll(forceReconnectSse = true)
-                                                }
-                                                fileTok
-                                            },
-                                        )
+                                                },
+                                                onReloadFileToken = {
+                                                    val fileTok = DaemonConfig.readTokenFromFileOnly(this@MainActivity)
+                                                    if (fileTok.isNotEmpty()) {
+                                                        daemonToken = fileTok
+                                                        DaemonConfig.saveConfig(this@MainActivity, daemonUrl, fileTok)
+                                                        refreshAll(forceReconnectSse = true)
+                                                    }
+                                                    fileTok
+                                                },
+                                            )
+                                        }
 
                                         else -> ChatWorkspaceScreen(
                                             daemonUrl = daemonUrl,
@@ -315,10 +358,7 @@ class MainActivity : ComponentActivity() {
                                             screenLoading = screenLoading,
                                             screenUpdatedLabel = screenUpdatedLabel,
                                             onSelectSession = { s -> selectSession(s.id, s.cwd) },
-                                            onSelectProjectPath = { path ->
-                                                selectedProjectPath = path
-                                                DaemonConfig.saveSelectedProjectPath(this@MainActivity, path)
-                                            },
+                                            onSelectProjectPath = { path -> switchSharedProject(path) },
                                             onSelectAgent = { agentId ->
                                                 selectDefaultAgent(agentId)
                                             },
@@ -340,8 +380,18 @@ class MainActivity : ComponentActivity() {
                                             onSendMessage = { text -> sendUserMessage(text) },
                                             onStopSession = { stopActiveSession() },
                                             onRefreshScreen = { fullRes -> refreshScreenThumbnail(fullRes) },
-                                            onOpenAgentsPage = { currentScreen = "agents" },
-                                            onOpenSettings = { currentScreen = "settings" },
+                                            onOpenAgentsPage = {
+                                                selectedSettingsTab = "agents"
+                                                currentScreen = "settings"
+                                            },
+                                            onOpenSettings = {
+                                                selectedSettingsTab = "connection"
+                                                currentScreen = "settings"
+                                            },
+                                            prefillDraftText = prefillChatDraft,
+                                            onConsumePrefillDraft = { prefillChatDraft = null },
+                                            onOpenTerminalAtProject = { cwd -> openTerminalAtDirectory(cwd) },
+                                            onOpenCommandPalette = { showCommandPalette = true },
                                         )
                                     }
                                 }
@@ -354,9 +404,49 @@ class MainActivity : ComponentActivity() {
                                 currentScreen = currentScreen,
                                 runningCount = runningCount,
                                 onNavigate = { dest -> currentScreen = dest },
+                                onOpenCommandPalette = { showCommandPalette = true },
                             )
                         }
                     }
+                }
+
+                // Hộp thoại Command Palette (Ctrl+K hoặc nút kính lúp)
+                if (showCommandPalette) {
+                    CommandPalette(
+                        daemonUrl = daemonUrl,
+                        daemonToken = daemonToken,
+                        selectedProjectPath = selectedProjectPath,
+                        projects = projects,
+                        sessions = sessions,
+                        onNavigateScreen = { dest -> currentScreen = dest },
+                        onJumpToFile = { filePath ->
+                            pendingOpenFilePath = filePath
+                            currentScreen = "files"
+                        },
+                        onJumpToProject = { projPath ->
+                            switchSharedProject(projPath)
+                        },
+                        onJumpToSession = { sess ->
+                            selectSession(sess.id, sess.cwd)
+                            currentScreen = "chat"
+                        },
+                        onJumpToSettingsSection = { secId ->
+                            selectedSettingsTab = secId
+                            currentScreen = "settings"
+                        },
+                        onRunGitPull = { runQuickGitRemoteJob("pull") },
+                        onRunGitPush = { runQuickGitRemoteJob("push") },
+                        onRunGitFetch = { runQuickGitRemoteJob("fetch") },
+                        onOpenTerminalAtProject = { cwd -> openTerminalAtDirectory(cwd) },
+                        onCreateNewChatSession = {
+                            currentScreen = "chat"
+                            createNewSessionAndSwitch(
+                                cwd = selectedProjectPath,
+                                agentId = selectedAgent,
+                            )
+                        },
+                        onDismiss = { showCommandPalette = false },
+                    )
                 }
 
                 // Hộp thoại phê duyệt công cụ
@@ -423,6 +513,77 @@ class MainActivity : ComponentActivity() {
         val clean = agentId.trim().lowercase().ifEmpty { DaemonConfig.DEFAULT_AGENT }
         selectedAgent = clean
         DaemonConfig.saveSelectedAgent(this, clean)
+    }
+
+    private fun switchSharedProject(path: String) {
+        val clean = path.trim().ifEmpty { DaemonConfig.DEFAULT_PROJECT_PATH }
+        selectedProjectPath = clean
+        DaemonConfig.saveSelectedProjectPath(this, clean)
+        if (projects.none { it.path == clean }) {
+            val projName = clean.trimEnd('/').substringAfterLast('/').ifEmpty { clean }
+            projects = listOf(
+                ProjectItem(
+                    path = clean,
+                    name = projName,
+                    pinned = false,
+                    sessions = emptyList(),
+                ),
+            ) + projects
+            val url = daemonUrl
+            val token = daemonToken
+            ioScope.launch {
+                withContext(Dispatchers.IO) {
+                    DaemonApi.addProject(url, token, clean)
+                }
+                refreshProjectsAndSessions()
+            }
+        }
+    }
+
+    private fun openTerminalAtDirectory(cwd: String) {
+        val clean = cwd.trim().ifEmpty { selectedProjectPath }
+        switchSharedProject(clean)
+        pendingTerminalCwd = clean
+        currentScreen = "terminal"
+    }
+
+    private fun askAgentAboutFile(filePath: String) {
+        val clean = filePath.trim()
+        if (clean.isEmpty()) return
+        prefillChatDraft = "@$clean"
+        currentScreen = "chat"
+    }
+
+    private fun runQuickGitRemoteJob(action: String) {
+        val url = daemonUrl
+        val token = daemonToken
+        val repo = selectedProjectPath.trim().ifEmpty { "/home/thanh" }
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                when (action) {
+                    "fetch" -> DaemonApi.gitFetch(url, token, repo)
+                    "push" -> DaemonApi.gitPush(url, token, repo)
+                    else -> DaemonApi.gitPull(url, token, repo)
+                }
+            }
+            res.onSuccess { maybeJob ->
+                val title = when (action) {
+                    "fetch" -> "Git Fetch ($repo)"
+                    "push" -> "Git Push ($repo)"
+                    else -> "Git Pull ($repo)"
+                }
+                if (maybeJob != null) {
+                    activeJob = maybeJob
+                    activeJobTitle = title
+                } else {
+                    jobRefreshCounter++
+                    currentScreen = "git"
+                }
+            }.onFailure { err ->
+                currentScreen = "git"
+                appendLocalError("Git $action thất bại: ${err.message}")
+            }
+        }
     }
 
     private fun refreshAll(forceReconnectSse: Boolean = false) {

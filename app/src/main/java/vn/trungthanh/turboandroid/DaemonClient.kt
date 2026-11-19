@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.BitmapFactory
 import android.os.Handler
 import android.os.Looper
+import android.util.Base64
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import org.json.JSONArray
@@ -151,6 +152,180 @@ data class ApprovalItem(
     val inputFormatted: String,
     val summary: String,
     val risk: String,
+)
+
+// ───────────────────────────── v3 Data Models (Tệp, Git, Terminal, Mức dùng) ─────────────────────────────
+
+data class FileTreeEntry(
+    val name: String,
+    val path: String,
+    val type: String, // "dir" | "file" | "symlink"
+    val size: Long = 0L,
+    val mtime: String = "",
+    val rawMtime: Any? = null,
+    val gitStatus: String = "",
+)
+
+data class FileTreeResponse(
+    val path: String,
+    val entries: List<FileTreeEntry>,
+)
+
+data class FileContentResponse(
+    val path: String,
+    val size: Long,
+    val mtime: String,
+    val rawMtime: Any?,
+    val encoding: String, // "utf8" | "binary"
+    val text: String?,
+)
+
+data class SaveFileResult(
+    val ok: Boolean,
+    val conflict409: Boolean = false,
+    val newRawMtime: Any? = null,
+    val newMtime: String = "",
+    val error: String? = null,
+)
+
+data class FileSearchHit(
+    val path: String,
+    val name: String,
+    val type: String = "file",
+    val line: Int? = null,
+    val column: Int? = null,
+    val preview: String = "",
+)
+
+data class GitRepoItem(
+    val path: String,
+    val name: String,
+    val branch: String = "",
+)
+
+data class GitFileChange(
+    val path: String,
+    val status: String, // "M" | "A" | "D" | "R" | "U" | "C"
+    val oldPath: String = "",
+)
+
+data class GitStatusResponse(
+    val branch: String,
+    val upstream: String,
+    val ahead: Int,
+    val behind: Int,
+    val staged: List<GitFileChange>,
+    val unstaged: List<GitFileChange>,
+    val untracked: List<GitFileChange>,
+    val conflicts: List<GitFileChange>,
+    val isRepo: Boolean = true,
+)
+
+data class GitCommitEntry(
+    val hash: String,
+    val shortHash: String,
+    val subject: String,
+    val author: String,
+    val date: String,
+    val refs: String = "",
+)
+
+data class GitBranchItem(
+    val name: String,
+    val current: Boolean,
+    val isRemote: Boolean = false,
+    val upstream: String = "",
+    val lastCommit: String = "",
+)
+
+data class GitBranchesResponse(
+    val current: String,
+    val branches: List<GitBranchItem>,
+)
+
+data class TerminalSessionInfo(
+    val id: String,
+    val cwd: String,
+    val cols: Int = 80,
+    val rows: Int = 24,
+    val createdAt: String = "",
+    val title: String = "",
+    val alive: Boolean = true,
+)
+
+data class UsageLimitBar(
+    val label: String,
+    val usedPercent: Double,
+    val resetsAt: String,
+    val windowMinutes: Int = 0,
+)
+
+data class UsageTokenTotals(
+    val input: Long = 0L,
+    val output: Long = 0L,
+    val cache: Long = 0L,
+    val turns: Int = 0,
+) {
+    val total: Long get() = input + output + cache
+}
+
+data class UsageDayPoint(
+    val date: String,
+    val label: String,
+    val input: Long = 0L,
+    val output: Long = 0L,
+    val cache: Long = 0L,
+    val total: Long = 0L,
+    val costUsd: Double = 0.0,
+)
+
+data class AgentUsageCardData(
+    val id: String,
+    val name: String,
+    val source: String,
+    val limits: List<UsageLimitBar>,
+    val tokens: UsageTokenTotals,
+    val costUsd: Double?,
+    val byDay: List<UsageDayPoint>,
+    val note: String,
+)
+
+data class StorageMountStat(
+    val mount: String,
+    val usedBytes: Long,
+    val totalBytes: Long,
+    val usedPercent: Double,
+)
+
+data class SystemMiniStats(
+    val cpuPercent: Double? = null,
+    val cpuCores: Int = 0,
+    val loadAvg: String = "",
+    val ramUsedBytes: Long = 0L,
+    val ramTotalBytes: Long = 0L,
+    val dataStorage: StorageMountStat? = null,
+    val sdcardStorage: StorageMountStat? = null,
+    val batteryPercent: Int? = null,
+    val batteryCharging: Boolean = false,
+    val temperatureC: Double? = null,
+    val uptimeSeconds: Long = 0L,
+    val source: String = "/proc & dumpsys battery",
+)
+
+data class ListeningPortItem(
+    val port: Int,
+    val address: String = "127.0.0.1",
+    val process: String = "",
+    val pid: Int = 0,
+    val proto: String = "tcp",
+)
+
+data class UsageResponse(
+    val generatedAt: String,
+    val range: String,
+    val agents: List<AgentUsageCardData>,
+    val system: SystemMiniStats? = null,
+    val ports: List<ListeningPortItem> = emptyList(),
 )
 
 sealed class TimelineItem {
@@ -1521,6 +1696,1181 @@ object DaemonApi {
             else -> "$short ${obj?.toString()?.take(48).orEmpty()}".trim()
         }
     }
+
+    // ───────────────────────────── v3: 1. Tệp (Explorer & Editor) ─────────────────────────────
+
+    fun fetchFileTree(
+        baseUrl: String,
+        token: String,
+        root: String,
+        path: String = root,
+    ): Result<FileTreeResponse> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val cleanPath = path.trim().ifEmpty { cleanRoot }
+        val encRoot = URLEncoder.encode(cleanRoot, "UTF-8")
+        val encPath = URLEncoder.encode(cleanPath, "UTF-8")
+        return requestJson(baseUrl, "/api/files/tree?root=$encRoot&path=$encPath", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            var resolvedPath = cleanPath
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    resolvedPath = obj.optString("path", cleanPath).ifEmpty { cleanPath }
+                    obj.optJSONArray("entries")
+                        ?: obj.optJSONArray("files")
+                        ?: obj.optJSONArray("items")
+                        ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            val entries = mutableListOf<FileTreeEntry>()
+            for (i in 0 until arr.length()) {
+                val e = arr.optJSONObject(i) ?: continue
+                val name = e.optString("name").ifEmpty {
+                    e.optString("path").trimEnd('/').substringAfterLast('/')
+                }
+                if (name.isEmpty() || name == "." || name == "..") continue
+                val entryPath = e.optString("path").ifEmpty {
+                    "${resolvedPath.trimEnd('/')}/$name"
+                }
+                val rawType = e.optString("type", "").lowercase()
+                val type = when {
+                    rawType == "dir" || rawType == "directory" || rawType == "folder" -> "dir"
+                    rawType == "symlink" || rawType == "link" -> "symlink"
+                    e.optBoolean("isDirectory", false) || e.optBoolean("isDir", false) -> "dir"
+                    else -> "file"
+                }
+                val size = e.optLong("size", 0L)
+                val rawMtime = if (e.has("mtime") && !e.isNull("mtime")) e.opt("mtime") else null
+                val mtimeStr = rawMtime?.toString().orEmpty()
+                val gitStatus = e.optString("gitStatus", e.optString("status", "")).trim()
+                entries.add(
+                    FileTreeEntry(
+                        name = name,
+                        path = entryPath,
+                        type = type,
+                        size = size,
+                        mtime = mtimeStr,
+                        rawMtime = rawMtime,
+                        gitStatus = gitStatus,
+                    ),
+                )
+            }
+            val sorted = entries.sortedWith(
+                compareBy<FileTreeEntry> { it.type != "dir" }
+                    .thenBy { it.name.startsWith(".") }
+                    .thenBy { it.name.lowercase() },
+            )
+            FileTreeResponse(path = resolvedPath, entries = sorted)
+        }
+    }
+
+    fun fetchFileContent(
+        baseUrl: String,
+        token: String,
+        path: String,
+        root: String = "",
+    ): Result<FileContentResponse> {
+        val cleanPath = path.trim()
+        val encPath = URLEncoder.encode(cleanPath, "UTF-8")
+        val rootQuery = if (root.isNotBlank()) "&root=${URLEncoder.encode(root.trim(), "UTF-8")}" else ""
+        return requestJson(baseUrl, "/api/files/content?path=$encPath$rootQuery", token).mapCatching { raw ->
+            val obj = JSONObject(raw)
+            val resolvedPath = obj.optString("path", cleanPath).ifEmpty { cleanPath }
+            val size = obj.optLong("size", 0L)
+            val rawMtime = if (obj.has("mtime") && !obj.isNull("mtime")) obj.opt("mtime") else null
+            val mtimeStr = rawMtime?.toString().orEmpty()
+            val hasText = (obj.has("text") && !obj.isNull("text")) || (obj.has("content") && !obj.isNull("content"))
+            val textVal = when {
+                obj.has("text") && !obj.isNull("text") -> obj.optString("text", "")
+                obj.has("content") && !obj.isNull("content") -> obj.optString("content", "")
+                else -> null
+            }
+            val rawEnc = obj.optString("encoding", "").lowercase()
+            val encoding = when {
+                rawEnc == "binary" || obj.optBoolean("binary", false) -> "binary"
+                rawEnc == "utf8" || rawEnc == "utf-8" || hasText -> "utf8"
+                else -> "binary"
+            }
+            FileContentResponse(
+                path = resolvedPath,
+                size = size,
+                mtime = mtimeStr,
+                rawMtime = rawMtime,
+                encoding = encoding,
+                text = if (encoding == "binary") null else (textVal ?: ""),
+            )
+        }
+    }
+
+    fun fetchFileRawBytes(
+        baseUrl: String,
+        token: String,
+        path: String,
+        root: String = "",
+    ): ByteArray? {
+        var conn: HttpURLConnection? = null
+        return try {
+            val encPath = URLEncoder.encode(path.trim(), "UTF-8")
+            val rootQuery = if (root.isNotBlank()) "&root=${URLEncoder.encode(root.trim(), "UTF-8")}" else ""
+            conn = openConnection(
+                baseUrl = baseUrl,
+                path = "/api/files/raw?path=$encPath$rootQuery",
+                token = token,
+                connectTimeoutMs = 5000,
+                readTimeoutMs = 15000,
+            )
+            conn.setRequestProperty("Accept", "*/*")
+            if (conn.responseCode !in 200..299) return null
+            conn.inputStream.use { it.readBytes() }
+        } catch (_: Exception) {
+            null
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun fetchFileRawBitmap(
+        baseUrl: String,
+        token: String,
+        path: String,
+        root: String = "",
+    ): ImageBitmap? {
+        val bytes = fetchFileRawBytes(baseUrl, token, path, root) ?: return null
+        if (bytes.isEmpty()) return null
+        return try {
+            val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            bmp.asImageBitmap()
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    fun saveFileContent(
+        baseUrl: String,
+        token: String,
+        path: String,
+        text: String,
+        expectedMtime: Any?,
+        root: String = "",
+    ): Result<SaveFileResult> {
+        var conn: HttpURLConnection? = null
+        return try {
+            conn = openConnection(
+                baseUrl = baseUrl,
+                path = "/api/files/content",
+                token = token,
+                method = "PUT",
+                readTimeoutMs = 20000,
+            )
+            conn.doOutput = true
+            conn.setRequestProperty("Content-Type", "application/json; charset=utf-8")
+            val body = JSONObject()
+                .put("path", path.trim())
+                .put("text", text)
+            if (root.isNotBlank()) body.put("root", root.trim())
+            if (expectedMtime != null && expectedMtime != JSONObject.NULL) {
+                body.put("expectedMtime", expectedMtime)
+            }
+            val payload = body.toString().toByteArray(Charsets.UTF_8)
+            conn.outputStream.use { it.write(payload) }
+
+            val code = conn.responseCode
+            val raw = readBody(conn)
+            when {
+                code == 409 -> {
+                    val obj = try {
+                        JSONObject(raw)
+                    } catch (_: Exception) {
+                        JSONObject()
+                    }
+                    val latestRawMtime = if (obj.has("mtime") && !obj.isNull("mtime")) obj.opt("mtime") else null
+                    Result.success(
+                        SaveFileResult(
+                            ok = false,
+                            conflict409 = true,
+                            newRawMtime = latestRawMtime,
+                            newMtime = latestRawMtime?.toString().orEmpty(),
+                            error = extractErrorMessage(code, raw),
+                        ),
+                    )
+                }
+                code in 200..299 -> {
+                    val obj = try {
+                        JSONObject(raw.ifBlank { "{}" })
+                    } catch (_: Exception) {
+                        JSONObject()
+                    }
+                    val newRawMtime = if (obj.has("mtime") && !obj.isNull("mtime")) obj.opt("mtime") else expectedMtime
+                    Result.success(
+                        SaveFileResult(
+                            ok = true,
+                            conflict409 = false,
+                            newRawMtime = newRawMtime,
+                            newMtime = newRawMtime?.toString().orEmpty(),
+                        ),
+                    )
+                }
+                else -> {
+                    Result.failure(IllegalStateException(extractErrorMessage(code, raw)))
+                }
+            }
+        } catch (e: Exception) {
+            Result.failure(e)
+        } finally {
+            conn?.disconnect()
+        }
+    }
+
+    fun createFileOrDir(
+        baseUrl: String,
+        token: String,
+        path: String,
+        type: String, // "file" | "dir"
+        root: String = "",
+    ): Result<Unit> {
+        val body = JSONObject()
+            .put("path", path.trim())
+            .put("type", if (type == "dir" || type == "directory") "dir" else "file")
+        if (root.isNotBlank()) body.put("root", root.trim())
+        return requestJson(baseUrl, "/api/files", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun renameFileOrDir(
+        baseUrl: String,
+        token: String,
+        from: String,
+        to: String,
+        root: String = "",
+    ): Result<Unit> {
+        val body = JSONObject()
+            .put("from", from.trim())
+            .put("to", to.trim())
+        if (root.isNotBlank()) body.put("root", root.trim())
+        return requestJson(baseUrl, "/api/files/rename", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun deleteFileOrDir(
+        baseUrl: String,
+        token: String,
+        path: String,
+        permanent: Boolean = false,
+        root: String = "",
+    ): Result<Unit> {
+        val encPath = URLEncoder.encode(path.trim(), "UTF-8")
+        val permParam = if (permanent) "&permanent=true" else ""
+        val rootParam = if (root.isNotBlank()) "&root=${URLEncoder.encode(root.trim(), "UTF-8")}" else ""
+        return requestJson(baseUrl, "/api/files?path=$encPath$permParam$rootParam", token, method = "DELETE").map { }
+    }
+
+    fun searchFiles(
+        baseUrl: String,
+        token: String,
+        root: String,
+        query: String,
+        mode: String = "name", // "name" | "content"
+    ): Result<List<FileSearchHit>> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val cleanQ = query.trim()
+        if (cleanQ.isEmpty()) return Result.success(emptyList())
+        val encRoot = URLEncoder.encode(cleanRoot, "UTF-8")
+        val encQ = URLEncoder.encode(cleanQ, "UTF-8")
+        val encMode = URLEncoder.encode(if (mode == "content") "content" else "name", "UTF-8")
+        return requestJson(baseUrl, "/api/files/search?root=$encRoot&q=$encQ&mode=$encMode", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    obj.optJSONArray("results")
+                        ?: obj.optJSONArray("matches")
+                        ?: obj.optJSONArray("hits")
+                        ?: obj.optJSONArray("entries")
+                        ?: obj.optJSONArray("files")
+                        ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            val hits = mutableListOf<FileSearchHit>()
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                when (item) {
+                    is String -> {
+                        val p = if (item.startsWith("/")) item else "${cleanRoot.trimEnd('/')}/$item"
+                        val n = p.trimEnd('/').substringAfterLast('/').ifEmpty { p }
+                        hits.add(FileSearchHit(path = p, name = n))
+                    }
+                    is JSONObject -> {
+                        val rawPath = item.optString("path").ifEmpty { item.optString("file") }
+                        if (rawPath.isEmpty()) continue
+                        val p = if (rawPath.startsWith("/")) rawPath else "${cleanRoot.trimEnd('/')}/$rawPath"
+                        val n = item.optString("name").ifEmpty {
+                            p.trimEnd('/').substringAfterLast('/').ifEmpty { p }
+                        }
+                        val type = item.optString("type", "file").lowercase().let {
+                            if (it == "dir" || it == "directory") "dir" else "file"
+                        }
+                        val line = when {
+                            item.has("line") && !item.isNull("line") -> item.optInt("line", 0).takeIf { it > 0 }
+                            item.has("lineNumber") -> item.optInt("lineNumber", 0).takeIf { it > 0 }
+                            else -> null
+                        }
+                        val col = when {
+                            item.has("column") && !item.isNull("column") -> item.optInt("column", 0).takeIf { it > 0 }
+                            item.has("col") -> item.optInt("col", 0).takeIf { it > 0 }
+                            else -> null
+                        }
+                        val preview = item.optString("text")
+                            .ifEmpty { item.optString("preview") }
+                            .ifEmpty { item.optString("snippet") }
+                            .ifEmpty { item.optString("lineText") }
+                            .ifEmpty { item.optString("match") }
+                            .trim()
+                        hits.add(
+                            FileSearchHit(
+                                path = p,
+                                name = n,
+                                type = type,
+                                line = line,
+                                column = col,
+                                preview = preview,
+                            ),
+                        )
+                    }
+                }
+            }
+            hits
+        }
+    }
+
+    // ───────────────────────────── v3: 2. Git (Source Control) ─────────────────────────────
+
+    fun fetchGitRepos(
+        baseUrl: String,
+        token: String,
+        root: String,
+    ): Result<List<GitRepoItem>> {
+        val cleanRoot = root.trim().ifEmpty { "/home/thanh" }
+        val encRoot = URLEncoder.encode(cleanRoot, "UTF-8")
+        return requestJson(baseUrl, "/api/git/repos?root=$encRoot", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> JSONObject(trimmed).optJSONArray("repos") ?: JSONArray()
+                else -> JSONArray()
+            }
+            val list = mutableListOf<GitRepoItem>()
+            for (i in 0 until arr.length()) {
+                val item = arr.opt(i)
+                when (item) {
+                    is String -> {
+                        val p = item.trim()
+                        if (p.isNotEmpty()) {
+                            val n = p.trimEnd('/').substringAfterLast('/').ifEmpty { p }
+                            list.add(GitRepoItem(path = p, name = n))
+                        }
+                    }
+                    is JSONObject -> {
+                        val p = item.optString("path").ifEmpty { item.optString("repo") }.trim()
+                        if (p.isNotEmpty()) {
+                            val n = item.optString("name").ifEmpty {
+                                p.trimEnd('/').substringAfterLast('/').ifEmpty { p }
+                            }
+                            val b = item.optString("branch", "")
+                            list.add(GitRepoItem(path = p, name = n, branch = b))
+                        }
+                    }
+                }
+            }
+            list
+        }
+    }
+
+    private fun parseGitChangeList(arr: JSONArray?, defaultStatus: String): List<GitFileChange> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<GitFileChange>()
+        for (i in 0 until arr.length()) {
+            val item = arr.opt(i)
+            when (item) {
+                is String -> {
+                    val p = item.trim()
+                    if (p.isNotEmpty()) {
+                        list.add(GitFileChange(path = p, status = defaultStatus))
+                    }
+                }
+                is JSONObject -> {
+                    val p = item.optString("path").ifEmpty { item.optString("file") }.trim()
+                    if (p.isNotEmpty()) {
+                        val st = item.optString("status", defaultStatus).trim().ifEmpty { defaultStatus }
+                        val oldP = item.optString("oldPath", item.optString("from", "")).trim()
+                        list.add(GitFileChange(path = p, status = st, oldPath = oldP))
+                    }
+                }
+            }
+        }
+        return list
+    }
+
+    fun fetchGitStatus(
+        baseUrl: String,
+        token: String,
+        repo: String,
+    ): Result<GitStatusResponse> {
+        val encRepo = URLEncoder.encode(repo.trim(), "UTF-8")
+        return requestJson(baseUrl, "/api/git/status?repo=$encRepo", token).mapCatching { raw ->
+            val obj = JSONObject(raw)
+            val isRepo = obj.optBoolean("isRepo", true)
+            GitStatusResponse(
+                branch = obj.optString("branch", "").ifEmpty { "HEAD" },
+                upstream = obj.optString("upstream", ""),
+                ahead = obj.optInt("ahead", 0),
+                behind = obj.optInt("behind", 0),
+                staged = parseGitChangeList(obj.optJSONArray("staged"), "M"),
+                unstaged = parseGitChangeList(obj.optJSONArray("unstaged") ?: obj.optJSONArray("modified"), "M"),
+                untracked = parseGitChangeList(obj.optJSONArray("untracked"), "U"),
+                conflicts = parseGitChangeList(obj.optJSONArray("conflicts"), "C"),
+                isRepo = isRepo,
+            )
+        }
+    }
+
+    private fun extractDiffString(raw: String): String {
+        val trimmed = raw.trimStart()
+        if (trimmed.startsWith("{")) {
+            try {
+                val obj = JSONObject(trimmed)
+                for (key in listOf("diff", "patch", "text", "content", "output")) {
+                    if (obj.has(key) && !obj.isNull(key)) {
+                        return obj.optString(key, "")
+                    }
+                }
+            } catch (_: Exception) {
+            }
+        }
+        // The daemon returns the diff as a JSON string literal, not as plain text.
+        if (trimmed.startsWith("\"")) {
+            try {
+                val v = org.json.JSONTokener(trimmed).nextValue()
+                if (v is String) return v
+            } catch (_: Exception) {
+            }
+        }
+        return raw
+    }
+
+    fun fetchGitDiff(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        path: String = "",
+        staged: Boolean = false,
+    ): Result<String> {
+        val encRepo = URLEncoder.encode(repo.trim(), "UTF-8")
+        val pathParam = if (path.isNotBlank()) "&path=${URLEncoder.encode(path.trim(), "UTF-8")}" else ""
+        val stagedParam = "&staged=${if (staged) "true" else "false"}"
+        return requestJson(baseUrl, "/api/git/diff?repo=$encRepo$pathParam$stagedParam", token).map { raw ->
+            extractDiffString(raw)
+        }
+    }
+
+    fun gitStage(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        paths: List<String>,
+    ): Result<Unit> {
+        val arr = JSONArray()
+        paths.forEach { if (it.isNotBlank()) arr.put(it) }
+        val body = JSONObject()
+            .put("repo", repo.trim())
+            .put("paths", arr)
+        return requestJson(baseUrl, "/api/git/stage", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun gitUnstage(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        paths: List<String>,
+    ): Result<Unit> {
+        val arr = JSONArray()
+        paths.forEach { if (it.isNotBlank()) arr.put(it) }
+        val body = JSONObject()
+            .put("repo", repo.trim())
+            .put("paths", arr)
+        return requestJson(baseUrl, "/api/git/unstage", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun gitDiscard(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        paths: List<String>,
+    ): Result<Unit> {
+        val arr = JSONArray()
+        paths.forEach { if (it.isNotBlank()) arr.put(it) }
+        val body = JSONObject()
+            .put("repo", repo.trim())
+            .put("paths", arr)
+        return requestJson(baseUrl, "/api/git/discard", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun gitCommit(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        message: String,
+    ): Result<Unit> {
+        val body = JSONObject()
+            .put("repo", repo.trim())
+            .put("message", message.trim())
+        return requestJson(baseUrl, "/api/git/commit", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun fetchGitLog(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        limit: Int = 50,
+    ): Result<List<GitCommitEntry>> {
+        val encRepo = URLEncoder.encode(repo.trim(), "UTF-8")
+        return requestJson(baseUrl, "/api/git/log?repo=$encRepo&limit=$limit", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    obj.optJSONArray("log")
+                        ?: obj.optJSONArray("commits")
+                        ?: obj.optJSONArray("entries")
+                        ?: JSONArray()
+                }
+                else -> JSONArray()
+            }
+            val list = mutableListOf<GitCommitEntry>()
+            for (i in 0 until arr.length()) {
+                val c = arr.optJSONObject(i) ?: continue
+                val hash = c.optString("hash").ifEmpty { c.optString("sha") }.ifEmpty { c.optString("id") }
+                if (hash.isEmpty()) continue
+                val shortHash = c.optString("shortHash").ifEmpty { hash.take(7) }
+                val subject = c.optString("subject").ifEmpty { c.optString("message") }.ifEmpty { "(Không có tiêu đề)" }
+                val author = c.optString("author").ifEmpty { c.optString("authorName") }
+                val date = c.optString("date").ifEmpty { c.optString("isoDate") }.ifEmpty { c.optString("time") }
+                val refsNode = c.opt("refs")
+                val refs = when (refsNode) {
+                    is JSONArray -> {
+                        val parts = mutableListOf<String>()
+                        for (j in 0 until refsNode.length()) {
+                            val r = refsNode.optString(j).trim()
+                            if (r.isNotEmpty()) parts.add(r)
+                        }
+                        parts.joinToString(", ")
+                    }
+                    is String -> refsNode.trim()
+                    else -> ""
+                }
+                list.add(
+                    GitCommitEntry(
+                        hash = hash,
+                        shortHash = shortHash,
+                        subject = subject,
+                        author = author,
+                        date = date,
+                        refs = refs,
+                    ),
+                )
+            }
+            list
+        }
+    }
+
+    fun fetchGitShow(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        hash: String,
+    ): Result<String> {
+        val encRepo = URLEncoder.encode(repo.trim(), "UTF-8")
+        val encHash = URLEncoder.encode(hash.trim(), "UTF-8")
+        return requestJson(baseUrl, "/api/git/show?repo=$encRepo&hash=$encHash", token).map { raw ->
+            extractDiffString(raw)
+        }
+    }
+
+    fun fetchGitBranches(
+        baseUrl: String,
+        token: String,
+        repo: String,
+    ): Result<GitBranchesResponse> {
+        val encRepo = URLEncoder.encode(repo.trim(), "UTF-8")
+        return requestJson(baseUrl, "/api/git/branches?repo=$encRepo", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            var currentBranch = ""
+            val branches = mutableListOf<GitBranchItem>()
+
+            fun parseBranchItem(item: Any?, defaultRemote: Boolean = false) {
+                when (item) {
+                    is String -> {
+                        val rawName = item.trim()
+                        val isCur = rawName.startsWith("* ")
+                        val cleanName = rawName.removePrefix("* ").trim()
+                        if (cleanName.isNotEmpty()) {
+                            if (isCur) currentBranch = cleanName
+                            val isRem = defaultRemote || cleanName.startsWith("remotes/") || cleanName.startsWith("origin/")
+                            branches.add(
+                                GitBranchItem(
+                                    name = cleanName.removePrefix("remotes/"),
+                                    current = isCur || cleanName == currentBranch,
+                                    isRemote = isRem,
+                                ),
+                            )
+                        }
+                    }
+                    is JSONObject -> {
+                        val name = item.optString("name").ifEmpty { item.optString("branch") }.trim()
+                        if (name.isNotEmpty()) {
+                            val isCur = item.optBoolean("current", item.optBoolean("active", name == currentBranch))
+                            if (isCur) currentBranch = name
+                            val isRem = defaultRemote || item.optBoolean("remote", item.optBoolean("isRemote", false))
+                            val upstream = item.optString("upstream", "")
+                            val lastCommit = item.optString("subject", item.optString("hash", item.optString("commit", "")))
+                            branches.add(
+                                GitBranchItem(
+                                    name = name,
+                                    current = isCur,
+                                    isRemote = isRem,
+                                    upstream = upstream,
+                                    lastCommit = lastCommit,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+
+            when {
+                trimmed.startsWith("[") -> {
+                    val arr = JSONArray(trimmed)
+                    for (i in 0 until arr.length()) {
+                        parseBranchItem(arr.opt(i))
+                    }
+                }
+                trimmed.startsWith("{") -> {
+                    val obj = JSONObject(trimmed)
+                    currentBranch = obj.optString("current", obj.optString("branch", ""))
+                    val localArr = obj.optJSONArray("branches") ?: obj.optJSONArray("local")
+                    if (localArr != null) {
+                        for (i in 0 until localArr.length()) {
+                            parseBranchItem(localArr.opt(i), defaultRemote = false)
+                        }
+                    }
+                    val remoteArr = obj.optJSONArray("remotes") ?: obj.optJSONArray("remote")
+                    if (remoteArr != null) {
+                        for (i in 0 until remoteArr.length()) {
+                            parseBranchItem(remoteArr.opt(i), defaultRemote = true)
+                        }
+                    }
+                }
+            }
+            if (currentBranch.isEmpty()) {
+                currentBranch = branches.firstOrNull { it.current }?.name.orEmpty()
+            }
+            val normalized = branches.map {
+                if (it.name == currentBranch && !it.isRemote) it.copy(current = true) else it
+            }
+            GitBranchesResponse(current = currentBranch, branches = normalized)
+        }
+    }
+
+    fun gitCheckout(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        branch: String,
+        create: Boolean = false,
+    ): Result<Unit> {
+        val body = JSONObject()
+            .put("repo", repo.trim())
+            .put("branch", branch.trim())
+            .put("create", create)
+        return requestJson(baseUrl, "/api/git/checkout", token, method = "POST", bodyObj = body).map { }
+    }
+
+    private fun runGitRemoteJob(
+        baseUrl: String,
+        token: String,
+        repo: String,
+        action: String, // "fetch" | "pull" | "push"
+    ): Result<JobStatus?> {
+        val body = JSONObject().put("repo", repo.trim())
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/git/$action",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+            readTimeoutMs = 30000,
+        ).map { raw ->
+            parseJobResponse(raw, fallbackKind = "git:$action").getOrNull()
+        }
+    }
+
+    fun gitFetch(baseUrl: String, token: String, repo: String): Result<JobStatus?> =
+        runGitRemoteJob(baseUrl, token, repo, "fetch")
+
+    fun gitPull(baseUrl: String, token: String, repo: String): Result<JobStatus?> =
+        runGitRemoteJob(baseUrl, token, repo, "pull")
+
+    fun gitPush(baseUrl: String, token: String, repo: String): Result<JobStatus?> =
+        runGitRemoteJob(baseUrl, token, repo, "push")
+
+    // ───────────────────────────── v3: 3. Terminal ─────────────────────────────
+
+    private fun parseTerminalObject(obj: JSONObject, fallbackCwd: String = "/home/thanh"): TerminalSessionInfo? {
+        val id = obj.optString("id").ifEmpty { obj.optString("terminalId") }
+        if (id.isEmpty()) return null
+        val cwd = obj.optString("cwd", fallbackCwd).ifEmpty { fallbackCwd }
+        val cols = obj.optInt("cols", 80).coerceAtLeast(20)
+        val rows = obj.optInt("rows", 24).coerceAtLeast(5)
+        val createdAt = obj.optString("createdAt", "")
+        val title = obj.optString("title", "").ifEmpty {
+            "bash · ${cwd.trimEnd('/').substringAfterLast('/').ifEmpty { "/" }}"
+        }
+        val alive = !obj.optBoolean("exited", false) && !obj.optBoolean("closed", false) && obj.optBoolean("alive", true)
+        return TerminalSessionInfo(
+            id = id,
+            cwd = cwd,
+            cols = cols,
+            rows = rows,
+            createdAt = createdAt,
+            title = title,
+            alive = alive,
+        )
+    }
+
+    fun fetchTerminals(baseUrl: String, token: String): Result<List<TerminalSessionInfo>> {
+        return requestJson(baseUrl, "/api/terminals", token).mapCatching { raw ->
+            val trimmed = raw.trim()
+            val arr = when {
+                trimmed.startsWith("[") -> JSONArray(trimmed)
+                trimmed.startsWith("{") -> JSONObject(trimmed).optJSONArray("terminals") ?: JSONArray()
+                else -> JSONArray()
+            }
+            val list = mutableListOf<TerminalSessionInfo>()
+            for (i in 0 until arr.length()) {
+                val t = arr.optJSONObject(i) ?: continue
+                parseTerminalObject(t)?.let { list.add(it) }
+            }
+            list
+        }
+    }
+
+    fun createTerminal(
+        baseUrl: String,
+        token: String,
+        cwd: String,
+        cols: Int = 96,
+        rows: Int = 28,
+    ): Result<TerminalSessionInfo> {
+        val cleanCwd = cwd.trim().ifEmpty { "/home/thanh" }
+        val body = JSONObject()
+            .put("cwd", cleanCwd)
+            .put("cols", cols)
+            .put("rows", rows)
+        return requestJson(baseUrl, "/api/terminals", token, method = "POST", bodyObj = body).mapCatching { raw ->
+            val root = JSONObject(raw)
+            val obj = root.optJSONObject("terminal") ?: root
+            parseTerminalObject(obj, fallbackCwd = cleanCwd)
+                ?: throw IllegalStateException("Daemon không trả về terminal id")
+        }
+    }
+
+    fun sendTerminalInput(
+        baseUrl: String,
+        token: String,
+        terminalId: String,
+        data: String,
+    ): Result<Unit> {
+        val encId = URLEncoder.encode(terminalId, "UTF-8")
+        val body = JSONObject().put("data", data)
+        return requestJson(baseUrl, "/api/terminals/$encId/input", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun resizeTerminal(
+        baseUrl: String,
+        token: String,
+        terminalId: String,
+        cols: Int,
+        rows: Int,
+    ): Result<Unit> {
+        val encId = URLEncoder.encode(terminalId, "UTF-8")
+        val body = JSONObject()
+            .put("cols", cols.coerceIn(20, 300))
+            .put("rows", rows.coerceIn(5, 150))
+        return requestJson(baseUrl, "/api/terminals/$encId/resize", token, method = "POST", bodyObj = body).map { }
+    }
+
+    fun killTerminal(
+        baseUrl: String,
+        token: String,
+        terminalId: String,
+    ): Result<Unit> {
+        val encId = URLEncoder.encode(terminalId, "UTF-8")
+        return requestJson(baseUrl, "/api/terminals/$encId", token, method = "DELETE").map { }
+    }
+
+    // ───────────────────────────── v3: 4. Mức dùng (Usage), Hệ thống & Cổng TCP ─────────────────────────────
+
+    private fun parseSystemStatsObject(sys: JSONObject?): SystemMiniStats? {
+        if (sys == null) return null
+        val cpuPct = when {
+            sys.has("cpuPercent") && !sys.isNull("cpuPercent") -> sys.optDouble("cpuPercent")
+            sys.has("cpuUsage") && !sys.isNull("cpuUsage") -> sys.optDouble("cpuUsage")
+            sys.optJSONObject("cpu") != null -> {
+                val c = sys.optJSONObject("cpu")!!
+                when {
+                    c.has("percent") -> c.optDouble("percent")
+                    c.has("usage") -> c.optDouble("usage")
+                    else -> Double.NaN
+                }
+            }
+            else -> Double.NaN
+        }.takeIf { !it.isNaN() }
+
+        val cpuObj = sys.optJSONObject("cpu")
+        val cores = sys.optInt("cpuCores", cpuObj?.optInt("cores", cpuObj?.optInt("count", 0) ?: 0) ?: 0)
+        val loadAvg = when (val loadNode = sys.opt("loadAvg") ?: cpuObj?.opt("loadAvg") ?: sys.opt("loadavg")) {
+            is JSONArray -> {
+                val parts = mutableListOf<String>()
+                for (i in 0 until minOf(3, loadNode.length())) {
+                    parts.add(String.format(java.util.Locale.US, "%.2f", loadNode.optDouble(i, 0.0)))
+                }
+                parts.joinToString(" / ")
+            }
+            is String -> loadNode
+            else -> ""
+        }
+
+        val ramObj = sys.optJSONObject("ram") ?: sys.optJSONObject("memory") ?: sys.optJSONObject("mem")
+        val ramUsed = when {
+            sys.has("ramUsedBytes") -> sys.optLong("ramUsedBytes", 0L)
+            sys.has("memUsed") -> sys.optLong("memUsed", 0L)
+            ramObj != null -> ramObj.optLong("usedBytes", ramObj.optLong("used", 0L))
+            else -> 0L
+        }
+        val ramTotal = when {
+            sys.has("ramTotalBytes") -> sys.optLong("ramTotalBytes", 0L)
+            sys.has("memTotal") -> sys.optLong("memTotal", 0L)
+            ramObj != null -> ramObj.optLong("totalBytes", ramObj.optLong("total", 0L))
+            else -> 0L
+        }
+
+        fun parseMount(node: JSONObject?, defaultMount: String): StorageMountStat? {
+            if (node == null) return null
+            val used = node.optLong("usedBytes", node.optLong("used", 0L))
+            val total = node.optLong("totalBytes", node.optLong("total", node.optLong("size", 0L)))
+            if (total <= 0L && used <= 0L) return null
+            val pct = if (node.has("usedPercent")) {
+                node.optDouble("usedPercent", 0.0)
+            } else if (total > 0L) {
+                (used.toDouble() / total.toDouble()) * 100.0
+            } else {
+                0.0
+            }
+            return StorageMountStat(
+                mount = node.optString("mount", node.optString("path", defaultMount)).ifEmpty { defaultMount },
+                usedBytes = used,
+                totalBytes = total,
+                usedPercent = pct,
+            )
+        }
+
+        val storageObj = sys.optJSONObject("storage") ?: sys.optJSONObject("disks") ?: sys.optJSONObject("fs")
+        var dataMount = parseMount(
+            sys.optJSONObject("dataStorage") ?: storageObj?.optJSONObject("/data") ?: storageObj?.optJSONObject("data"),
+            "/data",
+        )
+        var sdcardMount = parseMount(
+            sys.optJSONObject("sdcardStorage") ?: storageObj?.optJSONObject("/sdcard") ?: storageObj?.optJSONObject("sdcard"),
+            "/sdcard",
+        )
+        val storageArr = sys.optJSONArray("storage") ?: sys.optJSONArray("disks") ?: sys.optJSONArray("mounts")
+        if (storageArr != null) {
+            for (i in 0 until storageArr.length()) {
+                val m = storageArr.optJSONObject(i) ?: continue
+                val path = m.optString("mount", m.optString("path", ""))
+                if (path.contains("sdcard") || path.contains("storage/emulated")) {
+                    if (sdcardMount == null) sdcardMount = parseMount(m, "/sdcard")
+                } else if (path.contains("data") || path == "/") {
+                    if (dataMount == null) dataMount = parseMount(m, "/data")
+                }
+            }
+        }
+
+        val batObj = sys.optJSONObject("battery")
+        val batPct = when {
+            sys.has("batteryPercent") && !sys.isNull("batteryPercent") -> sys.optInt("batteryPercent", -1).takeIf { it >= 0 }
+            batObj != null && (batObj.has("percent") || batObj.has("level")) ->
+                batObj.optInt("percent", batObj.optInt("level", -1)).takeIf { it >= 0 }
+            else -> null
+        }
+        val batCharging = sys.optBoolean("batteryCharging", batObj?.optBoolean("charging", batObj?.optString("status") == "Charging") ?: false)
+        val tempC = when {
+            sys.has("temperatureC") && !sys.isNull("temperatureC") -> sys.optDouble("temperatureC")
+            sys.has("temperature") && !sys.isNull("temperature") -> sys.optDouble("temperature")
+            batObj != null && (batObj.has("temperatureC") || batObj.has("temperature") || batObj.has("tempC")) ->
+                batObj.optDouble("temperatureC", batObj.optDouble("tempC", batObj.optDouble("temperature", Double.NaN)))
+            else -> Double.NaN
+        }.takeIf { !it.isNaN() }?.let { rawT ->
+            // dumpsys battery temperature is often in tenths of a degree C (e.g. 345 -> 34.5)
+            if (rawT > 120.0) rawT / 10.0 else rawT
+        }
+
+        val uptimeSec = when {
+            sys.has("uptimeSeconds") -> sys.optLong("uptimeSeconds", 0L)
+            sys.has("uptime") -> sys.optLong("uptime", 0L)
+            else -> 0L
+        }
+
+        return SystemMiniStats(
+            cpuPercent = cpuPct,
+            cpuCores = cores,
+            loadAvg = loadAvg,
+            ramUsedBytes = ramUsed,
+            ramTotalBytes = ramTotal,
+            dataStorage = dataMount,
+            sdcardStorage = sdcardMount,
+            batteryPercent = batPct,
+            batteryCharging = batCharging,
+            temperatureC = tempC,
+            uptimeSeconds = uptimeSec,
+            source = sys.optString("source", "/proc & dumpsys battery").ifEmpty { "/proc & dumpsys battery" },
+        )
+    }
+
+    private fun parsePortsArray(arr: JSONArray?): List<ListeningPortItem> {
+        if (arr == null) return emptyList()
+        val list = mutableListOf<ListeningPortItem>()
+        for (i in 0 until arr.length()) {
+            val item = arr.opt(i)
+            when (item) {
+                is Number -> {
+                    val p = item.toInt()
+                    if (p in 1..65535) list.add(ListeningPortItem(port = p))
+                }
+                is JSONObject -> {
+                    val p = item.optInt("port", 0)
+                    if (p in 1..65535) {
+                        val addr = item.optString("address", item.optString("host", item.optString("ip", "127.0.0.1"))).ifEmpty { "127.0.0.1" }
+                        val proc = item.optString("process", item.optString("command", item.optString("name", "")))
+                        val pid = item.optInt("pid", 0)
+                        val proto = item.optString("proto", "tcp").ifEmpty { "tcp" }
+                        list.add(ListeningPortItem(port = p, address = addr, process = proc, pid = pid, proto = proto))
+                    }
+                }
+            }
+        }
+        return list.distinctBy { it.port }.sortedBy { it.port }
+    }
+
+    fun fetchSystemStats(baseUrl: String, token: String): SystemMiniStats? {
+        for (route in listOf("/api/system", "/api/system/info", "/api/system/status")) {
+            val res = requestJson(baseUrl, route, token)
+            if (res.isSuccess) {
+                try {
+                    val root = JSONObject(res.getOrNull().orEmpty())
+                    val sysObj = root.optJSONObject("system") ?: root
+                    val parsed = parseSystemStatsObject(sysObj)
+                    if (parsed != null) return parsed
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return null
+    }
+
+    fun fetchListeningPorts(baseUrl: String, token: String): List<ListeningPortItem> {
+        for (route in listOf("/api/ports", "/api/system/ports", "/api/system")) {
+            val res = requestJson(baseUrl, route, token)
+            if (res.isSuccess) {
+                try {
+                    val trimmed = res.getOrNull().orEmpty().trim()
+                    val arr = when {
+                        trimmed.startsWith("[") -> JSONArray(trimmed)
+                        trimmed.startsWith("{") -> {
+                            val obj = JSONObject(trimmed)
+                            obj.optJSONArray("ports")
+                                ?: obj.optJSONArray("listeningPorts")
+                                ?: obj.optJSONObject("system")?.optJSONArray("ports")
+                        }
+                        else -> null
+                    }
+                    val parsed = parsePortsArray(arr)
+                    if (parsed.isNotEmpty() || arr != null) return parsed
+                } catch (_: Exception) {
+                }
+            }
+        }
+        return emptyList()
+    }
+
+    fun fetchUsage(
+        baseUrl: String,
+        token: String,
+        range: String = "7d", // "today" | "7d" | "30d"
+    ): Result<UsageResponse> {
+        val cleanRange = if (range in setOf("today", "7d", "30d")) range else "7d"
+        return requestJson(baseUrl, "/api/usage?range=$cleanRange", token).mapCatching { raw ->
+            val root = JSONObject(raw)
+            val generatedAt = root.optString("generatedAt", "")
+            val agentsNode = root.opt("agents")
+            val agentsArr = when (agentsNode) {
+                is JSONArray -> agentsNode
+                is JSONObject -> {
+                    val converted = JSONArray()
+                    val keys = agentsNode.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val item = agentsNode.optJSONObject(k) ?: continue
+                        if (!item.has("id")) item.put("id", k)
+                        converted.put(item)
+                    }
+                    converted
+                }
+                else -> JSONArray()
+            }
+
+            val cards = mutableListOf<AgentUsageCardData>()
+            for (i in 0 until agentsArr.length()) {
+                val a = agentsArr.optJSONObject(i) ?: continue
+                val id = a.optString("id", "agent-$i")
+                val defaultName = when (id.lowercase()) {
+                    "claude" -> "Claude Code"
+                    "codex" -> "Codex"
+                    "gemini" -> "Gemini CLI"
+                    "opencode" -> "OpenCode"
+                    "turbo-android", "turbo" -> "Turbo Android (Phiên nội bộ)"
+                    else -> id
+                }
+                val name = a.optString("name", defaultName).ifEmpty { defaultName }
+                val source = a.optString("source", "")
+                val note = a.optString("note", "")
+
+                val limits = mutableListOf<UsageLimitBar>()
+                val limArr = a.optJSONArray("limits") ?: a.optJSONArray("rateLimits")
+                if (limArr != null) {
+                    for (j in 0 until limArr.length()) {
+                        val l = limArr.optJSONObject(j) ?: continue
+                        val label = l.optString("label", l.optString("name", "Hạn mức ${j + 1}"))
+                        val usedPct = l.optDouble(
+                            "usedPercent",
+                            l.optDouble("used_percent", l.optDouble("percent", 0.0)),
+                        ).let { if (it.isNaN()) 0.0 else it.coerceIn(0.0, 100.0) }
+                        val resetsAt = l.opt("resetsAt")?.takeIf { it != JSONObject.NULL }?.toString()
+                            ?: l.opt("resets_at")?.takeIf { it != JSONObject.NULL }?.toString()
+                            ?: ""
+                        val windowMin = l.optInt("windowMinutes", l.optInt("window_minutes", 0))
+                        limits.add(
+                            UsageLimitBar(
+                                label = label,
+                                usedPercent = usedPct,
+                                resetsAt = resetsAt,
+                                windowMinutes = windowMin,
+                            ),
+                        )
+                    }
+                }
+
+                val tokObj = a.optJSONObject("tokens") ?: a.optJSONObject("usage")
+                val inTok = tokObj?.optLong("input", tokObj.optLong("inputTokens", 0L))
+                    ?: a.optLong("inputTokens", 0L)
+                val outTok = tokObj?.optLong("output", tokObj.optLong("outputTokens", 0L))
+                    ?: a.optLong("outputTokens", 0L)
+                val cacheTok = tokObj?.optLong(
+                    "cache",
+                    tokObj.optLong("cacheTokens", tokObj.optLong("cacheRead", tokObj.optLong("cached", 0L))),
+                ) ?: a.optLong("cacheTokens", 0L)
+                val turns = tokObj?.optInt("turns", a.optInt("turns", 0)) ?: a.optInt("turns", 0)
+
+                val costUsd = when {
+                    a.has("costUsd") && !a.isNull("costUsd") -> a.optDouble("costUsd")
+                    a.has("cost") && !a.isNull("cost") -> a.optDouble("cost")
+                    tokObj != null && tokObj.has("costUsd") -> tokObj.optDouble("costUsd")
+                    else -> Double.NaN
+                }.takeIf { !it.isNaN() }
+
+                val byDay = mutableListOf<UsageDayPoint>()
+                val dayArr = a.optJSONArray("byDay") ?: a.optJSONArray("daily") ?: a.optJSONArray("days")
+                if (dayArr != null) {
+                    for (j in 0 until dayArr.length()) {
+                        val d = dayArr.optJSONObject(j) ?: continue
+                        val dateStr = d.optString("date", d.optString("day", ""))
+                        val shortLabel = if (dateStr.length >= 10) {
+                            "${dateStr.substring(8, 10)}/${dateStr.substring(5, 7)}"
+                        } else {
+                            dateStr.ifEmpty { "D${j + 1}" }
+                        }
+                        val dTokObj = d.optJSONObject("tokens")
+                        val dIn = dTokObj?.optLong("input", 0L) ?: d.optLong("input", d.optLong("inputTokens", 0L))
+                        val dOut = dTokObj?.optLong("output", 0L) ?: d.optLong("output", d.optLong("outputTokens", 0L))
+                        val dCache = dTokObj?.optLong("cache", 0L) ?: d.optLong("cache", d.optLong("cacheTokens", 0L))
+                        val dTotal = d.optLong("total", d.optLong("tokens", dIn + dOut + dCache)).let {
+                            if (it > 0L) it else (dIn + dOut + dCache)
+                        }
+                        val dCost = d.optDouble("costUsd", d.optDouble("cost", 0.0)).let { if (it.isNaN()) 0.0 else it }
+                        byDay.add(
+                            UsageDayPoint(
+                                date = dateStr,
+                                label = shortLabel,
+                                input = dIn,
+                                output = dOut,
+                                cache = dCache,
+                                total = dTotal,
+                                costUsd = dCost,
+                            ),
+                        )
+                    }
+                }
+
+                cards.add(
+                    AgentUsageCardData(
+                        id = id,
+                        name = name,
+                        source = source,
+                        limits = limits,
+                        tokens = UsageTokenTotals(
+                            input = inTok,
+                            output = outTok,
+                            cache = cacheTok,
+                            turns = turns,
+                        ),
+                        costUsd = costUsd,
+                        byDay = byDay,
+                        note = note,
+                    ),
+                )
+            }
+
+            val embeddedSystem = parseSystemStatsObject(root.optJSONObject("system"))
+            val embeddedPorts = parsePortsArray(root.optJSONArray("ports") ?: root.optJSONArray("listeningPorts"))
+
+            val finalSystem = embeddedSystem ?: fetchSystemStats(baseUrl, token)
+            val finalPorts = if (embeddedPorts.isNotEmpty() || root.has("ports")) {
+                embeddedPorts
+            } else {
+                fetchListeningPorts(baseUrl, token)
+            }
+
+            UsageResponse(
+                generatedAt = generatedAt,
+                range = cleanRange,
+                agents = cards,
+                system = finalSystem,
+                ports = finalPorts,
+            )
+        }
+    }
 }
 
 /**
@@ -1660,6 +3010,219 @@ class SseSessionStream(
         mainHandler.post {
             if (!cancelled) {
                 onConnectionState(connected, reconnecting)
+            }
+        }
+    }
+}
+
+/**
+ * Kết nối SSE tới GET /api/terminals/:id/stream?since=<seq>
+ * Nhận các khối dữ liệu base64 (hoặc utf8) kèm seq và tự động nối lại từ since=<lastSeq>.
+ */
+class TerminalSseStream(
+    private val baseUrl: String,
+    private val token: String,
+    private val terminalId: String,
+    initialSinceSeq: Int = 0,
+    private val onConnectionState: (connected: Boolean) -> Unit = {},
+    private val onOutput: (textChunk: String, seq: Int) -> Unit,
+    private val onExited: (exitCode: Int?) -> Unit = {},
+) {
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var cancelled = false
+    @Volatile
+    private var activeConnection: HttpURLConnection? = null
+    @Volatile
+    private var lastSeq: Int = initialSinceSeq
+    private var workerThread: Thread? = null
+
+    fun currentSeq(): Int = lastSeq
+
+    fun start() {
+        if (workerThread != null) return
+        workerThread = Thread({ runLoop() }, "TurboAndroid-TermSSE-$terminalId").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    fun stop() {
+        cancelled = true
+        try {
+            activeConnection?.disconnect()
+        } catch (_: Exception) {
+        }
+        workerThread?.interrupt()
+        workerThread = null
+    }
+
+    private fun runLoop() {
+        var attempt = 0
+        while (!cancelled) {
+            var conn: HttpURLConnection? = null
+            try {
+                val cleanBase = baseUrl.trim().trimEnd('/')
+                val encId = URLEncoder.encode(terminalId, "UTF-8")
+                val url = URL("$cleanBase/api/terminals/$encId/stream?since=$lastSeq")
+                conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    connectTimeout = 6000
+                    readTimeout = 60000
+                    setRequestProperty("Accept", "text/event-stream")
+                    setRequestProperty("Cache-Control", "no-cache")
+                    if (token.isNotBlank()) {
+                        setRequestProperty("Authorization", "Bearer ${token.trim()}")
+                    }
+                }
+                activeConnection = conn
+                val code = conn.responseCode
+                if (code == 404 || code == 410) {
+                    cancelled = true
+                    mainHandler.post { onExited(null) }
+                    break
+                }
+                if (code !in 200..299) {
+                    throw IllegalStateException("Terminal SSE HTTP $code")
+                }
+
+                attempt = 0
+                mainHandler.post {
+                    if (!cancelled) onConnectionState(true)
+                }
+
+                BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                    var currentEventName = ""
+                    val dataLines = mutableListOf<String>()
+                    while (!cancelled) {
+                        val line = reader.readLine() ?: break
+                        when {
+                            line.startsWith(":") -> {
+                                // Heartbeat comment
+                            }
+                            line.startsWith("event:") -> {
+                                currentEventName = line.removePrefix("event:").trim()
+                            }
+                            line.startsWith("id:") -> {
+                                val idSeq = line.removePrefix("id:").trim().toIntOrNull()
+                                if (idSeq != null && idSeq > lastSeq) {
+                                    lastSeq = idSeq
+                                }
+                            }
+                            line.startsWith("data:") -> {
+                                dataLines.add(line.removePrefix("data:").trimStart())
+                            }
+                            line.isEmpty() -> {
+                                if (dataLines.isNotEmpty()) {
+                                    val payload = dataLines.joinToString("\n").trim()
+                                    val ev = currentEventName
+                                    dataLines.clear()
+                                    currentEventName = ""
+                                    handleTerminalPayload(ev, payload)
+                                }
+                            }
+                        }
+                    }
+                    if (!cancelled && dataLines.isNotEmpty()) {
+                        val payload = dataLines.joinToString("\n").trim()
+                        val ev = currentEventName
+                        dataLines.clear()
+                        handleTerminalPayload(ev, payload)
+                    }
+                }
+            } catch (_: Exception) {
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                }
+                activeConnection = null
+            }
+
+            if (cancelled) break
+            attempt++
+            mainHandler.post {
+                if (!cancelled) onConnectionState(false)
+            }
+            val backoffMs = (1000L * attempt.coerceAtMost(4))
+            try {
+                Thread.sleep(backoffMs)
+            } catch (_: InterruptedException) {
+                break
+            }
+        }
+    }
+
+    private fun decodeBase64OrRaw(rawStr: String, encodingHint: String): String {
+        if (rawStr.isEmpty()) return ""
+        if (encodingHint == "utf8" || encodingHint == "utf-8" || encodingHint == "raw" || encodingHint == "text") {
+            return rawStr
+        }
+        return try {
+            val bytes = Base64.decode(rawStr, Base64.DEFAULT)
+            String(bytes, Charsets.UTF_8)
+        } catch (_: Exception) {
+            rawStr
+        }
+    }
+
+    private fun handleTerminalPayload(eventName: String, payload: String) {
+        if (payload.isEmpty()) return
+        if (payload.startsWith("{")) {
+            try {
+                val json = JSONObject(payload)
+                val seq = json.optInt("seq", -1)
+                if (seq > lastSeq) {
+                    lastSeq = seq
+                }
+                val type = json.optString("type", eventName).lowercase()
+                val enc = json.optString("encoding", "base64").lowercase()
+
+                val chunkText = when {
+                    json.has("b64") && !json.isNull("b64") ->
+                        decodeBase64OrRaw(json.optString("b64", ""), "base64")
+                    json.has("data") && !json.isNull("data") ->
+                        decodeBase64OrRaw(json.optString("data", ""), enc)
+                    json.has("chunk") && !json.isNull("chunk") ->
+                        decodeBase64OrRaw(json.optString("chunk", ""), enc)
+                    json.has("text") && !json.isNull("text") ->
+                        json.optString("text", "")
+                    json.has("output") && !json.isNull("output") ->
+                        decodeBase64OrRaw(json.optString("output", ""), enc)
+                    else -> ""
+                }
+
+                if (chunkText.isNotEmpty()) {
+                    val deliveredSeq = if (seq > 0) seq else lastSeq
+                    mainHandler.post {
+                        if (!cancelled) {
+                            onOutput(chunkText, deliveredSeq)
+                        }
+                    }
+                }
+
+                val isExit = type == "exit" || type == "close" || type == "closed" ||
+                    json.optBoolean("exited", false) || json.optBoolean("closed", false) ||
+                    json.has("exitCode")
+                if (isExit) {
+                    val code = if (json.has("exitCode") && !json.isNull("exitCode")) json.optInt("exitCode", 0) else null
+                    cancelled = true
+                    mainHandler.post {
+                        onExited(code)
+                    }
+                }
+                return
+            } catch (_: Exception) {
+            }
+        }
+
+        // Trường hợp server trả về chuỗi base64 trực tiếp trong data:
+        val decoded = decodeBase64OrRaw(payload, "base64")
+        if (decoded.isNotEmpty()) {
+            mainHandler.post {
+                if (!cancelled) {
+                    onOutput(decoded, lastSeq)
+                }
             }
         }
     }

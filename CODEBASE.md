@@ -2,13 +2,13 @@
 
 ## 1. Scope
 
-This document describes the daemon side of `SPEC_V2.md`; it does not document or
+This document describes the daemon side of `SPEC_V2.md` and `SPEC_V3.md`; it does not document or
 change the Android app. The runtime target is dependency-free Node 22 ESM.
 
 ## 2. Request flow
 
 `createDaemon(options)` authenticates the app or scoped MCP token, dispatches v2
-management routes through `createV2(ctx)`, and retains the existing chat, SSE,
+management routes through `createV2(ctx)` and `createV3(ctx)`, and retains the existing chat, SSE,
 approval, screen, and internal-tool handlers. Request bodies must be JSON objects.
 
 ## 3. Modules
@@ -21,6 +21,11 @@ approval, screen, and internal-tool handlers. Request bodies must be JSON object
 | `daemon/user-files.mjs` | Directory/skill/registry operations under user permissions |
 | `daemon/mcp-registry.mjs` | Server validation, immutable built-in server, config generation, MCP initialize/tools-list probe |
 | `daemon/adapters/*.mjs` | Claude stream, Codex RPC, Gemini stream, OpenCode HTTP/SSE |
+| `daemon/v3.mjs` | File/Git/terminal/usage/system/port routing, worker RPC, usage cache |
+| `daemon/v3-worker.mjs` | Fail-closed thanh entry point, long Git jobs, script/Python PTY broker |
+| `daemon/v3-files.mjs`, `daemon/v3-git.mjs` | Project confinement, file operations and bounded Git commands |
+| `daemon/terminals.mjs` | Terminal lifecycle, replay ring, SSE and audit start/stop |
+| `daemon/v3-usage.mjs`, `daemon/v3-system.mjs` | Local usage aggregates, host counters and owned TCP listeners |
 
 ## 4. Routes
 
@@ -117,6 +122,11 @@ Gemini settings precedence, and a live OpenCode turn with Android MCP tools.
 The browser flag is storage only; the CDP bridge is not implemented.
 
 ## 9. Documentation changelog
+
+- 2026-11-19: Implemented daemon v3 sections 1–4 and read-only section 5 system/
+  port endpoints. See [V3_API.md](docs/V3_API.md) for every route, exact response
+  schema, root selection, limits, privilege boundaries and test/device caveats.
+  Run `node --test test/*.test.mjs` for the complete regression suite.
 
 - 2026-11-19: Documented daemon v2 routes, storage, process ownership, adapter
   configuration and OpenCode 1.19.6 schema regression coverage.

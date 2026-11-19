@@ -36,6 +36,7 @@ import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -111,12 +112,24 @@ fun ChatWorkspaceScreen(
     onRefreshScreen: (Boolean) -> Unit,
     onOpenAgentsPage: () -> Unit,
     onOpenSettings: () -> Unit,
+    prefillDraftText: String? = null,
+    onConsumePrefillDraft: () -> Unit = {},
+    onOpenTerminalAtProject: (String) -> Unit = {},
+    onOpenCommandPalette: () -> Unit = {},
 ) {
     var draftText by rememberSaveable { mutableStateOf("") }
     var showDrawer by rememberSaveable { mutableStateOf(false) }
     var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
     var thumbMinimized by rememberSaveable { mutableStateOf(false) }
+
+    LaunchedEffect(prefillDraftText) {
+        val prefill = prefillDraftText?.trim().orEmpty()
+        if (prefill.isNotEmpty()) {
+            draftText = if (draftText.isBlank()) "$prefill " else "${draftText.trimEnd()} $prefill "
+            onConsumePrefillDraft()
+        }
+    }
 
     val activeAgentInfo = agents.find { it.id.equals(activeSessionAgentId, ignoreCase = true) }
     val selectedAgentInfo = agents.find { it.id.equals(selectedAgentId, ignoreCase = true) }
@@ -157,6 +170,7 @@ fun ChatWorkspaceScreen(
                     onDeleteSession = onDeleteSession,
                     onSearchContent = onSearchContent,
                     onClearSearchContent = onClearSearchContent,
+                    onOpenTerminalAtProject = onOpenTerminalAtProject,
                     modifier = Modifier.width(268.dp).fillMaxHeight(),
                 )
                 VDivider()
@@ -178,6 +192,7 @@ fun ChatWorkspaceScreen(
                     onToggleDrawer = { showDrawer = !showDrawer },
                     onOpenNewSessionDialog = { showNewSessionDialog = true },
                     onOpenSettings = onOpenSettings,
+                    onOpenCommandPalette = onOpenCommandPalette,
                 )
                 HDivider()
 
@@ -314,6 +329,10 @@ fun ChatWorkspaceScreen(
                         onDeleteSession = onDeleteSession,
                         onSearchContent = onSearchContent,
                         onClearSearchContent = onClearSearchContent,
+                        onOpenTerminalAtProject = { path ->
+                            showDrawer = false
+                            onOpenTerminalAtProject(path)
+                        },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
                     )
                     VDivider()
@@ -366,6 +385,7 @@ private fun ChatTopBar(
     onToggleDrawer: () -> Unit,
     onOpenNewSessionDialog: () -> Unit,
     onOpenSettings: () -> Unit,
+    onOpenCommandPalette: () -> Unit = {},
 ) {
     val activeVis = agentVisualFor(activeSessionAgentId)
     val matchedAgent = agents.find { it.id.equals(activeSessionAgentId, ignoreCase = true) }
@@ -465,6 +485,18 @@ private fun ChatTopBar(
         }
 
         Spacer(Modifier.width(10.dp))
+
+        Box(
+            modifier = Modifier
+                .size(34.dp)
+                .surfaceCard(radius = 9.dp, bg = CardSurface)
+                .clickable(onClick = onOpenCommandPalette),
+            contentAlignment = Alignment.Center,
+        ) {
+            LineIcon(Ic.SEARCH, TextSecondary, size = 16.dp)
+        }
+
+        Spacer(Modifier.width(8.dp))
 
         // Connection dot & pill
         val (connColor, connText) = when {

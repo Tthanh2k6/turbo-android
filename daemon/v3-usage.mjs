@@ -1,0 +1,139 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { confined, projectRoot, readRegular, fail } from './v3-files.mjs';
+
+const number = v => typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : 0;
+export function tokens(value = {}) {
+  return { input: number(value.input_tokens ?? value.inputTokens ?? value.input ?? value.prompt), output: number(value.output_tokens ?? value.outputTokens ?? value.output ?? value.candidates), cache: number(value.cached_input_tokens ?? value.cachedInputTokens ?? value.cache_read_input_tokens ?? value.cache?.read ?? value.cached ?? (typeof value.cache === 'number' ? value.cache : 0)) + number(value.cache_creation_input_tokens ?? value.cache?.write) };
+}
+function dayOf(value) { const date = new Date(value); return Number.isFinite(date.getTime()) ? date.toISOString().slice(0, 10) : null; }
+export function usageCard(id, source, events, range, now, note = '', limits = []) {
+  const days = { today: 1, '7d': 7, '30d': 30 }[range];
+  if (!days) throw fail('range must be today, 7d or 30d');
+  const today = dayOf(now), first = dayOf(Date.parse(`${today}T00:00:00Z`) - (days - 1) * 86400000);
+  const total = { input: 0, output: 0, cache: 0 }, byDay = new Map(), byModel = new Map(); let cost = 0, hasCost = false, turns = 0;
+  for (const event of events) {
+    const day = dayOf(event.date);
+    if (!day || day < first || day > today) continue;
+    const t = tokens(event.tokens), model = typeof event.model === 'string' ? event.model.slice(0, 200) : 'unknown';
+    if (!byDay.has(day)) byDay.set(day, { date: day, tokens: { input: 0, output: 0, cache: 0 }, turns: 0 });
+    if (!byModel.has(model)) byModel.set(model, { model, tokens: { input: 0, output: 0, cache: 0 } });
+    const bucket = byDay.get(day), modelBucket = byModel.get(model);
+    for (const key of Object.keys(total)) { total[key] += t[key]; bucket.tokens[key] += t[key]; modelBucket.tokens[key] += t[key]; }
+    const count = number(event.turns ?? 1); turns += count; bucket.turns += count;
+    if (typeof event.cost === 'number' && Number.isFinite(event.cost) && event.cost >= 0) { hasCost = true; cost += event.cost; bucket.costUsd = (bucket.costUsd || 0) + event.cost; }
+  }
+  return { id, source, limits, tokens: total, ...(hasCost ? { costUsd: cost } : {}), turns, byDay: [...byDay.values()].sort((a, b) => a.date.localeCompare(b.date)), byModel: [...byModel.values()], note: note || (turns ? '' : 'Chưa có dữ liệu trong khoảng này.') };
+}
+export function codexEvents(records) {
+  let previous = { input: 0, output: 0, cache: 0 };
+  const events = []; let latest = null;
+  for (const row of records) {
+    if (row.type !== 'event_msg' || row.payload?.type !== 'token_count') continue;
+    const info = row.payload.info;
+    if (row.payload.rate_limits && (!latest || String(row.timestamp) >= String(latest.timestamp))) latest = { timestamp: row.timestamp, value: row.payload.rate_limits };
+    if (!info?.total_token_usage) continue;
+    const current = tokens(info.total_token_usage), delta = Object.fromEntries(Object.keys(current).map(key => [key, Math.max(0, current[key] - previous[key])]));
+    previous = current;
+    if (Object.values(delta).some(Boolean)) events.push({ date: row.timestamp, tokens: delta });
+  }
+  return { events, latest };
+}
+export function rateLimits(value = {}) {
+  return ['primary', 'secondary'].flatMap(label => {
+    const item = value[label]; if (!item || typeof item.used_percent !== 'number' || !Number.isFinite(item.used_percent)) return [];
+    const reset = typeof item.resets_at === 'number' ? new Date(item.resets_at * 1000) : null;
+    return [{ label, usedPercent: Math.min(100, Math.max(0, item.used_percent)), resetsAt: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null, ...(typeof item.window_minutes === 'number' ? { windowMinutes: item.window_minutes } : {}) }];
+  });
+}
+export function claudeEvents(records) {
+  const events = new Map(); let sequence = 0;
+  for (const row of records) {
+    const message = row.message;
+    if (row.type !== 'assistant' || !message?.usage) continue;
+    // Streaming snapshots repeat the same message; count the latest once.
+    const key = message.id || row.uuid || `anonymous-${sequence++}`;
+    events.set(key, { date: row.timestamp, model: message.model, tokens: message.usage });
+  }
+  return [...events.values()];
+}
+export function geminiEvents(record) {
+  return (Array.isArray(record.messages) ? record.messages : []).filter(row => row.type === 'gemini' && row.tokens).map(row => ({ date: row.timestamp || record.lastUpdated, model: row.model, tokens: row.tokens }));
+}
+export function parseOpenCodeStats(text) {
+  const plain = text.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+  const metric = label => {
+    const match = plain.match(new RegExp(`(?:^|[\\s│┃])(?:${label})[ \\t:│┃]*\\$?([0-9][0-9,.]*)([kmb])?`, 'im'));
+    return match ? Number(match[1].replace(/,/g, '')) * ({ k: 1e3, m: 1e6, b: 1e9 }[match[2]?.toLowerCase()] || 1) : undefined;
+  };
+  const input = metric('Input(?: Tokens)?'), output = metric('Output(?: Tokens)?');
+  if (input === undefined && output === undefined) return null;
+  const cost = metric('Total Cost|Cost');
+  return { tokens: { input: input || 0, output: output || 0, cache: (metric('Cache Read(?: Tokens)?') || 0) + (metric('Cache Write(?: Tokens)?') || 0) }, ...(cost === undefined ? {} : { cost }) };
+}
+async function logs(root, accept) {
+  const result = []; let scanned = 0;
+  async function visit(relative = '', depth = 0) {
+    if (depth > 15 || scanned > 5000) return;
+    const dir = await confined(root, relative);
+    for (const entry of await fs.readdir(dir, { withFileTypes: true })) {
+      if (++scanned > 5000) return;
+      if (entry.isSymbolicLink()) continue;
+      const name = [relative, entry.name].filter(Boolean).join('/');
+      try {
+        if (entry.isDirectory()) await visit(name, depth + 1);
+        else if (entry.isFile() && accept(entry.name)) {
+          const { bytes } = await readRegular(await confined(root, name), 32 * 1024 * 1024);
+          if (!bytes) continue;
+          if (entry.name.endsWith('.jsonl')) result.push(bytes.toString('utf8').split('\n').flatMap(line => { try { return [JSON.parse(line)]; } catch { return []; } }));
+          else { try { result.push([JSON.parse(bytes.toString('utf8'))]); } catch {} }
+        }
+      } catch { /* Never return raw log text or credentials. */ }
+    }
+  }
+  try { await visit(); } catch {}
+  return result;
+}
+export async function localUsage({ home, range = '7d', now = new Date().toISOString() }) {
+  home = await projectRoot(home);
+  const read = async (relative, accept) => { try { return await logs(await confined(home, relative), accept); } catch { return []; } };
+  const codex = await read('.codex/sessions', name => /^rollout-.*\.jsonl$/.test(name));
+  let latest; const codexUsage = [];
+  for (const rows of codex) { const parsed = codexEvents(rows); codexUsage.push(...parsed.events); if (parsed.latest && (!latest || parsed.latest.timestamp > latest.timestamp)) latest = parsed.latest; }
+  const claude = await read('.claude/projects', name => name.endsWith('.jsonl'));
+  const gemini = await read('.gemini/tmp', name => /^session-.*\.json$/.test(name));
+  const opencode = await read('.local/share/opencode/storage/message', name => name.endsWith('.json'));
+  const cards = [
+    usageCard('codex', '~/.codex/sessions/**/rollout-*.jsonl', codexUsage, range, now, 'Local token_count events; limits are the newest local snapshot. UTC days.', rateLimits(latest?.value)),
+    usageCard('claude', '~/.claude/projects/**/*.jsonl', claudeEvents(claude.flat()), range, now, 'Giới hạn gói không đọc được từ máy, xem trên claude.ai. UTC days.'),
+    usageCard('gemini', '~/.gemini/tmp/**/session-*.json', gemini.flatMap(rows => rows.flatMap(geminiEvents)), range, now),
+    usageCard('opencode', '~/.local/share/opencode/storage/message/**/*.json', opencode.flat().filter(row => row.role === 'assistant' && row.tokens).map(row => ({ date: row.time?.created, model: row.modelID, tokens: row.tokens, cost: row.cost })), range, now, 'Local JSON session storage only; SQLite-only installations may have no data. UTC days.')
+  ];
+  if (!opencode.flat().some(row => row.role === 'assistant' && row.tokens)) {
+    try {
+      const run = promisify(execFile), opts = { timeout: 10000, maxBuffer: 1024 * 1024, encoding: 'utf8', cwd: home };
+      // Installed help determines whether a range is supported. Never label
+      // lifetime statistics as today's usage or invent daily samples.
+      const help = (await run('opencode', ['stats', '--help'], opts)).stdout;
+      if (/--days\b/.test(help)) {
+        const stats = parseOpenCodeStats((await run('opencode', ['stats', '--days', String({ today: 1, '7d': 7, '30d': 30 }[range])], opts)).stdout);
+        if (stats) cards[3] = { ...cards[3], source: `opencode stats --days ${{ today: 1, '7d': 7, '30d': 30 }[range]}`, tokens: stats.tokens, ...(stats.cost === undefined ? {} : { costUsd: stats.cost }), note: 'CLI aggregate for the requested day count; daily/model breakdown and turn count unavailable.' };
+      }
+    } catch { /* Missing CLI/data is represented by the card's note. */ }
+  }
+  return cards;
+}
+// These are the daemon's own root-owned records, not owner files. Read them in
+// the daemon, then return aggregate counters only; do not loosen their modes.
+export async function turboUsage(sessionsDir, range, now) {
+  const files = await logs(sessionsDir, name => name.endsWith('.jsonl')), grouped = new Map();
+  for (const rows of files) {
+    const meta = rows.find(row => row._meta);
+    if (!['claude', 'codex', 'gemini', 'opencode'].includes(meta?.agent)) continue;
+    if (!grouped.has(meta.agent)) grouped.set(meta.agent, []);
+    for (const row of rows) if (row.type === 'result') grouped.get(meta.agent).push({ date: row.ts, model: meta.model, tokens: row, cost: row.costUsd, turns: row.numTurns ?? 1 });
+  }
+  return [...grouped].map(([agent, events]) => usageCard(`turbo-android:${agent}`, 'turbo-android session JSONL', events, range, now, 'Daemon records only; overlaps vendor totals. UTC days.'));
+}

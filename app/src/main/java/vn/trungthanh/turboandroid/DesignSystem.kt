@@ -180,8 +180,21 @@ object Ic {
     const val GLOBE = "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z M3.6 9h16.8M3.6 15h16.8M12 3a14 14 0 0 1 0 18M12 3a14 14 0 0 0 0 18"
     const val SLIDERS = "M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M10 16v4"
     const val ARROW_UP = "M12 19V5M6 11l6-6 6 6"
+    const val ARROW_DOWN = "M12 5v14M6 13l6 6 6-6"
     const val PLAY = "M7 5l12 7-12 7V5z"
     const val USER = "M12 11a4 4 0 1 0 0-8 4 4 0 0 0 0 8z M5 20a7 7 0 0 1 14 0"
+
+    // v3 Daily Workbench Icons
+    const val CHART = "M4 20h16M7 16v-5M12 16V6M17 16v-8"
+    const val SAVE = "M5 4h11l3 3v13H5z M8 4v5h7V4M8 14h8v6H8z"
+    const val FILE_PLUS = "M6 3h8l4 4v14H6z M14 3v4h4M12 11v6M9 14h6"
+    const val IMAGE = "M4 5h16v14H4z M8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3z M20 15l-4-4-7 7"
+    const val CODE = "M8 8l-4 4 4 4M16 8l4 4-4 4M13.5 6l-3 12"
+    const val GIT_COMMIT = "M12 15a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M3 12h6M15 12h6"
+    const val UNDO = "M9 7L4 12l5 5M4 12h11a4 4 0 0 1 0 8h-3"
+    const val MINUS = "M5 12h14"
+    const val CPU = "M7 7h10v10H7z M9 3v4M15 3v4M9 17v4M15 17v4M3 9h4M3 15h4M17 9h4M17 15h4"
+    const val INFO = "M12 3a9 9 0 1 0 0 18 9 9 0 1 0 0-18z M12 11v5M12 8h.01"
 }
 
 @Composable

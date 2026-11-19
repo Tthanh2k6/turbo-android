@@ -1,12 +1,25 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { spawnAsThanh, stopProcess, THANH_HOME } from './adapters/base.mjs';
+import { spawnAsThanh, stopProcess, THANH_HOME, findBinaryInPath } from './adapters/base.mjs';
 import { createJobs } from './jobs.mjs';
 import { userFileOperation } from './user-files.mjs';
 import { AGENT_IDS, BUILTIN_ANDROID, validateServer, mergedServers, writeAdapterConfig, testMcpServer } from './mcp-registry.mjs';
 
 const PACKAGES = { claude: '@anthropic-ai/claude-code', codex: '@openai/codex', gemini: '@google/gemini-cli', opencode: 'opencode-ai' };
+// Global npm prefix of the binary that is first on the user's PATH, e.g. /usr/local for
+// /usr/local/bin/claude -> ../lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe.
+export function npmPrefixFor(id, lookup = findBinaryInPath, realpath = fs.realpathSync) {
+  try {
+    const bin = lookup(id);
+    if (!bin) return '';
+    const marker = `/lib/node_modules/${PACKAGES[id]}/`; // the device is Linux
+    const real = realpath(bin);
+    const at = real.indexOf(marker);
+    return at > 0 ? real.slice(0, at) : '';
+  } catch { return ''; }
+}
+
 const NAMES = { claude: 'Claude Code', codex: 'Codex', gemini: 'Gemini CLI', opencode: 'OpenCode' };
 // 'default' = let the CLI use its own configured model (no --model flag). Model ids change often;
 // the owner can type any id in the app, so only list names the CLI is known to accept.
@@ -224,7 +237,14 @@ export function createV2(ctx) {
         agentSettings[id] = { defaultModel: string(body.defaultModel, 'defaultModel', 200) };
         writeJson(agentPath, agentSettings); invalidateAgents(); return reply({ id, ...agentSettings[id] });
       }
-      if (method === 'POST' && ['install', 'update'].includes(action)) return reply(startJob(`${id}.${action}`, 'npm', ['install', '-g', `${PACKAGES[id]}@latest`], { root: true, cwd: '/' }), 202);
+      if (method === 'POST' && ['install', 'update'].includes(action)) {
+        // Update the copy the CLI actually runs from: the tablet had one install under /usr/local and
+        // another under /usr, and a plain `npm -g` only updated the one that is not first on PATH.
+        const args = ['install', '-g', `${PACKAGES[id]}@latest`];
+        const prefix = npmPrefixFor(id);
+        if (prefix) args.push('--prefix', prefix);
+        return reply(startJob(`${id}.${action}`, 'npm', args, { root: true, cwd: '/' }), 202);
+      }
       if (method === 'POST' && action === 'login') {
         const args = { claude: ['setup-token'], codex: ['login', '--device-auth'], gemini: [], opencode: ['auth', 'login'] }[id];
         return reply(startJob(`${id}.login`, id, args, { tty: true }), 202);
@@ -325,5 +345,6 @@ export function createV2(ctx) {
     return false;
   }
   return { handle, listSessions, checkDirectory, modelFor, adapterConfig, prepareSession, run, jobs,
+    get projectRoots() { return [...new Set([settings.defaultCwd, ...Object.entries(projects).filter(([, value]) => !value.hidden).map(([cwd]) => cwd), ...[...sessions.values()].map(s => s.cwd)])]; },
     get settings() { return settings; }, shutdown: jobs.shutdown };
 }

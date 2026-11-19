@@ -430,3 +430,11 @@ test('OpenCode watchdog and STOP abort external server turns, with no late compl
   await until(() => f.requests.filter(r => r.route.endsWith('/abort')).length === 2);
   assert.equal(f.events.filter(e => e.type === 'result').length, 0);
 });
+
+test('agent update targets the npm prefix of the binary first on PATH', async () => {
+  const { npmPrefixFor } = await import('../daemon/v2.mjs');
+  const real = '/usr/local/lib/node_modules/@anthropic-ai/claude-code/bin/claude.exe';
+  assert.equal(npmPrefixFor('claude', () => '/usr/local/bin/claude', () => real), '/usr/local');
+  assert.equal(npmPrefixFor('claude', () => null, () => real), '');
+  assert.equal(npmPrefixFor('claude', () => '/opt/x/claude', () => '/opt/x/claude'), '');
+});

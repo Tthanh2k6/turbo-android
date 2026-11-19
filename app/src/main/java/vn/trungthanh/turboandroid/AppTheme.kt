@@ -238,14 +238,25 @@ data class NavDestination(
     val icon: String,
 )
 
-val AppDestinations = listOf(
-    NavDestination("chat", "Trò chuyện", Ic.CHAT),
-    NavDestination("agents", "Agent", Ic.BOT),
-    NavDestination("mcp", "MCP", Ic.PLUG),
-    NavDestination("skills", "Skill", Ic.SPARKLES),
-    NavDestination("plugins", "Plugin", Ic.PUZZLE),
-    NavDestination("github", "GitHub", Ic.GIT_BRANCH),
-    NavDestination("settings", "Cài đặt", Ic.SETTINGS),
+val AppPrimaryDestinations = listOf(
+    NavDestination("chat", "Chat", Ic.CHAT),
+    NavDestination("files", "Tệp", Ic.FOLDER),
+    NavDestination("git", "Git", Ic.GIT_BRANCH),
+    NavDestination("terminal", "Terminal", Ic.TERMINAL),
+    NavDestination("usage", "Mức dùng", Ic.CHART),
+)
+
+val AppSettingsDestination = NavDestination("settings", "Cài đặt", Ic.SETTINGS)
+
+val AppDestinations = AppPrimaryDestinations + AppSettingsDestination
+
+private val SettingsScreenIds = setOf(
+    "settings",
+    "agents",
+    "mcp",
+    "skills",
+    "plugins",
+    "github",
 )
 
 @Composable
@@ -254,43 +265,63 @@ fun AppNavigationRail(
     healthOk: Boolean,
     runningCount: Int,
     onNavigate: (String) -> Unit,
+    onOpenCommandPalette: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val compact = AppThemeState.settings.compactDensity
-    val railWidth = if (compact) 74.dp else 82.dp
+    val railWidth = if (compact) 78.dp else 86.dp
 
     Column(
         modifier = modifier
             .width(railWidth)
             .fillMaxHeight()
             .background(PanelBg)
-            .padding(vertical = 12.dp, horizontal = 6.dp),
+            .padding(vertical = 10.dp, horizontal = 4.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Logo / Brand Mark
-        Box(
-            modifier = Modifier
-                .size(40.dp)
-                .clip(RoundedCornerShape(12.dp))
-                .background(ClaudeAmber.copy(alpha = 0.16f))
-                .border(1.dp, ClaudeAmber.copy(alpha = 0.4f), RoundedCornerShape(12.dp))
-                .clickable { onNavigate("chat") },
-            contentAlignment = Alignment.Center,
+        // Logo / Brand Mark + Command Palette Quick Trigger
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
         ) {
-            LineIcon(Ic.TERMINAL, ClaudeAmber, size = 20.dp, stroke = 2.dp)
             Box(
                 modifier = Modifier
-                    .align(Alignment.BottomEnd)
-                    .padding(3.dp)
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(if (healthOk) StatusGreen else DangerRed),
-            )
+                    .size(38.dp)
+                    .clip(RoundedCornerShape(11.dp))
+                    .background(ClaudeAmber.copy(alpha = 0.16f))
+                    .border(1.dp, ClaudeAmber.copy(alpha = 0.4f), RoundedCornerShape(11.dp))
+                    .clickable { onNavigate("chat") },
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIcon(Ic.TERMINAL, ClaudeAmber, size = 19.dp, stroke = 2.dp)
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(3.dp)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (healthOk) StatusGreen else DangerRed),
+                )
+            }
+            if (onOpenCommandPalette != null) {
+                Spacer(Modifier.width(4.dp))
+                Box(
+                    modifier = Modifier
+                        .size(30.dp)
+                        .clip(RoundedCornerShape(9.dp))
+                        .background(CardSurface)
+                        .border(1.dp, Hairline, RoundedCornerShape(9.dp))
+                        .clickable(onClick = onOpenCommandPalette),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp, stroke = 1.9.dp)
+                }
+            }
         }
 
-        Spacer(Modifier.height(14.dp))
-        HDivider()
         Spacer(Modifier.height(10.dp))
+        HDivider()
+        Spacer(Modifier.height(8.dp))
 
         Column(
             modifier = Modifier
@@ -299,51 +330,82 @@ fun AppNavigationRail(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
         ) {
-            AppDestinations.forEach { dest ->
+            AppPrimaryDestinations.forEach { dest ->
                 val selected = currentScreen == dest.id
-                val tint = if (selected) ClaudeAmber else TextSecondary
-                val bg = if (selected) ClaudeAmber.copy(alpha = 0.15f) else Color.Transparent
-                val border = if (selected) ClaudeAmber.copy(alpha = 0.42f) else Color.Transparent
-
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(12.dp))
-                        .background(bg)
-                        .border(1.dp, border, RoundedCornerShape(12.dp))
-                        .clickable { onNavigate(dest.id) }
-                        .padding(vertical = if (compact) 7.dp else 9.dp, horizontal = 4.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    Box {
-                        LineIcon(
-                            d = dest.icon,
-                            color = tint,
-                            size = 20.dp,
-                            stroke = if (selected) 2.1.dp else 1.75.dp,
-                        )
-                        if (dest.id == "chat" && runningCount > 0) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(StatusGreen),
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = dest.label,
-                        color = if (selected) TextPrimary else TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
+                RailNavItem(
+                    dest = dest,
+                    selected = selected,
+                    compact = compact,
+                    showRunningBadge = dest.id == "chat" && runningCount > 0,
+                    onClick = { onNavigate(dest.id) },
+                )
             }
         }
+
+        Spacer(Modifier.height(6.dp))
+        HDivider()
+        Spacer(Modifier.height(6.dp))
+
+        val settingsSelected = currentScreen in SettingsScreenIds
+        RailNavItem(
+            dest = AppSettingsDestination,
+            selected = settingsSelected,
+            compact = compact,
+            showRunningBadge = false,
+            onClick = { onNavigate(AppSettingsDestination.id) },
+        )
+    }
+}
+
+@Composable
+private fun RailNavItem(
+    dest: NavDestination,
+    selected: Boolean,
+    compact: Boolean,
+    showRunningBadge: Boolean,
+    onClick: () -> Unit,
+) {
+    val tint = if (selected) ClaudeAmber else TextSecondary
+    val bg = if (selected) ClaudeAmber.copy(alpha = 0.15f) else Color.Transparent
+    val border = if (selected) ClaudeAmber.copy(alpha = 0.42f) else Color.Transparent
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(11.dp))
+            .background(bg)
+            .border(1.dp, border, RoundedCornerShape(11.dp))
+            .clickable(onClick = onClick)
+            .padding(vertical = if (compact) 6.dp else 8.dp, horizontal = 2.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Box {
+            LineIcon(
+                d = dest.icon,
+                color = tint,
+                size = 19.dp,
+                stroke = if (selected) 2.1.dp else 1.75.dp,
+            )
+            if (showRunningBadge) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(StatusGreen),
+                )
+            }
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = dest.label,
+            color = if (selected) TextPrimary else TextMuted,
+            fontSize = if (compact) 10.sp else 10.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Clip,
+        )
     }
 }
 
@@ -352,6 +414,7 @@ fun AppCompactNavigationBar(
     currentScreen: String,
     runningCount: Int,
     onNavigate: (String) -> Unit,
+    onOpenCommandPalette: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     Row(
@@ -363,8 +426,25 @@ fun AppCompactNavigationBar(
         horizontalArrangement = Arrangement.spacedBy(4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (onOpenCommandPalette != null) {
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(CardSurface)
+                    .border(1.dp, Hairline, RoundedCornerShape(10.dp))
+                    .clickable(onClick = onOpenCommandPalette)
+                    .padding(horizontal = 9.dp, vertical = 7.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp, stroke = 1.9.dp)
+            }
+        }
         AppDestinations.forEach { dest ->
-            val selected = currentScreen == dest.id
+            val selected = if (dest.id == "settings") {
+                currentScreen in SettingsScreenIds
+            } else {
+                currentScreen == dest.id
+            }
             val tint = if (selected) ClaudeAmber else TextSecondary
             val bg = if (selected) ClaudeAmber.copy(alpha = 0.15f) else Color.Transparent
             val border = if (selected) ClaudeAmber.copy(alpha = 0.42f) else Color.Transparent
@@ -391,6 +471,7 @@ fun AppCompactNavigationBar(
                     fontSize = 12.sp,
                     fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
                     maxLines = 1,
+                    softWrap = false,
                 )
                 if (dest.id == "chat" && runningCount > 0) {
                     Spacer(Modifier.width(5.dp))
