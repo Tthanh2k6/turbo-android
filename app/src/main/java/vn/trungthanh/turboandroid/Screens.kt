@@ -135,7 +135,7 @@ fun ChatWorkspaceScreen(
     var showDrawer by rememberSaveable { mutableStateOf(false) }
     var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
-    var thumbMinimized by rememberSaveable { mutableStateOf(false) }
+    var thumbMinimized by rememberSaveable { mutableStateOf(true) } // thu nhỏ mặc định để chat dùng hết bề ngang
 
     // v4: Attachments state
     val pendingAttachments = remember { mutableStateListOf<PendingAttachment>() }
@@ -362,7 +362,7 @@ fun ChatWorkspaceScreen(
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
                                 start = 20.dp,
-                                end = if (isWideTablet && !thumbMinimized) 156.dp else 20.dp,
+                                end = if (isWideTablet && !thumbMinimized) 290.dp else 20.dp,
                                 top = 16.dp,
                                 bottom = 96.dp,
                             ),
@@ -1149,13 +1149,15 @@ private fun UserBubble(
         item.attachments.ifEmpty { extractFallbackAttachmentsFromText(item.text) }
     }
 
+    BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+    val userMax = maxWidth * 0.85f
     Row(
         modifier = Modifier.fillMaxWidth(),
         horizontalArrangement = Arrangement.End,
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 520.dp)
+                .widthIn(max = userMax)
                 .surfaceCard(
                     radius = CardRadius,
                     bg = ClaudeAmber.copy(alpha = 0.16f),
@@ -1203,6 +1205,7 @@ private fun UserBubble(
             }
         }
     }
+    }
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -1219,13 +1222,12 @@ private fun AssistantBubble(
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 640.dp)
-                .surfaceCard(radius = CardRadius, bg = CardSurface)
+                .fillMaxWidth()
                 .combinedClickable(
                     onClick = {},
                     onLongClick = onLongPress,
                 )
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(horizontal = 4.dp, vertical = 6.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 StatusDot(
@@ -1275,7 +1277,7 @@ private fun ToolStepRow(item: TimelineItem.ToolStep) {
 
     Column(
         modifier = Modifier
-            .widthIn(max = 640.dp)
+            .fillMaxWidth()
             .surfaceCard(
                 radius = CardRadius,
                 bg = CardSurface,
@@ -1512,7 +1514,7 @@ private fun TurnResultRow(item: TimelineItem.TurnResult) {
 private fun ErrorNoticeRow(item: TimelineItem.ErrorNotice) {
     Row(
         modifier = Modifier
-            .widthIn(max = 620.dp)
+            .fillMaxWidth()
             .surfaceCard(
                 radius = CardRadius,
                 bg = DangerRed.copy(alpha = 0.12f),
