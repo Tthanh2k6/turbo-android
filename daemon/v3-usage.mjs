@@ -45,7 +45,18 @@ export function rateLimits(value = {}) {
   return ['primary', 'secondary'].flatMap(label => {
     const item = value[label]; if (!item || typeof item.used_percent !== 'number' || !Number.isFinite(item.used_percent)) return [];
     const reset = typeof item.resets_at === 'number' ? new Date(item.resets_at * 1000) : null;
-    return [{ label, usedPercent: Math.min(100, Math.max(0, item.used_percent)), resetsAt: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null, ...(typeof item.window_minutes === 'number' ? { windowMinutes: item.window_minutes } : {}) }];
+    const named = { 300: '5 giờ', 10080: '7 ngày' }[item.window_minutes];
+    return [{ label: named || label, usedPercent: Math.min(100, Math.max(0, item.used_percent)), resetsAt: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null, ...(typeof item.window_minutes === 'number' ? { windowMinutes: item.window_minutes } : {}) }];
+  });
+}
+const CLAUDE_WINDOW_LABELS = { five_hour: '5 giờ', seven_day: '7 ngày', seven_day_opus: '7 ngày (Opus)', seven_day_sonnet: '7 ngày (Sonnet)', seven_day_overage_included: '7 ngày (gồm phần vượt)' };
+// rate_limit_info.unifiedWindows from Claude Code's stream-json -> the same shape as Codex limits.
+export function claudeLimitsFrom(info = {}) {
+  const windows = info.unifiedWindows && typeof info.unifiedWindows === 'object' ? info.unifiedWindows : {};
+  return Object.entries(windows).flatMap(([key, w]) => {
+    if (!w || typeof w.utilization !== 'number' || !Number.isFinite(w.utilization)) return [];
+    const reset = typeof w.resetsAt === 'number' ? new Date(w.resetsAt * 1000) : null;
+    return [{ label: CLAUDE_WINDOW_LABELS[key] || key, usedPercent: Math.min(100, Math.max(0, Math.round(w.utilization * 1000) / 10)), resetsAt: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null, ...(w.status ? { status: w.status } : {}) }];
   });
 }
 export function claudeEvents(records) {

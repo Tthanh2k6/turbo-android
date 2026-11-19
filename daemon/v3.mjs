@@ -4,7 +4,8 @@ import { spawnAsThanh, stopProcess, THANH_HOME } from './adapters/base.mjs';
 import { operation } from './v3-worker.mjs';
 import { fail, relativePath } from './v3-files.mjs';
 import { createTerminals, terminalSize } from './terminals.mjs';
-import { turboUsage } from './v3-usage.mjs';
+import { turboUsage, claudeLimitsFrom } from './v3-usage.mjs';
+import fs from 'node:fs';
 
 const worker = fileURLToPath(new URL('./v3-worker.mjs', import.meta.url));
 function bool(value, fallback = false) {
@@ -131,13 +132,48 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
         return reply(action === 'input' ? terminals.input(id, body.data) : terminals.resize(id, body.cols, body.rows));
       }
     }
+    const limitsFile = path.join(path.dirname(sessionsDir), 'claude-limits.json');
+    const readClaudeLimits = () => { try { return JSON.parse(fs.readFileSync(limitsFile, 'utf8')); } catch { return null; } };
+    if (route === '/api/usage/claude/refresh' && method === 'POST') {
+      // Owner-triggered: one tiny Haiku turn, only to read the rate_limit_event Claude Code
+      // prints. It spends a little of the subscription, so it never runs on its own.
+      const snapshot = await new Promise(resolve => {
+        const child = spawnAsThanh('claude', ['-p', 'Reply with: ok', '--model', 'haiku', '--max-turns', '1', '--output-format', 'stream-json', '--verbose'], { id: 'claude-limits', cwd: home }, '', options.managementSpawn, { HOME: home });
+        const holder = { proc: child, stopTimer: null }; pending.add(holder);
+        let buf = '', found = null;
+        const timer = setTimeout(() => stopProcess(holder), 90000);
+        child.stdin?.end();
+        child.stdout?.on('data', chunk => {
+          buf += chunk; let i;
+          while ((i = buf.indexOf('\n')) >= 0) {
+            const line = buf.slice(0, i); buf = buf.slice(i + 1);
+            try { const o = JSON.parse(line); if (o.type === 'rate_limit_event' && o.rate_limit_info) found = o.rate_limit_info; } catch {}
+          }
+        });
+        child.on('close', () => { clearTimeout(timer); pending.delete(holder); resolve(found); });
+        child.on('error', () => { clearTimeout(timer); pending.delete(holder); resolve(null); });
+      });
+      if (!snapshot) throw fail('Claude Code did not report its limits', 502);
+      const record = { capturedAt: new Date().toISOString(), info: snapshot };
+      try { fs.writeFileSync(limitsFile, JSON.stringify(record), { mode: 0o600 }); } catch {}
+      cache.clear();
+      return reply({ capturedAt: record.capturedAt, limits: claudeLimitsFrom(snapshot) });
+    }
     if (route === '/api/usage' && method === 'GET') {
       const range = query.range || '7d';
       if (!['today', '7d', '30d'].includes(range)) throw fail('Invalid usage range');
       let entry = cache.get(range);
       if (!entry || entry.expires <= Date.now()) {
         const generatedAt = new Date().toISOString();
-        const promise = Promise.all([call({ kind: 'usage', home, range, now: generatedAt }), turboUsage(sessionsDir, range, generatedAt)]).then(([agents, own]) => ({ generatedAt, agents: [...agents, ...own] }));
+        const promise = Promise.all([call({ kind: 'usage', home, range, now: generatedAt }), turboUsage(sessionsDir, range, generatedAt)]).then(([agents, own]) => {
+          const snap = readClaudeLimits();
+          if (snap?.info) for (const card of agents) if (card.id === 'claude') {
+            card.limits = claudeLimitsFrom(snap.info);
+            card.limitsCapturedAt = snap.capturedAt;
+            card.note = `Hạn mức gói lấy từ rate_limit_event của Claude Code lúc ${snap.capturedAt}. Token: ~/.claude/projects. UTC days.`;
+          }
+          return { generatedAt, agents: [...agents, ...own] };
+        });
         entry = { promise, expires: Date.now() + 60000 }; cache.set(range, entry);
         promise.catch(() => { if (cache.get(range) === entry) cache.delete(range); });
       }

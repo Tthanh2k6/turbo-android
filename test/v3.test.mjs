@@ -347,3 +347,17 @@ test('creating a file in a missing sub-folder creates the parents inside the pro
   await assert.rejects(fileOperation({ action: 'create', root, path: '../escape.md', type: 'file' }));
 });
 
+
+test('Claude rate_limit_event windows become usage limits with percent and reset time', async () => {
+  const { claudeLimitsFrom } = await import('../daemon/v3-usage.mjs');
+  const { mapClaudeStreamLine } = await import('../daemon/adapters/claude.mjs');
+  const info = { status: 'allowed', unifiedWindows: { five_hour: { utilization: 0.28, resetsAt: 1795058400, status: 'allowed' }, seven_day: { utilization: 0.65, resetsAt: 1795179600, status: 'allowed' }, bogus: { utilization: 'x' } } };
+  const limits = claudeLimitsFrom(info);
+  assert.deepEqual(limits.map(l => [l.label, l.usedPercent]), [['5 giờ', 28], ['7 ngày', 65]]);
+  assert.equal(limits[0].resetsAt, new Date(1795058400 * 1000).toISOString());
+  const mapped = mapClaudeStreamLine(JSON.stringify({ type: 'rate_limit_event', rate_limit_info: info, session_id: 's1' }));
+  assert.equal(mapped.events[0].type, 'rate_limit');
+  const result = mapClaudeStreamLine(JSON.stringify({ type: 'result', usage: { input_tokens: 2, cache_read_input_tokens: 100, cache_creation_input_tokens: 50, output_tokens: 4 }, modelUsage: { m: { contextWindow: 1000000 } } }));
+  assert.equal(result.events[0].contextTokens, 156);
+  assert.equal(result.events[0].contextWindow, 1000000);
+});

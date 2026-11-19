@@ -79,6 +79,8 @@ fun UsageScreen(
     var errorNotice by remember { mutableStateOf<String?>(null) }
     var customPortInput by rememberSaveable { mutableStateOf("5173") }
 
+    var probingClaude by remember { mutableStateOf(false) }
+
     fun loadUsageData(range: String = selectedRange) {
         loading = true
         errorNotice = null
@@ -195,6 +197,31 @@ fun UsageScreen(
             }
 
             Spacer(Modifier.width(8.dp))
+
+            // Đo hạn mức Claude: chạy 1 lượt Haiku rất ngắn để Claude Code tự báo % gói (5 giờ / 7 ngày).
+            Row(
+                modifier = Modifier
+                    .height(32.dp)
+                    .surfaceCard(radius = 8.dp, bg = CardSurface)
+                    .clickable(enabled = !loading && !probingClaude) {
+                        probingClaude = true
+                        scope.launch {
+                            val r = withContext(Dispatchers.IO) { DaemonApi.refreshClaudeLimits(daemonUrl, daemonToken) }
+                            probingClaude = false
+                            r.onFailure { errorNotice = "Không đo được hạn mức Claude: ${it.message}" }
+                            loadUsageData(selectedRange)
+                        }
+                    }
+                    .padding(horizontal = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (probingClaude) SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
+                else LineIcon(Ic.REFRESH, ClaudeAmber, size = 14.dp)
+                Spacer(Modifier.width(5.dp))
+                Text(text = "Đo hạn mức Claude", color = TextPrimary, fontSize = 12.sp, fontWeight = FontWeight.SemiBold)
+            }
+
+            Spacer(Modifier.width(6.dp))
 
             // Nút Làm mới
             Row(

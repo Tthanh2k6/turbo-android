@@ -1355,6 +1355,8 @@ class MainActivity : ComponentActivity() {
                 val numTurns = json.optInt("numTurns", 1)
                 val inputTokens = json.optInt("inputTokens", 0)
                 val outputTokens = json.optInt("outputTokens", 0)
+                val contextTokens = json.optLong("contextTokens", 0L)
+                val contextWindow = json.optLong("contextWindow", 0L)
 
                 sessionState = "idle"
                 sessionStatusDetail = ""
@@ -1370,6 +1372,8 @@ class MainActivity : ComponentActivity() {
                     numTurns = numTurns,
                     inputTokens = inputTokens,
                     outputTokens = outputTokens,
+                    contextTokens = contextTokens,
+                    contextWindow = contextWindow,
                 )
                 refreshScreenThumbnail(fullRes = false)
             }

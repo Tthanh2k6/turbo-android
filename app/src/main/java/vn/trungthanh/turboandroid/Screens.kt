@@ -1013,7 +1013,8 @@ private fun TurnResultRow(item: TimelineItem.TurnResult) {
         StatusDot(StatusGreen, size = 6.dp)
         Spacer(Modifier.width(7.dp))
         Text(
-            text = "Hoàn tất lượt · $sec · ${item.numTurns} bước · ${item.inputTokens}→${item.outputTokens} tok · $cost",
+            text = "Hoàn tất lượt · $sec · ${item.numTurns} bước · ${item.inputTokens}→${item.outputTokens} tok · $cost" +
+                (if (item.contextWindow > 0) " · ngữ cảnh ${compactTokens(item.contextTokens)}/${compactTokens(item.contextWindow)} (${(item.contextTokens * 100 / item.contextWindow)}%)" else ""),
             color = TextMuted,
             fontSize = 11.sp,
             fontFamily = FontFamily.Monospace,
@@ -1591,4 +1592,12 @@ fun ApprovalBottomSheet(
             }
         }
     }
+}
+
+
+/** 24_310 -> "24k", 1_000_000 -> "1M" for the context meter. */
+internal fun compactTokens(n: Long): String = when {
+    n >= 1_000_000 -> (if (n % 1_000_000 == 0L) "${n / 1_000_000}" else String.format("%.1f", n / 1_000_000.0)) + "M"
+    n >= 1_000 -> "${n / 1_000}k"
+    else -> n.toString()
 }

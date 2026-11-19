@@ -1,6 +1,14 @@
 import readline from 'node:readline';
 import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
+// Context in use after this turn (prompt incl. cache) and the model's window, like CloudCLI's meter.
+function contextOf(obj) {
+  const u = obj.usage || {};
+  const used = Number(u.input_tokens || 0) + Number(u.cache_read_input_tokens || 0) + Number(u.cache_creation_input_tokens || 0) + Number(u.output_tokens || 0);
+  const windows = Object.values(obj.modelUsage || {}).map(m => Number(m?.contextWindow || 0)).filter(n => n > 0);
+  return used > 0 && windows.length ? { contextTokens: used, contextWindow: Math.max(...windows) } : {};
+}
+
 export function extractToolResultInfo(block) {
   const toolUseId = String(block.tool_use_id || block.toolUseId || '');
   const ok = !block.is_error;
@@ -84,6 +92,15 @@ export function mapClaudeStreamLine(lineOrObj) {
       return { events, claudeSessionId };
     }
 
+    case 'rate_limit_event': {
+      // Claude Code reports the subscription windows (five_hour, seven_day...) with
+      // utilization 0..1 in its own stream; keep the snapshot for the usage page.
+      if (obj.rate_limit_info && typeof obj.rate_limit_info === 'object') {
+        events.push({ type: 'rate_limit', info: obj.rate_limit_info });
+      }
+      return { events, claudeSessionId };
+    }
+
     case 'stream_event': {
       const inner = obj.event || obj;
       const delta = inner.delta || obj.delta;
@@ -151,7 +168,8 @@ export function mapClaudeStreamLine(lineOrObj) {
         durationMs: Number(obj.duration_ms ?? obj.durationMs ?? 0),
         numTurns: Number(obj.num_turns ?? obj.numTurns ?? 1),
         inputTokens: Number(usage.input_tokens ?? obj.inputTokens ?? 0),
-        outputTokens: Number(usage.output_tokens ?? obj.outputTokens ?? 0)
+        outputTokens: Number(usage.output_tokens ?? obj.outputTokens ?? 0),
+        ...contextOf(obj)
       });
       if (obj.is_error) {
         const errMsg =

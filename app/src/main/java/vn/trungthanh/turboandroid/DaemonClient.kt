@@ -381,6 +381,8 @@ sealed class TimelineItem {
         val numTurns: Int,
         val inputTokens: Int,
         val outputTokens: Int,
+        val contextTokens: Long = 0L,
+        val contextWindow: Long = 0L,
     ) : TimelineItem()
 
     data class ErrorNotice(
@@ -2714,6 +2716,10 @@ object DaemonApi {
         }
         return emptyList()
     }
+
+    /** Runs one tiny Haiku turn on the device to read Claude Code's own rate_limit_event. */
+    fun refreshClaudeLimits(baseUrl: String, token: String): Result<Unit> =
+        requestJson(baseUrl, "/api/usage/claude/refresh", token, method = "POST", bodyObj = JSONObject()).map { }
 
     fun fetchUsage(
         baseUrl: String,

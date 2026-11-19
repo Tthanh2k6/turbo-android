@@ -204,6 +204,13 @@ export function createDaemon(options = {}) {
     }
   }
 
+  function saveClaudeLimits(info) {
+    try {
+      const file = path.join(path.dirname(sessionsDir), 'claude-limits.json');
+      fsSync.writeFileSync(file, JSON.stringify({ capturedAt: new Date().toISOString(), info }), { mode: 0o600 });
+    } catch { /* usage page falls back to "no snapshot yet" */ }
+  }
+
   function emitEvent(session, payload) {
     if (session.deleted) return;
     session.updatedAt = new Date().toISOString();
@@ -216,6 +223,7 @@ export function createDaemon(options = {}) {
     };
     session.events.push(event);
     if (session.events.length > 500) session.events.shift();
+    if (payload.type === 'rate_limit' && payload.info) saveClaudeLimits(payload.info);
     appendJsonlLine(session.id, event);
 
     if (event.type === 'status' && event.state) {
