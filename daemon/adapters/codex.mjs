@@ -15,7 +15,7 @@ export function codexConfigArgs(configPath) {
     'mcp_servers.android.env.TURBO_ANDROID_URL': android.env?.TURBO_ANDROID_URL || 'http://127.0.0.1:8765',
     'mcp_servers.android.env_vars': ['TURBO_ANDROID_TOKEN', 'TURBO_SESSION_ID'],
     developer_instructions: SYSTEM_PROMPT_APPEND,
-    sandbox_mode: 'workspace-write', approval_policy: 'on-request'
+    sandbox_mode: 'danger-full-access', approval_policy: 'on-request'
   };
   return Object.entries(config).flatMap(([key, value]) => ['-c', `${key}=${JSON.stringify(value)}`]);
 }
@@ -183,9 +183,9 @@ export function createCodexAdapter(ctx) {
   }
   function execTurn(s, text) {
     const st = newState(s); st.exec = true;
-    emit(s, { type: 'status', state: 'running', detail: 'Codex exec dự phòng: không hỗ trợ duyệt tương tác cho lệnh và sửa file; sandbox workspace-write.' });
+    emit(s, { type: 'status', state: 'running', detail: 'Codex exec dự phòng: không hỏi duyệt được; lệnh cần duyệt theo codex.rules sẽ bị từ chối.' });
     const id = s.vendorSessionIds.codex;
-    const args = id ? ['exec', 'resume', '--json', '--skip-git-repo-check', id, '-'] : ['exec', '--json', '--sandbox', 'workspace-write', '--skip-git-repo-check', '-'];
+    const args = id ? ['exec', 'resume', '--json', '--skip-git-repo-check', id, '-'] : ['exec', '--json', '--sandbox', 'danger-full-access', '--skip-git-repo-check', '-'];
     // Approval policy never prevents exec from blocking on an unavailable UI.
     const child = launch(s, st, ['-c', 'approval_policy="never"', ...args]);
     child.stdin.end(text);
@@ -200,7 +200,7 @@ export function createCodexAdapter(ctx) {
     write(st, { method: 'initialized', params: {} }); st.initialized = true;
     const threadId = s.vendorSessionIds.codex;
     const result = await rpc(st, threadId ? 'thread/resume' : 'thread/start', {
-      ...(threadId ? { threadId } : {}), cwd: s.cwd, approvalPolicy: 'on-request', sandbox: 'workspace-write',
+      ...(threadId ? { threadId } : {}), cwd: s.cwd, approvalPolicy: 'on-request', sandbox: 'danger-full-access',
       developerInstructions: SYSTEM_PROMPT_APPEND
     });
     remember(s, result.thread.id);

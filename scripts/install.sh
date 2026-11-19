@@ -22,6 +22,7 @@ cp "$SRC_DIR/daemon/adapters/"*.mjs "$DEST_OPT/daemon/adapters/"
 cp "$SRC_DIR/daemon/android-tools.mjs" "$DEST_OPT/daemon/android-tools.mjs"
 cp "$SRC_DIR/daemon/audit-log.mjs" "$DEST_OPT/daemon/audit-log.mjs"
 cp "$SRC_DIR/daemon/deny-zones.mjs" "$DEST_OPT/daemon/deny-zones.mjs"
+cp "$SRC_DIR/daemon/codex.rules" "$DEST_OPT/daemon/codex.rules"
 cp "$SRC_DIR/daemon/screen.py" "$DEST_OPT/daemon/screen.py"
 cp "$SRC_DIR/mcp/android-mcp.mjs" "$DEST_OPT/mcp/android-mcp.mjs"
 
@@ -51,6 +52,16 @@ TOKEN=$(tr -d ' \r\n' < "$TOKEN_FILE")
 export -p | grep -v -E '^export (_|PWD|OLDPWD|SHLVL)=' > "$DEST_ETC/android.env"
 chmod 755 "$DEST_ETC"
 chmod 644 "$DEST_ETC/android.env"
+
+# Codex: its bubblewrap sandbox cannot run in this chroot, so commands are gated by an exec policy instead.
+# The rules dir is root-owned so the agent (user thanh) cannot edit or delete it.
+CODEX_DIR="$CHROOT/home/thanh/.codex"
+mkdir -p "$CODEX_DIR/rules"
+chown 10297:10297 "$CODEX_DIR" 2>/dev/null || true
+cp "$SRC_DIR/daemon/codex.rules" "$CODEX_DIR/rules/turbo-android.rules"
+chown 0:0 "$CODEX_DIR/rules" "$CODEX_DIR/rules/turbo-android.rules"
+chmod 755 "$CODEX_DIR/rules"
+chmod 644 "$CODEX_DIR/rules/turbo-android.rules"
 
 MCP_JSON="$DEST_OPT/mcp.json"
 cat > "$MCP_JSON" <<EOF

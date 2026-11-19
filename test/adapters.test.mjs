@@ -50,7 +50,7 @@ async function fixture(t, loggedIn = true) {
     const init = child.sent.find(x=>x.method==='initialize'); assert.ok(init);
     child.receive({id:init.id,result:{}}); await tick();
     const thread = child.sent.find(x=>x.method===(resume?'thread/resume':'thread/start')); assert.ok(thread);
-    assert.equal(thread.params.sandbox,'workspace-write');
+    assert.equal(thread.params.sandbox,'danger-full-access');
     if(resume)assert.equal(thread.params.threadId,'thread-123');
     child.receive({id:thread.id,result:{thread:{id:'thread-123'}}}); await tick();
     const turn=child.sent.find(x=>x.method==='turn/start'); assert.ok(turn);
@@ -120,7 +120,7 @@ test('unsupported app-server falls back to JSONL exec, closes stdin, resumes thr
   const f=await fixture(t); await f.send('hi'); const first=f.children[0];
   first.stderr.write("error: unrecognized subcommand 'app-server'");first.close(2);await tick();
   const c=f.children[1]; assert.ok(c.args.includes('exec'));assert.ok(c.args.includes('--sandbox')); assert.equal(c.stdin.writableEnded,true);
-  assert.ok(f.s.events.some(e=>e.type==='status' && e.detail.includes('không hỗ trợ duyệt tương tác')));
+  assert.ok(f.s.events.some(e=>e.type==='status' && e.detail.includes('không hỏi duyệt được')));
   c.receive({type:'thread.started',thread_id:'thread-123'});
   c.receive({type:'item.started',item:{type:'command_execution',id:'exec-command',command:'ls'}});
   c.receive({type:'item.completed',item:{type:'command_execution',id:'exec-command',command:'ls',exit_code:0,aggregated_output:'hello'}});
