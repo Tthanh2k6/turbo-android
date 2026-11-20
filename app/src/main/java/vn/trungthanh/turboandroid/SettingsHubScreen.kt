@@ -56,7 +56,7 @@ val SettingsHubSections = listOf(
     SettingsHubSection("plugins", "Plugin", "Tiện ích mở rộng & Marketplace", Ic.PUZZLE, "workspace"),
     SettingsHubSection("github", "GitHub", "Tài khoản gh CLI & định danh Git", Ic.GIT_BRANCH, "workspace"),
     SettingsHubSection("appearance", "Giao diện", "Chế độ nền, màu nhấn, cỡ chữ", Ic.SLIDERS, "system"),
-    SettingsHubSection("safety", "An toàn", "5 chế độ phê duyệt & quy tắc cứng", Ic.SHIELD_ALERT, "system"),
+    SettingsHubSection("safety", "An toàn", "5 chế độ phê duyệt & nhật ký băm", Ic.SHIELD_ALERT, "system"),
     SettingsHubSection("browser", "Trình duyệt", "Cầu nối Chrome / Brave CDP", Ic.GLOBE, "system"),
     SettingsHubSection("notifications", "Thông báo", "Báo hoàn tất & nút DỪNG nổi", Ic.PHONE, "system"),
     SettingsHubSection("connection", "Kết nối", "Địa chỉ Daemon HTTP & Token", Ic.KEY, "system"),
@@ -477,6 +477,8 @@ private fun SettingsHubDetailPane(
         "mcp" -> McpScreen(
             daemonUrl = daemonUrl,
             daemonToken = daemonToken,
+            daemonSettings = daemonSettings,
+            onUpdateDaemonSettings = onUpdateDaemonSettings,
         )
 
         "skills" -> SkillsScreen(

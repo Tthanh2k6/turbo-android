@@ -537,6 +537,48 @@ data class ScheduleRunNowResult(
     val message: String = "",
 )
 
+// ───────────────────────────── GĐ3 & GĐ4 Data Models (Browser CDP Bridge & Audit Hash-Chain) ─────────────────────────────
+
+data class BrowserTargetInfo(
+    val pid: Int? = null,
+    val pkg: String = "",
+    val socket: String = "",
+)
+
+data class BrowserBridgeStatus(
+    val enabled: Boolean = false,
+    val running: Boolean = false,
+    val port: Int = 9333,
+    val selectedSocket: String? = null,
+    val browsers: List<BrowserTargetInfo> = emptyList(),
+    val mcpServerName: String = "turbo-browser",
+    val lastError: String? = null,
+)
+
+data class AuditEntry(
+    val seq: Int,
+    val ts: String,
+    val type: String,
+    val session: String = "",
+    val tool: String = "",
+    val decision: String = "",
+    val by: String = "",
+    val summary: String = "",
+    val hash: String = "",
+)
+
+data class AuditReport(
+    val valid: Boolean,
+    val count: Int,
+    val headSeq: Int,
+    val headHash: String,
+    val brokenAtSeq: Int? = null,
+    val entries: List<AuditEntry> = emptyList(),
+    val tamperDetected: Boolean = false,
+    val tamperReason: String = "",
+    val savedHeadSeq: Int = 0,
+)
+
 sealed class TimelineItem {
     abstract val id: String
     abstract val seq: Int
@@ -628,6 +670,8 @@ object DaemonConfig {
     private const val KEY_SELECTED_AGENT = "selected_agent"
     private const val KEY_SELECTED_PROJECT = "selected_project_path"
     private const val KEY_NOTIFY_ON_DONE = "notify_on_done"
+    private const val KEY_LAST_AUDIT_HEAD_SEQ = "lastAuditHeadSeq"
+    private const val KEY_LAST_AUDIT_HEAD_HASH = "lastAuditHeadHash"
     const val DEFAULT_URL = "http://127.0.0.1:8765"
     const val DEFAULT_AGENT = "claude"
     const val DEFAULT_PROJECT_PATH = "/home/thanh"
@@ -671,6 +715,20 @@ object DaemonConfig {
     fun saveNotifyOnDone(context: Context, notifyOnDone: Boolean) {
         context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
             .putBoolean(KEY_NOTIFY_ON_DONE, notifyOnDone)
+            .apply()
+    }
+
+    fun loadAuditBaseline(context: Context): Pair<Int, String> {
+        val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val seq = prefs.getInt(KEY_LAST_AUDIT_HEAD_SEQ, 0)
+        val hash = prefs.getString(KEY_LAST_AUDIT_HEAD_HASH, "")?.trim().orEmpty()
+        return seq to hash
+    }
+
+    fun saveAuditBaseline(context: Context, headSeq: Int, headHash: String) {
+        context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit()
+            .putInt(KEY_LAST_AUDIT_HEAD_SEQ, headSeq.coerceAtLeast(0))
+            .putString(KEY_LAST_AUDIT_HEAD_HASH, headHash.trim())
             .apply()
     }
 
@@ -2514,6 +2572,174 @@ object DaemonApi {
         return requestJson(baseUrl, "/api/settings", token, method = "PATCH", bodyObj = body).mapCatching { raw ->
             val obj = JSONObject(raw.ifBlank { "{}" })
             parseDaemonSettingsObject(obj, fallback = fallback)
+        }
+    }
+
+    // ───────────────────────────── Browser CDP Bridge & Security Audit ─────────────────────────────
+
+    private fun parseBrowserBridgeStatus(raw: String): BrowserBridgeStatus {
+        val obj = JSONObject(raw.ifBlank { "{}" })
+        val browsers = mutableListOf<BrowserTargetInfo>()
+        val arr = obj.optJSONArray("browsers")
+        if (arr != null) {
+            for (i in 0 until arr.length()) {
+                val b = arr.optJSONObject(i) ?: continue
+                val pidVal = if (b.has("pid") && !b.isNull("pid")) {
+                    b.optInt("pid", -1).takeIf { it > 0 }
+                } else {
+                    null
+                }
+                val pkg = b.optString("pkg", "").trim()
+                val socket = b.optString("socket", "").trim()
+                if (pkg.isNotEmpty() || socket.isNotEmpty()) {
+                    browsers.add(BrowserTargetInfo(pid = pidVal, pkg = pkg, socket = socket))
+                }
+            }
+        }
+        val selectedSocket = if (obj.has("selectedSocket") && !obj.isNull("selectedSocket")) {
+            obj.optString("selectedSocket", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val lastErr = if (obj.has("lastError") && !obj.isNull("lastError")) {
+            obj.optString("lastError", "").trim().takeIf { it.isNotEmpty() }
+        } else {
+            null
+        }
+        val rawPort = obj.optInt("port", 9333)
+        val safePort = if (rawPort <= 0 || rawPort == 8765) 9333 else rawPort
+        return BrowserBridgeStatus(
+            enabled = obj.optBoolean("enabled", false),
+            running = obj.optBoolean("running", false),
+            port = safePort,
+            selectedSocket = selectedSocket,
+            browsers = browsers,
+            mcpServerName = obj.optString("mcpServerName", "turbo-browser").ifEmpty { "turbo-browser" },
+            lastError = lastErr,
+        )
+    }
+
+    fun getBrowserStatus(baseUrl: String, token: String): Result<BrowserBridgeStatus> {
+        return requestJson(baseUrl, "/api/browser/status", token).mapCatching { raw ->
+            parseBrowserBridgeStatus(raw)
+        }
+    }
+
+    fun startBrowserBridge(
+        baseUrl: String,
+        token: String,
+        pkg: String? = null,
+        socket: String? = null,
+    ): Result<BrowserBridgeStatus> {
+        val body = JSONObject()
+        if (!pkg.isNullOrBlank()) body.put("pkg", pkg.trim())
+        if (!socket.isNullOrBlank()) body.put("socket", socket.trim())
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/browser/start",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+            readTimeoutMs = 20000,
+        ).mapCatching { raw ->
+            parseBrowserBridgeStatus(raw)
+        }
+    }
+
+    fun stopBrowserBridge(baseUrl: String, token: String): Result<BrowserBridgeStatus> {
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/browser/stop",
+            token = token,
+            method = "POST",
+            bodyObj = JSONObject(),
+        ).mapCatching { raw ->
+            parseBrowserBridgeStatus(raw)
+        }
+    }
+
+    fun getAuditReport(
+        baseUrl: String,
+        token: String,
+        limit: Int = 50,
+        context: Context? = null,
+    ): Result<AuditReport> {
+        val bounded = limit.coerceIn(1, 200)
+        return requestJson(baseUrl, "/api/audit?limit=$bounded", token).mapCatching { raw ->
+            val obj = JSONObject(raw.ifBlank { "{}" })
+            val valid = obj.optBoolean("valid", false)
+            val count = obj.optInt("count", 0)
+            val headSeq = obj.optInt("headSeq", 0)
+            val headHash = if (obj.has("headHash") && !obj.isNull("headHash")) {
+                obj.optString("headHash", "").trim()
+            } else {
+                ""
+            }
+            val brokenAtSeq = if (obj.has("brokenAtSeq") && !obj.isNull("brokenAtSeq")) {
+                obj.optInt("brokenAtSeq", -1).takeIf { it > 0 }
+            } else {
+                null
+            }
+            val entries = mutableListOf<AuditEntry>()
+            val arr = obj.optJSONArray("entries")
+            if (arr != null) {
+                for (i in 0 until arr.length()) {
+                    val e = arr.optJSONObject(i) ?: continue
+                    entries.add(
+                        AuditEntry(
+                            seq = e.optInt("seq", 0),
+                            ts = e.optString("ts", "").trim(),
+                            type = e.optString("type", "").trim(),
+                            session = if (e.isNull("session")) "" else e.optString("session", "").trim(),
+                            tool = if (e.isNull("tool")) "" else e.optString("tool", "").trim(),
+                            decision = if (e.isNull("decision")) "" else e.optString("decision", "").trim(),
+                            by = if (e.isNull("by")) "" else e.optString("by", "").trim(),
+                            summary = if (e.isNull("summary")) "" else e.optString("summary", "").trim(),
+                            hash = e.optString("hash", "").trim(),
+                        ),
+                    )
+                }
+            }
+
+            var savedSeq = 0
+            var savedHash = ""
+            if (context != null) {
+                val (sSeq, sHash) = DaemonConfig.loadAuditBaseline(context)
+                savedSeq = sSeq
+                savedHash = sHash
+            }
+
+            val truncated = savedSeq > 0 && headSeq < savedSeq
+            val sameSeqMismatch = savedSeq > 0 && headSeq == savedSeq &&
+                savedHash.isNotEmpty() && !headHash.equals(savedHash, ignoreCase = true)
+            val entryMismatch = savedSeq > 0 && savedHash.isNotEmpty() &&
+                entries.firstOrNull { it.seq == savedSeq }?.let { !it.hash.equals(savedHash, ignoreCase = true) } == true
+            val tamperDetected = !valid || truncated || sameSeqMismatch || entryMismatch
+
+            val tamperReason = when {
+                truncated -> "Phát hiện cắt xén nhật ký: bộ đếm hiện tại (#$headSeq) nhỏ hơn mốc đã lưu trên máy (#$savedSeq)."
+                sameSeqMismatch || entryMismatch -> "Phát hiện thay đổi lịch sử: mã băm tại bản ghi #$savedSeq không khớp với mốc đã lưu trên máy."
+                !valid -> "Chuỗi băm SHA-256 bị đứt${brokenAtSeq?.let { " tại bản ghi #$it" } ?: ""}."
+                else -> ""
+            }
+
+            if (context != null && !tamperDetected && valid &&
+                (headSeq > savedSeq || (savedSeq == 0 && headHash.isNotEmpty()))
+            ) {
+                DaemonConfig.saveAuditBaseline(context, headSeq, headHash)
+            }
+
+            AuditReport(
+                valid = valid,
+                count = count,
+                headSeq = headSeq,
+                headHash = headHash,
+                brokenAtSeq = brokenAtSeq,
+                entries = entries,
+                tamperDetected = tamperDetected,
+                tamperReason = tamperReason,
+                savedHeadSeq = savedSeq,
+            )
         }
     }
 

@@ -14,7 +14,7 @@ export const THANH_PATH = '/usr/local/bin:/usr/bin:/bin:/home/thanh/.local/bin';
 export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 export const SYSTEM_PROMPT_APPEND =
-  'Bạn đang chạy trên chính máy tính bảng Android của người dùng (có root). Dùng các công cụ mcp__android__* để nhìn và thao tác màn hình: gọi ui_tree trước, chỉ chụp screenshot khi cây giao diện không đủ. Mở trang Cài đặt bằng open_settings, mở app bằng open_app; chỉ dùng root_shell khi không công cụ nào làm được (root_shell luôn phải chờ người dùng duyệt). Trả lời ngắn bằng tiếng Việt.';
+  'Bạn đang chạy trên chính máy tính bảng Android của người dùng (có root). Dùng các công cụ mcp__android__* để nhìn và thao tác màn hình: gọi ui_tree trước, chỉ chụp screenshot khi cây giao diện không đủ. Mở trang Cài đặt bằng open_settings, mở app bằng open_app; dùng các công cụ chuyên biệt (settings_get, settings_put, app_manage, root_file, system_diagnostics, power_saver) trước khi nghĩ tới root_shell (root_shell luôn phải chờ người dùng duyệt). Khi có công cụ mcp__turbo-browser__*, ưu tiên dùng nó để đọc hoặc điền biểu mẫu trên trình duyệt. Trả lời ngắn bằng tiếng Việt.';
 
 
 export function findBinaryInPath(binName, searchPath = THANH_PATH) {

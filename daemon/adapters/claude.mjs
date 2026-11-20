@@ -386,8 +386,12 @@ export function createClaudeAdapter(ctx) {
     }
 
     if (policy.decision === 'deny') {
+      if (policy.denyZone) {
+        auditLog.append({ type: 'deny_zone_blocked', session: session.id, tool: toolName,
+          decision: 'deny', by: 'policy', summary: policy.reason || policy.summary, args: input });
+      }
       auditLog.append({ type: 'policy_deny', session: session.id, tool: toolName,
-        decision: 'deny', by: 'policy', summary: policy.summary });
+        decision: 'deny', by: 'policy', summary: policy.summary, args: input });
       writeToClaudeStdin(
         session,
         buildControlResponse(requestId, 'deny', {
@@ -459,7 +463,8 @@ export function createClaudeAdapter(ctx) {
       permMode: claudePermissionMode(effectiveMode(session)),
       model: (session.model && session.model !== 'default') ? session.model : '',
       effort: session.effort || '',
-      env: extraEnv
+      env: extraEnv,
+      browserMcpSig: ctx.browserMcpSig?.() || ''
     });
 
     if (session.proc && session.proc.exitCode === null && !session.proc.killed) {

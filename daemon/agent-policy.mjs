@@ -1,11 +1,23 @@
-import { normalizeToolName } from './tool-names.mjs';
+import { canonicalAndroidShortName, normalizeToolName } from './tool-names.mjs';
 export { normalizeToolName } from './tool-names.mjs';
+import crypto from 'node:crypto';
 import { parseShell, shellRisk } from './bash-risk.mjs';
 import fsSync from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { THANH_HOME } from './adapters/base.mjs';
-import { isHardDeniedCommand, isHardDeniedPackage } from './android-tools.mjs';
+import {
+  extractPackageFromDataPath,
+  isHardDeniedAppManagePackage,
+  isHardDeniedCommand,
+  isHardDeniedDumpsysService,
+  isHardDeniedPackage,
+  isHardDeniedPowerPackage,
+  isHardDeniedRootFilePath,
+  isHardDeniedSettingsKey,
+  isSafeRootReadPath,
+  normalizePosixPath
+} from './android-tools.mjs';
 import { isDenyZonePackage } from './deny-zones.mjs';
 
 export const PERMISSION_MODES = ['manual', 'accept-edits', 'plan', 'auto', 'bypass'];
@@ -135,8 +147,21 @@ export function summarizeToolUse(tool, input = {}) {
     : null;
   const args = input && typeof input === 'object' ? input : {};
 
-  if (shortAndroid || AUTO_ALLOW_ANDROID_TOOLS.has(rawName) || ['key', 'root_shell', 'settings_put'].includes(rawName)) {
-    const name = shortAndroid || rawName;
+  if (
+    shortAndroid ||
+    AUTO_ALLOW_ANDROID_TOOLS.has(rawName) ||
+    [
+      'key',
+      'root_shell',
+      'settings_put',
+      'settings_get',
+      'app_manage',
+      'root_file',
+      'system_diagnostics',
+      'power_saver'
+    ].includes(rawName)
+  ) {
+    const name = canonicalAndroidShortName(shortAndroid || rawName);
     switch (name) {
       case 'tap':
         return oneLine(`Chạm (${args.x ?? '?'}, ${args.y ?? '?'})`);
@@ -166,9 +191,33 @@ export function summarizeToolUse(tool, input = {}) {
         return oneLine(`Đợi ${args.ms ?? 1000}ms`);
       case 'root_shell':
         return oneLine(`Chạy lệnh root: ${args.command ?? ''}`);
+      case 'settings_get':
+        return oneLine(`Đọc cài đặt ${args.namespace ?? ''}.${args.key ?? ''}`);
       case 'settings_put':
         return oneLine(
           `Đổi cài đặt ${args.namespace ?? ''}.${args.key ?? ''} = ${args.value ?? ''}`
+        );
+      case 'app_manage':
+        return oneLine(
+          `Quản lý app ${args.action ?? ''} ${args.package ?? ''}${args.permission ? ` (${args.permission})` : ''}`
+        );
+      case 'root_file': {
+        if (String(args.action || '').toLowerCase() === 'write' && typeof args.content === 'string') {
+          const enc = args.encoding === 'base64' ? 'base64' : 'utf8';
+          let buf;
+          try { buf = Buffer.from(args.content, enc); } catch { buf = Buffer.from(args.content, 'utf8'); }
+          const hash = crypto.createHash('sha256').update(buf).digest('hex').slice(0, 12);
+          return oneLine(`Tệp root write ${args.path ?? ''} (${buf.length}B, sha256:${hash})`);
+        }
+        return oneLine(`Tệp root ${args.action ?? ''} ${args.path ?? ''}`);
+      }
+      case 'system_diagnostics':
+        return oneLine(
+          `Chẩn đoán hệ thống ${args.kind ?? ''}${args.service ? ` (${args.service})` : ''}`
+        );
+      case 'power_saver':
+        return oneLine(
+          `Tiết kiệm pin ${args.action ?? ''}${args.package ? ` ${args.package}` : ''}${args.bucket ? ` -> ${args.bucket}` : ''}`
         );
       default:
         break;
@@ -1419,18 +1468,73 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
       return {
         decision: 'deny',
         by: 'policy',
+        denyZone: true,
         reason: `Bị chặn mở ứng dụng ngân hàng/thanh toán/vùng cấm (hard-deny: ${matchedPkg})`,
         summary
       };
     }
   }
 
-  const androidName = shortAndroid || rawName;
+  const androidName = canonicalAndroidShortName(shortAndroid || rawName);
   if (androidName === 'type_text' && (args.password === true || args.isPassword === true)) {
     return {
       decision: 'deny',
       by: 'policy',
       reason: 'Bị chặn nhập văn bản vào ô mật khẩu (hard-deny: password)',
+      summary
+    };
+  }
+
+  if (androidName === 'settings_put' && isHardDeniedSettingsKey(args.key)) {
+    return {
+      decision: 'deny',
+      by: 'policy',
+      reason: `Bị chặn thay đổi khóa cài đặt bảo mật (${args.key})`,
+      summary
+    };
+  }
+
+  if (androidName === 'app_manage' && isHardDeniedAppManagePackage(args.package)) {
+    const denyZone = isDenyZonePackage(args.package);
+    return {
+      decision: 'deny',
+      by: 'policy',
+      denyZone,
+      reason: `Bị chặn quản lý ứng dụng bảo vệ/hệ thống/vùng cấm (${args.package})`,
+      summary
+    };
+  }
+
+  if (androidName === 'power_saver' && String(args.action || '').toLowerCase() === 'app_standby_bucket' && isHardDeniedPowerPackage(args.package)) {
+    const denyZone = isDenyZonePackage(args.package);
+    return {
+      decision: 'deny',
+      by: 'policy',
+      denyZone,
+      reason: `Bị chặn thay đổi app standby bucket cho ứng dụng được bảo vệ (${args.package})`,
+      summary
+    };
+  }
+
+  if (androidName === 'root_file') {
+    const deniedPath = isHardDeniedRootFilePath(args.path);
+    if (deniedPath) {
+      const dataPkg = extractPackageFromDataPath(normalizePosixPath(args.path));
+      return {
+        decision: 'deny',
+        by: 'policy',
+        denyZone: Boolean(dataPkg && isDenyZonePackage(dataPkg)),
+        reason: `Bị chặn truy cập đường dẫn hệ thống cấm (${deniedPath})`,
+        summary
+      };
+    }
+  }
+
+  if (androidName === 'system_diagnostics' && String(args.kind || '').toLowerCase() === 'dumpsys' && isHardDeniedDumpsysService(args.service)) {
+    return {
+      decision: 'deny',
+      by: 'policy',
+      reason: `Bị chặn đọc dịch vụ dumpsys nhạy cảm (${args.service})`,
       summary
     };
   }
@@ -1444,6 +1548,7 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
         return {
           decision: 'deny',
           by: 'policy',
+          denyZone: true,
           reason: `Bị chặn mở ứng dụng ngân hàng/thanh toán qua lệnh shell (${matchedPkg})`,
           summary
         };
@@ -1498,6 +1603,63 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
   if (mode === 'bypass') return { decision: 'allow', by: 'policy', summary };
 
   // 2. Android tools
+  if (androidName === 'settings_get' || androidName === 'system_diagnostics') {
+    return { decision: 'allow', by: 'policy', summary };
+  }
+
+  if (androidName === 'app_manage') {
+    const action = String(args.action || '').toLowerCase();
+    if (action === 'info') {
+      return { decision: 'allow', by: 'policy', summary };
+    }
+    if (mode === 'plan') {
+      return { decision: 'deny', by: 'policy', reason: 'Chế độ lập kế hoạch (plan) không cho phép thay đổi trạng thái ứng dụng', summary };
+    }
+    if (mode === 'bypass') {
+      return { decision: 'allow', by: 'policy', summary };
+    }
+    return {
+      decision: 'ask',
+      risk: action === 'force_stop' ? 'medium' : 'high',
+      summary
+    };
+  }
+
+  if (androidName === 'root_file') {
+    const action = String(args.action || '').toLowerCase();
+    const normPath = normalizePosixPath(args.path);
+    if (['stat', 'list', 'read'].includes(action)) {
+      if (isSafeRootReadPath(normPath)) {
+        return { decision: 'allow', by: 'policy', summary };
+      }
+      if (mode === 'bypass') {
+        return { decision: 'allow', by: 'policy', summary };
+      }
+      return { decision: 'ask', risk: 'medium', summary };
+    }
+    if (mode === 'plan') {
+      return { decision: 'deny', by: 'policy', reason: 'Chế độ lập kế hoạch (plan) không cho phép ghi tệp hệ thống', summary };
+    }
+    if (mode === 'bypass') {
+      return { decision: 'allow', by: 'policy', summary };
+    }
+    return { decision: 'ask', risk: 'high', summary };
+  }
+
+  if (androidName === 'power_saver') {
+    const action = String(args.action || '').toLowerCase();
+    if (action === 'status') {
+      return { decision: 'allow', by: 'policy', summary };
+    }
+    if (mode === 'plan') {
+      return { decision: 'deny', by: 'policy', reason: 'Chế độ lập kế hoạch (plan) không cho phép thay đổi chế độ tiết kiệm pin', summary };
+    }
+    if (mode === 'bypass') {
+      return { decision: 'allow', by: 'policy', summary };
+    }
+    return { decision: 'ask', risk: 'medium', summary };
+  }
+
   if (androidName === 'root_shell' || androidName === 'settings_put') {
     if (mode === 'plan') {
       return { decision: 'deny', by: 'policy', reason: 'Chế độ lập kế hoạch (plan) không cho phép thay đổi hệ thống', summary };

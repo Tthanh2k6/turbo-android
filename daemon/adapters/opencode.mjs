@@ -317,13 +317,25 @@ export function createOpenCodeAdapter(ctx) {
     }
 
     if (policy.decision === 'deny') {
+      if (policy.denyZone) {
+        ctx.auditLog.append({
+          type: 'deny_zone_blocked',
+          session: session.id,
+          tool,
+          decision: 'deny',
+          by: 'policy',
+          summary: policy.reason || policy.summary,
+          args: input
+        });
+      }
       ctx.auditLog.append({
         type: 'policy_deny',
         session: session.id,
         tool,
         decision: 'deny',
         by: 'policy',
-        summary: policy.summary
+        summary: policy.summary,
+        args: input
       });
       if (!st.stopped) await replyPermission(session, permId, 'deny');
       return;

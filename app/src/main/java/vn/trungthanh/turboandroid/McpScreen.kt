@@ -26,6 +26,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,12 +53,18 @@ import kotlinx.coroutines.withContext
 fun McpScreen(
     daemonUrl: String,
     daemonToken: String,
+    daemonSettings: DaemonSettings? = null,
+    onUpdateDaemonSettings: ((DaemonSettings) -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     var servers by remember { mutableStateOf<List<McpServerItem>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
     var errorNotice by remember { mutableStateOf<String?>(null) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
+    var fallbackSettings by remember { mutableStateOf(DaemonSettings()) }
+    var browserRefreshTick by remember { mutableIntStateOf(0) }
+
+    val effectiveSettings = daemonSettings ?: fallbackSettings
 
     val testingMap = remember { mutableStateMapOf<String, Boolean>() }
     val testResults = remember { mutableStateMapOf<String, McpTestResult>() }
@@ -84,6 +91,34 @@ fun McpScreen(
 
     LaunchedEffect(daemonUrl, daemonToken) {
         loadServers()
+        if (daemonSettings == null) {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.fetchSettings(daemonUrl, daemonToken)
+            }
+            res.onSuccess { fallbackSettings = it }
+        }
+    }
+
+    fun toggleBrowserBridgeEnabled(newEnabled: Boolean) {
+        val optimistic = effectiveSettings.copy(browserEnabled = newEnabled)
+        fallbackSettings = optimistic
+        onUpdateDaemonSettings?.invoke(optimistic)
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.updateSettings(
+                    baseUrl = daemonUrl,
+                    token = daemonToken,
+                    browserEnabled = newEnabled,
+                )
+            }
+            res.onSuccess { updated ->
+                fallbackSettings = updated
+                onUpdateDaemonSettings?.invoke(updated)
+                browserRefreshTick++
+            }.onFailure { err ->
+                errorNotice = "Không cập nhật được trạng thái cầu nối trình duyệt: ${err.message}"
+            }
+        }
     }
 
     fun toggleServerEnabled(server: McpServerItem, newEnabled: Boolean) {
@@ -259,6 +294,18 @@ fun McpScreen(
                     Text(text = statusNotice.orEmpty(), color = StatusGreen, fontSize = 13.sp)
                 }
             }
+
+            BrowserCdpBridgeCard(
+                daemonUrl = daemonUrl,
+                daemonToken = daemonToken,
+                browserEnabled = effectiveSettings.browserEnabled,
+                refreshTrigger = browserRefreshTick,
+                sectionEyebrow = "TURBO-BROWSER-MCP (CẦU NỐI TRÌNH DUYỆT CDP)",
+                onToggleBrowserEnabled = { enabled -> toggleBrowserBridgeEnabled(enabled) },
+                modifier = Modifier
+                    .widthIn(max = 820.dp)
+                    .fillMaxWidth(),
+            )
 
             servers.forEach { server ->
                 McpServerCard(

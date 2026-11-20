@@ -221,10 +221,17 @@ test('policy decisions: auto-allow, ask, cwd checks, Bash prefix list, and full 
   assert.equal(rootPolicy.decision, 'ask');
   assert.equal(rootPolicy.risk, 'high');
 
-  const settingsPolicy = evaluatePolicy('mcp__android__settings_put', {
+  const deniedSettingsPolicy = evaluatePolicy('mcp__android__settings_put', {
     namespace: 'global',
     key: 'adb_enabled',
     value: '1'
+  });
+  assert.equal(deniedSettingsPolicy.decision, 'deny');
+
+  const settingsPolicy = evaluatePolicy('mcp__android__settings_put', {
+    namespace: 'system',
+    key: 'screen_brightness',
+    value: '128'
   });
   assert.equal(settingsPolicy.decision, 'ask');
   assert.equal(settingsPolicy.risk, 'high');
@@ -596,7 +603,12 @@ test('MCP JSON-RPC handling: initialize, notifications/initialized, tools/list, 
     'wait',
     'open_settings',
     'root_shell',
-    'settings_put'
+    'settings_put',
+    'settings_get',
+    'app_manage',
+    'root_file',
+    'system_diagnostics',
+    'power_saver'
   ]);
 
   // 4. tools/call forwards to daemon and returns MCP result

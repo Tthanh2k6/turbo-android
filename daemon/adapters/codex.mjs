@@ -233,7 +233,10 @@ export function createCodexAdapter(ctx) {
     const policy = evaluatePolicy(tool, input, { cwd: s.cwd, mode });
     let decision = policy.decision;
     if (decision === 'deny') {
-      ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary });
+      if (policy.denyZone) {
+        ctx.auditLog.append({ type: 'deny_zone_blocked', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.reason || policy.summary, args: input });
+      }
+      ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary, args: input });
     } else if (decision === 'allow') {
       decision = 'allow';
     } else {
@@ -259,7 +262,10 @@ export function createCodexAdapter(ctx) {
       const input = meta.tool_params || {};
       const policy = evaluatePolicy(tool, input, { cwd: s.cwd, mode });
       if (policy.decision === 'deny') {
-        ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary });
+        if (policy.denyZone) {
+          ctx.auditLog.append({ type: 'deny_zone_blocked', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.reason || policy.summary, args: input });
+        }
+        ctx.auditLog.append({ type: 'policy_deny', session: s.id, tool, decision: 'deny', by: 'policy', summary: policy.summary, args: input });
         decision = 'deny';
       } else if (policy.decision === 'allow') {
         decision = 'allow';
@@ -412,7 +418,8 @@ export function createCodexAdapter(ctx) {
       model: (s.model && s.model !== 'default') ? s.model : '',
       effort: s.effort || '',
       acEnabled: Boolean(ac.enabled),
-      acPercent: Number(ac.percent) || 75
+      acPercent: Number(ac.percent) || 75,
+      browserMcpSig: ctx.browserMcpSig?.() || ''
     });
   }
   async function start(s) {

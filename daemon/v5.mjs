@@ -1314,7 +1314,8 @@ export function createV5({
     if (!Number.isInteger(portNum) || portNum < 1 || portNum > 65535) {
       throw fail('Invalid preview port', 400);
     }
-    if (BLOCKED_PREVIEW_PORTS.has(portNum)) {
+    const activeCdpPort = options.getActiveCdpPort?.();
+    if (BLOCKED_PREVIEW_PORTS.has(portNum) || (activeCdpPort && portNum === activeCdpPort)) {
       throw fail(`Port ${portNum} is forbidden for preview`, 403);
     }
     const result = await call({ kind: 'ports' });

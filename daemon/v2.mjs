@@ -7,9 +7,10 @@ import { DEFAULT_CODEX_MODELS, CODEX_EFFORTS, parseCodexModelList } from './adap
 import { DEFAULT_AGY_MODEL, AGY_EFFORTS, getCachedAgyModels, getGroupedAgyModels, resetCachedAgyModels, splitAgyModelId } from './adapters/agy.mjs';
 import { OPENCODE_EFFORTS, parseOpenCodeModelsOutput } from './adapters/opencode.mjs';
 import { PERMISSION_MODES } from './agent-policy.mjs';
+import { DEFAULT_CDP_PORT, validateCdpPort } from './cdp-bridge.mjs';
 import { createJobs } from './jobs.mjs';
 import { userFileOperation } from './user-files.mjs';
-import { AGENT_IDS, BUILTIN_ANDROID, validateServer, mergedServers, writeAdapterConfig, testMcpServer } from './mcp-registry.mjs';
+import { AGENT_IDS, BUILTIN_ANDROID, buildRuntimeMcpServers, validateServer, mergedServers, writeAdapterConfig, testMcpServer } from './mcp-registry.mjs';
 
 export const AUTOCOMPACT_STOPS = [50, 60, 70, 75, 80, 85, 90, 95];
 export const DEFAULT_AUTOCOMPACT = { enabled: true, percent: 75 };
@@ -63,7 +64,7 @@ export function sessionSummary(s) {
 export const sortSessions = (a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt) || a.id.localeCompare(b.id);
 
 export function createV2(ctx) {
-  const { options, sessions, sessionsDir, readBody, sendJson } = ctx;
+  const { options, sessions, sessionsDir, readBody, sendJson, cdpBridge = null } = ctx;
   const home = options.home || THANH_HOME;
   const stateDir = options.stateDir || path.dirname(sessionsDir);
   const settingsPath = options.settingsPath || path.join(stateDir, 'settings.json');
@@ -100,12 +101,19 @@ export function createV2(ctx) {
       try { initialAutoCompactByAgent[aid] = validateAutoCompact(val); } catch {}
     }
   }
+  let initialCdpPort = DEFAULT_CDP_PORT;
+  try {
+    if (rawSettings.cdpPort !== undefined) {
+      initialCdpPort = validateCdpPort(rawSettings.cdpPort, { allowZero: false });
+    }
+  } catch {}
   let settings = {
     approvalLevel: 'easy',
     permissionMode: 'auto',
     autoCompact: initialAutoCompact,
     autoCompactByAgent: initialAutoCompactByAgent,
     browserEnabled: false,
+    cdpPort: initialCdpPort,
     defaultAgent: 'claude',
     defaultCwd: home,
     notifyOnDone: true,
@@ -113,8 +121,12 @@ export function createV2(ctx) {
     approvalLevel: initialApprovalLevel,
     permissionMode: initialPermissionMode,
     autoCompact: initialAutoCompact,
-    autoCompactByAgent: initialAutoCompactByAgent
+    autoCompactByAgent: initialAutoCompactByAgent,
+    cdpPort: initialCdpPort
   };
+  if (cdpBridge && options.cdpPort === undefined) {
+    try { cdpBridge.setPort(settings.cdpPort); } catch {}
+  }
   let projects = readJson(projectsPath, {});
   let agentSettings = readJson(agentPath, {});
   let agentsCache, agentsUntil = 0;
@@ -292,11 +304,19 @@ export function createV2(ctx) {
     return agentSettings[id]?.defaultEffort || '';
   }
   function adapterConfig(agent, session) {
-    const servers = mergedServers(registrySnapshot, ctx.mcpConfigPath, agent);
+    const runtimeServers = buildRuntimeMcpServers({
+      browserEnabled: Boolean(settings.browserEnabled),
+      cdpBridge
+    });
+    const servers = mergedServers(registrySnapshot, ctx.mcpConfigPath, agent, runtimeServers);
     const native = Object.fromEntries(Object.entries(servers).map(([name, server]) => [name,
       server.url && agent === 'claude' ? { type: 'http', url: server.url } : server]));
     const file = writeAdapterConfig(generatedDir, `${agent}-${session.id}`, { mcpServers: native });
     return { servers, file };
+  }
+  function browserMcpSig() {
+    if (!settings.browserEnabled || !cdpBridge?.running) return '';
+    return cdpBridge.getConfigSignature?.() || '';
   }
   async function prepareSession() {
     // Read user configuration under the user's identity before root creates a
@@ -329,6 +349,7 @@ export function createV2(ctx) {
         for (const key of Object.keys(body)) {
           if (!Object.hasOwn(next, key)) throw bad(`Unknown setting ${key}`);
           if (['browserEnabled', 'notifyOnDone'].includes(key)) next[key] = boolean(body[key], key);
+          else if (key === 'cdpPort') next.cdpPort = validateCdpPort(body[key], { allowZero: false });
           else if (key === 'permissionMode') {
             if (!PERMISSION_MODES.includes(body[key])) throw bad('Invalid permissionMode');
             next.permissionMode = body[key];
@@ -356,8 +377,34 @@ export function createV2(ctx) {
           } else if (key === 'defaultAgent') { if (!AGENT_IDS.includes(body[key])) throw bad('Invalid defaultAgent'); next[key] = body[key]; }
           else if (key === 'defaultCwd') next[key] = await checkDirectory(body[key]);
         }
-        writeJson(settingsPath, next); settings = next; return reply(settings);
+        writeJson(settingsPath, next); settings = next;
+        if (cdpBridge) {
+          if (Object.hasOwn(body, 'cdpPort')) {
+            cdpBridge.setPort(next.cdpPort);
+          }
+          if (Object.hasOwn(body, 'browserEnabled')) {
+            if (!next.browserEnabled && cdpBridge.running) {
+              await cdpBridge.stop();
+            } else if (next.browserEnabled && !cdpBridge.running) {
+              await cdpBridge.start().catch(() => {});
+            }
+          }
+        }
+        return reply(settings);
       }
+    }
+    if (route === '/api/browser/status' && method === 'GET') {
+      if (!cdpBridge) throw missing('CDP bridge unavailable');
+      return reply(await cdpBridge.getStatus());
+    }
+    if (route === '/api/browser/start' && method === 'POST') {
+      if (!cdpBridge) throw missing('CDP bridge unavailable');
+      const body = await readBody(req);
+      return reply(await cdpBridge.start({ socket: body.socket, pkg: body.pkg, port: body.port }));
+    }
+    if (route === '/api/browser/stop' && method === 'POST') {
+      if (!cdpBridge) throw missing('CDP bridge unavailable');
+      return reply(await cdpBridge.stop());
     }
     if (route === '/api/fs/dirs' && method === 'GET') return reply(await userFiles({ operation: 'dirs', target: url.searchParams.get('path') || home, roots: [home, '/sdcard', '/'] }));
     if (route === '/api/projects') {
@@ -590,7 +637,7 @@ export function createV2(ctx) {
     }
     return false;
   }
-  return { handle, listSessions, checkDirectory, modelFor, effortFor, validateEffortFor, validateAutoCompact, effectiveAutoCompact, adapterConfig, prepareSession, run, jobs,
+  return { handle, listSessions, checkDirectory, modelFor, effortFor, validateEffortFor, validateAutoCompact, effectiveAutoCompact, adapterConfig, browserMcpSig, prepareSession, run, jobs,
     get projectRoots() { return [...new Set([settings.defaultCwd, ...Object.entries(projects).filter(([, value]) => !value.hidden).map(([cwd]) => cwd), ...[...sessions.values()].map(s => s.cwd)])]; },
-    get settings() { return settings; }, shutdown: jobs.shutdown };
+    get settings() { return settings; }, shutdown() { jobs.shutdown(); cdpBridge?.stop?.({ silent: true }).catch?.(() => {}); } };
 }

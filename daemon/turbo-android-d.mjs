@@ -23,6 +23,17 @@ export * from './adapters/base.mjs';
 import { fileURLToPath } from 'node:url';
 import { createAuditLog, DEFAULT_AUDIT_PATH } from './audit-log.mjs';
 import { createAndroidTools } from './android-tools.mjs';
+import { createCdpBridge } from './cdp-bridge.mjs';
+import { canonicalAndroidShortName } from './tool-names.mjs';
+
+function isHighRiskAndroidTool(shortName, args = {}) {
+  const name = canonicalAndroidShortName(shortName);
+  if (name === 'root_shell' || name === 'settings_put') return true;
+  if (name === 'app_manage') return String(args.action || '').toLowerCase() !== 'info';
+  if (name === 'root_file') return String(args.action || '').toLowerCase() === 'write';
+  if (name === 'power_saver') return String(args.action || '').toLowerCase() !== 'status';
+  return false;
+}
 
 export function formatSseEvent(eventObj) {
   return `data: ${JSON.stringify(eventObj)}\n\n`;
@@ -350,7 +361,7 @@ export function createDaemon(options = {}) {
     const ts = new Date().toISOString();
     const mode = effectivePermissionMode(session);
     auditLog.append({ type: 'approval_requested', session: session.id, tool,
-      decision: 'ask', by: 'policy', summary: summary || summarizeToolUse(tool, input) });
+      decision: 'ask', by: 'policy', summary: summary || summarizeToolUse(tool, input), args: input });
 
     emitEvent(session, {
       type: 'approval_request',
@@ -366,7 +377,7 @@ export function createDaemon(options = {}) {
       const timer = setTimeout(() => {
         if (!pendingApprovals.has(approvalId)) return;
         auditLog.append({ type: 'approval_resolved', session: session.id, tool,
-          decision: 'deny', by: 'policy', summary: summary || summarizeToolUse(tool, input) });
+          decision: 'deny', by: 'policy', summary: summary || summarizeToolUse(tool, input), args: input });
         pendingApprovals.delete(approvalId);
         emitEvent(session, {
           type: 'approval_resolved',
@@ -397,7 +408,7 @@ export function createDaemon(options = {}) {
         timer,
         resolve: (decision, by = 'user', message = '') => {
           auditLog.append({ type: 'approval_resolved', session: session.id, tool,
-            decision, by, summary: summary || summarizeToolUse(tool, input) });
+            decision, by, summary: summary || summarizeToolUse(tool, input), args: input });
           clearTimeout(timer);
           pendingApprovals.delete(approvalId);
           emitEvent(session, {
@@ -460,10 +471,26 @@ export function createDaemon(options = {}) {
     adapters[session.agent]?.stop(session);
   }
 
-  const v2 = createV2({ options, sessions, sessionsDir, mcpConfigPath, readBody: readJsonBody, sendJson, saveSessionMeta, stopSession,
+  let v2Ref = null;
+  const cdpBridge = options.cdpBridge || createCdpBridge({
+    cdpPort: options.cdpPort,
+    getEnabled: () => Boolean(v2Ref?.settings?.browserEnabled),
+    auditLog,
+    procRoot: options.procRoot,
+    discoverBrowsers: options.discoverBrowsers,
+    readProcFile: options.readProcFile,
+    listProcPids: options.listProcPids,
+    connectUpstream: options.connectUpstream,
+    turboBrowserCommand: options.turboBrowserCommand,
+    turboBrowserArgs: options.turboBrowserArgs,
+    turboBrowserScript: options.turboBrowserScript
+  });
+
+  const v2 = createV2({ options, sessions, sessionsDir, mcpConfigPath, readBody: readJsonBody, sendJson, saveSessionMeta, stopSession, cdpBridge, auditLog,
     forgetSession: session => adapters[session.agent]?.forget?.(session),
     applyLiveSessionConfig: session => adapters[session.agent]?.applyLiveConfig?.(session),
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)) });
+  v2Ref = v2;
 
   function effectivePermissionMode(session) {
     return session?.permissionMode ?? v2.settings.permissionMode ?? 'auto';
@@ -609,7 +636,7 @@ export function createDaemon(options = {}) {
   }
 
   const v5 = createV5({
-    options,
+    options: { ...options, getActiveCdpPort: () => (cdpBridge.running ? cdpBridge.port : null) },
     v2,
     v4,
     sessions,
@@ -630,6 +657,7 @@ export function createDaemon(options = {}) {
     flushSessionEdits: v5.flushSessionEdits,
     isLoggedIn: options.isAgentLoggedIn || ((agent) => agentLoggedIn(agent, options.home)),
     adapterConfig: v2.adapterConfig,
+    browserMcpSig: v2.browserMcpSig,
     opencodeTurnTimeoutMs: options.opencodeTurnTimeoutMs,
     opencodePort: options.opencodePort, opencodeBaseUrl: options.opencodeBaseUrl, opencodeIdleMs: options.opencodeIdleMs };
   const adapters = {
@@ -678,6 +706,21 @@ export function createDaemon(options = {}) {
 
       if (method === 'GET' && pathname === '/api/audit/verify') {
         sendJson(res, 200, auditLog.verifyAuditChain());
+        return;
+      }
+
+      if (method === 'GET' && pathname === '/api/audit') {
+        const rawLimit = url.searchParams.get('limit');
+        let limit = 50;
+        if (rawLimit !== null && rawLimit !== '') {
+          const parsedLimit = Number(rawLimit);
+          if (!Number.isInteger(parsedLimit) || parsedLimit < 1 || parsedLimit > 200) {
+            sendJson(res, 400, { error: 'Invalid limit: must be an integer between 1 and 200' });
+            return;
+          }
+          limit = parsedLimit;
+        }
+        sendJson(res, 200, auditLog.readAuditReport({ limit }));
         return;
       }
 
@@ -893,7 +936,13 @@ export function createDaemon(options = {}) {
       // GET /api/screen.png?max=720
       if (method === 'GET' && pathname === '/api/screen.png') {
         const maxSide = Number(url.searchParams.get('max')) || 720;
-        const pngBuffer = await androidTools.captureScreenPng(maxSide);
+        let pngBuffer;
+        try {
+          pngBuffer = await androidTools.captureScreenPng(maxSide);
+        } catch (err) {
+          if (err && typeof err === 'object' && err.code === 'POLICY_DENY') err.tool = 'screenshot';
+          throw err;
+        }
         auditLog.append({ type: 'tool_executed', tool: 'screenshot', decision: 'allow',
           by: 'user', summary: summarizeToolUse('screenshot') });
         res.writeHead(200, {
@@ -914,7 +963,7 @@ export function createDaemon(options = {}) {
           return;
         }
         const body = await readJsonBody(req);
-        const name = normalizeToolName(body.name).replace(/^mcp__android__/, '');
+        const name = canonicalAndroidShortName(normalizeToolName(body.name).replace(/^mcp__android__/, ''));
         const args = body.args && typeof body.args === 'object' ? body.args : {};
         const fullToolName = name.startsWith('mcp__android__')
           ? name
@@ -926,8 +975,12 @@ export function createDaemon(options = {}) {
         });
 
         if (policy.decision === 'deny') {
+          if (policy.denyZone) {
+            auditLog.append({ type: 'deny_zone_blocked', session: activeSession.id, tool: fullToolName,
+              decision: 'deny', by: 'policy', summary: policy.reason || policy.summary, args });
+          }
           auditLog.append({ type: 'policy_deny', session: activeSession.id, tool: fullToolName,
-            decision: 'deny', by: 'policy', summary: policy.summary });
+            decision: 'deny', by: 'policy', summary: policy.summary, args });
           sendJson(res, 200, {
             content: [
               {
@@ -965,10 +1018,20 @@ export function createDaemon(options = {}) {
         }
 
         const result = await androidTools.executeTool(name, args);
-        auditLog.append({ type: result.decision === 'deny' ? 'policy_deny' : 'tool_executed',
-          session: activeSession.id, tool: fullToolName,
-          decision: result.decision === 'deny' ? 'deny' : result.isError ? 'error' : 'allow',
-          by: 'policy', summary: policy.summary });
+        if (result.decision === 'deny') {
+          if (result.denyZone) {
+            auditLog.append({ type: 'deny_zone_blocked', session: activeSession.id, tool: fullToolName,
+              decision: 'deny', by: 'policy', summary: result.content?.[0]?.text || policy.summary, args });
+          }
+          auditLog.append({ type: 'policy_deny', session: activeSession.id, tool: fullToolName,
+            decision: 'deny', by: 'policy', summary: policy.summary, args });
+        } else {
+          const eventType = isHighRiskAndroidTool(name, args) ? 'high_risk_tool_result' : 'tool_executed';
+          auditLog.append({ type: eventType,
+            session: activeSession.id, tool: fullToolName,
+            decision: result.isError ? 'error' : 'allow',
+            by: 'policy', summary: policy.summary, args });
+        }
         sendJson(res, 200, {
           content: result.content,
           isError: Boolean(result.isError)
@@ -978,7 +1041,11 @@ export function createDaemon(options = {}) {
 
       sendJson(res, 404, { error: `Not found: ${method} ${pathname}` });
     } catch (err) {
-      if (err?.code === 'POLICY_DENY') {
+      if (err?.code === 'POLICY_DENY' && err?.tool === 'screenshot') {
+        if (err?.denyZone) {
+          auditLog.append({ type: 'deny_zone_blocked', tool: 'screenshot', decision: 'deny',
+            by: 'policy', summary: err.message || summarizeToolUse('screenshot') });
+        }
         auditLog.append({ type: 'policy_deny', tool: 'screenshot', decision: 'deny',
           by: 'policy', summary: summarizeToolUse('screenshot') });
       }
@@ -992,13 +1059,14 @@ export function createDaemon(options = {}) {
   return {
     sessions,
     pendingApprovals,
+    cdpBridge,
     handleRequest,
     handleUpgrade,
     emitEvent,
     loadSessionsFromDisk,
     v5,
     tickSchedules: (now) => v5.tick(now),
-    shutdown() { if (shuttingDown) return; shuttingDown = true; for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); v5.shutdown(); }
+    shutdown() { if (shuttingDown) return; shuttingDown = true; for (const session of sessions.values()) stopSession(session); adapters.opencode.shutdown(); v2.shutdown(); v3.shutdown(); v4.shutdown(); v5.shutdown(); cdpBridge?.stop?.({ silent: true }).catch?.(() => {}); }
   };
 }
 

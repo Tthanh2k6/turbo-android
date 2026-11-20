@@ -2,7 +2,7 @@
 
 **DEMO XONG 19/11 01:1x (chạy thật trên tablet, xem HUONG_DAN_DEMO.md). Claude sửa: env sạch + runuser (giữ nhóm mạng), android.env cho uiautomator/monkey, pid ngoài /var/run, ui_tree dump+cat có thử lại, thêm open_settings không cần duyệt, ô ảnh màn hình theo chiều ngang. Việc sau demo: GĐ0c THIET_KE.md, adapter Codex/Gemini/opencode, autostart (chờ user), gõ tiếng Việt (IME riêng hoặc clipboard).**
 
-~~ƯU TIÊN ĐÊM 19/11 (user 00:3x): sáng 19/11 phải có bản demo sơ bộ chạy trên tablet.** Theo SPEC_DEMO.md. GĐ0c (THIET_KE.md) dời sau demo.
+~~ƯU TIÊN ĐÊM 19/11 (user 00:3x): sáng 19/11 phải có bản demo sơ bộ chạy trên tablet.~~ Theo SPEC_DEMO.md. GĐ0c (THIET_KE.md) dời sau demo.
 - [x] DEMO-1 agy backend: daemon + MCP android + scripts + test (log scratchpad/agy_ta_backend.log)
 - [x] DEMO-2 agy app: APK Compose 3 màn (log scratchpad/agy_ta_app.log)
 - [x] DEMO-3 Claude: chạy test node, build APK (gradle), cài daemon vào chroot qua adb, chạy thử 'mở Cài đặt → Wi-Fi' qua curl rồi qua app, cài APK + đặt token, sửa lỗi (Codex sau 02:22 nếu cần)
@@ -17,9 +17,9 @@
 - [x] Việc 1.4 (agy + Claude, 19/11 04:5x): adapter Gemini CLI (stream-json) + opencode (serve HTTP/SSE, tự tắt khi nghỉ 15 phút). Claude sửa lỗi làm sập daemon: luồng SSE của opencode bị ngắt → lỗi 'aborted' không ai bắt (thêm bắt lỗi ở res + readline). 48 test qua. Thử thật: Claude chạy như cũ (19 s), Codex/Gemini/opencode báo chưa đăng nhập. Câu hỏi giao thức còn mở: docs/ADAPTERS.md (kiểm khi user đăng nhập).
 - [x] Việc 2.1a (agy + Claude, 19/11 04:5x): app chọn được 4 agent (Sẵn sàng / Chưa đăng nhập + lệnh / Chưa cài), nhớ lựa chọn, nhãn agent trên từng phiên, banner nhắc đăng nhập; Claude sửa màn trống ghi đúng tên agent. Thử thật trên tablet, ảnh chụp ổn. Đã đặt lại mặc định Claude + xoá phiên thử.
 - [x] Việc 2.2 (agy + Claude, 19/11 05:4x): nút ■ DỪNG nổi trên mọi app khi agent chạy (AgentRunService, overlay không chiếm focus) + nút Dừng trong thông báo. Thử thật phát hiện LỖI LỚN: bấm Dừng không dừng được (runuser không chuyển SIGINT cho claude) → Claude sửa: tách nhóm tiến trình, gửi tín hiệu cả nhóm; bỏ báo lỗi giả sau khi dừng. Thử lại: dừng ngay, gửi tin tiếp trong cùng phiên vẫn chạy. Đã cấp quyền hiển thị trên app khác + thông báo qua adb.
-- [ ] Tiếp theo THIET_KE.md mục 9 Đêm 2 (chọn model, repo/worktree): 1.2 TurboImeService gõ tiếng Việt → 1.3 adapter Codex → 1.4 adapter Gemini/opencode.
-- [ ] GĐ1 Codex/agy: daemon root + MCP Android tối thiểu + adapter Claude Code; test qua USB.
-- [ ] GĐ2 agy (UI, đọc skill design) + Codex: APK bản đầu (chat nhiều agent, STOP nổi, duyệt lệnh).
-- [ ] GĐ3 cầu CDP Brave/Chrome Android → turbo-browser-mcp.
-- [ ] GĐ4 root sâu có phân quyền + nhật ký hash.
-- [ ] GĐ5 ổn định, 30 việc thật, số liệu.
+- [x] Tiếp theo THIET_KE.md mục 9 Đêm 2 (chọn model, repo/worktree): 1.2 TurboImeService gõ tiếng Việt → 1.3 adapter Codex → 1.4 adapter Gemini/opencode (xong cùng GĐ1/GĐ2 + thay Gemini CLI bằng Antigravity `agy acp` ngày 19/11).
+- [x] GĐ1 Codex/agy: daemon root + MCP Android tối thiểu + adapter Claude Code; test qua USB (`daemon/turbo-android-d.mjs`, `mcp/android-mcp.mjs`, `daemon/android-tools.mjs`, `daemon/adapters/*`, kiểm thật trên tablet 19/11).
+- [x] GĐ2 agy (UI, đọc skill design) + Codex: APK bản đầu (chat nhiều agent, STOP nổi, duyệt lệnh, quản lý v2–v6 và GĐ3/GĐ4 UI trên `app/`).
+- [x] GĐ3 cầu CDP Brave/Chrome Android → `turbo-browser-mcp`: `daemon/cdp-bridge.mjs` trên cổng `9333` (chặn `8765`/`9222`/`9224`), token RAM 32-hex mỗi lần bật, `/api/browser/status|start|stop`, tiêm runtime cho 4 adapter, UI trong `McpScreen.kt`/`SettingsScreen.kt`, kiểm tự động trong `test/cdp-bridge.test.mjs`.
+- [x] GĐ4 root sâu có phân quyền + nhật ký hash: 6 công cụ (`settings_get`, `settings_put`, `app_manage`, `root_file`, `system_diagnostics`, `power_saver`) với hard-deny bất biến qua mọi chế độ, `GET /api/audit?limit=50` + `/api/audit/verify`, UI kiểm tra tampering trong `SettingsScreen.kt`/`SettingsHubScreen.kt`, kiểm tự động `test/gd4-root-audit.test.mjs` (135 pass, 0 fail, 1 skipped Windows EPERM symlink trong `test/*.test.mjs`).
+- [x] GĐ5 ổn định, 30 việc thật, số liệu: `benchmarks/real-30/` đạt 30/30 PASS ở chế độ `--harness` (Claude Haiku + daemon thật + `android-mcp` + CDP bridge `9333` + `turbo-browser-mcp` + Chromium headless + shell harness có trạng thái; 101 turns, 74 toolCalls, 3,050,097 inputTokens, 11,929 outputTokens, $0.05658, 191.12s, audit chain valid). Xem `BAO_CAO_GD5_30_VIEC.md` và lệnh chạy lại trên tablet `--device HA25FTS2`.

@@ -403,13 +403,25 @@ export function createAgyAdapter(ctx) {
     }
 
     if (policy.decision === 'deny') {
+      if (policy.denyZone) {
+        ctx.auditLog.append({
+          type: 'deny_zone_blocked',
+          session: s.id,
+          tool: info.tool,
+          decision: 'deny',
+          by: 'policy',
+          summary: policy.reason || policy.summary,
+          args: info.input
+        });
+      }
       ctx.auditLog.append({
         type: 'policy_deny',
         session: s.id,
         tool: info.tool,
         decision: 'deny',
         by: 'policy',
-        summary: policy.summary
+        summary: policy.summary,
+        args: info.input
       });
       if (!st.closed) {
         write(st, {
@@ -686,9 +698,16 @@ export function createAgyAdapter(ctx) {
   }
 
   async function start(s) {
+    const browserMcpSig = ctx.browserMcpSig?.() || '';
     let st = states.get(s.id);
-    if (st && !st.closed && !st.stopped && st.initialized) return st;
+    if (st && !st.closed && !st.stopped && st.initialized) {
+      if ((st.browserMcpSig || '') === browserMcpSig) return st;
+      st.stopped = true;
+      clearPending(st);
+      stopProcess(s);
+    }
     st = newState(s);
+    st.browserMcpSig = browserMcpSig;
     const mcpServers = agyMcpServers(s, ctx);
     launch(s, st);
 

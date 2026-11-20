@@ -25,6 +25,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -35,6 +36,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -46,6 +48,9 @@ import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 fun SettingsScreen(
@@ -74,6 +79,10 @@ fun SettingsScreen(
     var settingsError by remember { mutableStateOf<String?>(null) }
     var showDefaultCwdPicker by rememberSaveable { mutableStateOf(false) }
     var showAllOverride by rememberSaveable(selectedSection) { mutableStateOf(false) }
+    var browserRefreshTick by remember { mutableIntStateOf(0) }
+
+    val effectiveUrl = urlInput.ifBlank { initialUrl }
+    val effectiveToken = tokenInput.ifBlank { initialToken }
 
     val effectiveSection = if (showAllOverride || selectedSection.isBlank()) "all" else selectedSection
     val showAppearance = effectiveSection == "all" || effectiveSection == "appearance"
@@ -141,6 +150,9 @@ fun SettingsScreen(
             }
             res.onSuccess { updated ->
                 onUpdateDaemonSettings(updated)
+                if (browserEnabled != null) {
+                    browserRefreshTick++
+                }
             }.onFailure { err ->
                 settingsError = "Không lưu được cài đặt daemon: ${err.message}"
             }
@@ -155,8 +167,8 @@ fun SettingsScreen(
         // Top bar
         val (sectionTitle, sectionSubtitle) = when (effectiveSection) {
             "appearance" -> "Giao diện & Hiển thị" to "Chế độ nền tối/sáng, 6 màu nhấn chủ đạo, tỷ lệ cỡ chữ và mật độ thu gọn"
-            "safety" -> "An toàn & Phê duyệt" to "5 chế độ phê duyệt công cụ (Hỏi từng bước, Tự sửa tệp, Lập kế hoạch, Tự động, Bỏ qua hỏi), thư mục và agent mặc định"
-            "browser" -> "Điều khiển Trình duyệt" to "Cầu nối Chrome / Brave qua giao thức CDP (cờ browserEnabled)"
+            "safety" -> "An toàn & Phê duyệt" to "5 chế độ phê duyệt, quy tắc cứng và nhật ký kiểm toán băm"
+            "browser" -> "Điều khiển Trình duyệt" to "Cầu nối Chrome / Brave qua giao thức CDP (turbo-browser-mcp)"
             "notifications" -> "Thông báo & Hiển thị nổi" to "Thông báo khi hoàn tất lượt chạy và quyền nút DỪNG nổi trên ứng dụng khác"
             "connection" -> "Kết nối Daemon" to "Địa chỉ HTTP cục bộ và khoá xác thực Bearer token (/etc/turbo-android/token)"
             "about" -> "Giới thiệu & Phiên bản" to "Phiên bản APK, Daemon, Debian 13 chroot và các CLI tác nhân AI"
@@ -464,175 +476,134 @@ fun SettingsScreen(
             }
 
             // ───────────────────────────── 2. AN TOÀN (PERMISSION MODES & HARD RULES) ─────────────────────────────
-            if (showSafety) Column(
-                modifier = Modifier
-                    .widthIn(max = 720.dp)
-                    .fillMaxWidth()
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
-            ) {
-                Text(
-                    text = "2. AN TOÀN & CHẾ ĐỘ PHÊ DUYỆT (/VAR/LIB/TURBO-ANDROID/SETTINGS.JSON)",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.6.sp,
-                )
-                Spacer(Modifier.height(12.dp))
-
-                SafetyPermissionModesSection(
-                    selectedModeId = daemonSettings.permissionMode,
-                    onSelectMode = { modeId ->
-                        val legacyLevel = if (modeId == "manual") "strict" else "easy"
-                        patchServerSettings(
-                            permissionMode = modeId,
-                            approvalLevel = legacyLevel,
-                        )
-                    },
-                )
-
-                Spacer(Modifier.height(14.dp))
-
-                // Thư mục làm việc mặc định (defaultCwd) & Agent mặc định (defaultAgent)
-                Text(
-                    text = "Thư mục làm việc mặc định (defaultCwd)",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(
+            if (showSafety) {
+                Column(
                     modifier = Modifier
+                        .widthIn(max = 720.dp)
                         .fillMaxWidth()
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .clickable { showDefaultCwdPicker = true }
-                        .padding(horizontal = 13.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .surfaceCard(radius = CardRadius, bg = CardSurface)
+                        .padding(18.dp),
                 ) {
-                    LineIcon(Ic.FOLDER, ClaudeAmber, size = 16.dp)
-                    Spacer(Modifier.width(9.dp))
                     Text(
-                        text = daemonSettings.defaultCwd,
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "Chọn thư mục…",
-                        color = ClaudeAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-
-                Spacer(Modifier.height(12.dp))
-
-                Text(
-                    text = "Agent mặc định khi tạo phiên mới",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.height(6.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    listOf("claude", "codex", "agy", "opencode").forEach { ag ->
-                        val vis = agentVisualFor(ag)
-                        val active = daemonSettings.defaultAgent.equals(ag, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(36.dp)
-                                .surfaceCard(
-                                    radius = 9.dp,
-                                    bg = if (active) vis.tint.copy(alpha = 0.16f) else CodeSurface,
-                                    borderColor = if (active) vis.tint.copy(alpha = 0.55f) else Hairline,
-                                )
-                                .clickable { patchServerSettings(defaultAgent = ag) },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = vis.shortBadge,
-                                color = if (active) vis.tint else TextSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            )
-                        }
-                    }
-                }
-            }
-
-            // ───────────────────────────── 3. TRÌNH DUYỆT (BROWSER CDP BRIDGE) ─────────────────────────────
-            if (showBrowser) Column(
-                modifier = Modifier
-                    .widthIn(max = 720.dp)
-                    .fillMaxWidth()
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "3. ĐIỀU KHIỂN TRÌNH DUYỆT (BROWSER)",
+                        text = "2. AN TOÀN & CHẾ ĐỘ PHÊ DUYỆT (/VAR/LIB/TURBO-ANDROID/SETTINGS.JSON)",
                         color = TextMuted,
                         fontSize = 11.sp,
                         fontWeight = FontWeight.SemiBold,
                         letterSpacing = 0.6.sp,
-                        modifier = Modifier.weight(1f),
                     )
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(StatusAmber.copy(alpha = 0.16f))
-                            .border(1.dp, StatusAmber.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = "SẮP CÓ",
-                            color = StatusAmber,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(12.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(radius = 11.dp, bg = CodeSurface)
-                        .padding(horizontal = 14.dp, vertical = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconTile(Ic.GLOBE, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "Cho phép Agent kết nối trình duyệt (browserEnabled)",
-                            color = TextPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Spacer(Modifier.height(3.dp))
-                        Text(
-                            text = "Sắp có: Cờ cấu hình đã được lưu vào settings.json. Cầu nối Chrome / Brave qua giao thức CDP đang được hoàn thiện cho đợt cập nhật tiếp theo.",
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    AppSwitch(
-                        checked = daemonSettings.browserEnabled,
-                        onCheckedChange = { enabled ->
-                            patchServerSettings(browserEnabled = enabled)
+                    Spacer(Modifier.height(12.dp))
+
+                    SafetyPermissionModesSection(
+                        selectedModeId = daemonSettings.permissionMode,
+                        onSelectMode = { modeId ->
+                            val legacyLevel = if (modeId == "manual") "strict" else "easy"
+                            patchServerSettings(
+                                permissionMode = modeId,
+                                approvalLevel = legacyLevel,
+                            )
                         },
                     )
+
+                    Spacer(Modifier.height(14.dp))
+
+                    // Thư mục làm việc mặc định (defaultCwd) & Agent mặc định (defaultAgent)
+                    Text(
+                        text = "Thư mục làm việc mặc định (defaultCwd)",
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .surfaceCard(radius = 10.dp, bg = CodeSurface)
+                            .clickable { showDefaultCwdPicker = true }
+                            .padding(horizontal = 13.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        LineIcon(Ic.FOLDER, ClaudeAmber, size = 16.dp)
+                        Spacer(Modifier.width(9.dp))
+                        Text(
+                            text = daemonSettings.defaultCwd,
+                            color = TextPrimary,
+                            fontSize = 13.sp,
+                            fontFamily = FontFamily.Monospace,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        Text(
+                            text = "Chọn thư mục…",
+                            color = ClaudeAmber,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.Bold,
+                        )
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+
+                    Text(
+                        text = "Agent mặc định khi tạo phiên mới",
+                        color = TextSecondary,
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        listOf("claude", "codex", "agy", "opencode").forEach { ag ->
+                            val vis = agentVisualFor(ag)
+                            val active = daemonSettings.defaultAgent.equals(ag, ignoreCase = true)
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(36.dp)
+                                    .surfaceCard(
+                                        radius = 9.dp,
+                                        bg = if (active) vis.tint.copy(alpha = 0.16f) else CodeSurface,
+                                        borderColor = if (active) vis.tint.copy(alpha = 0.55f) else Hairline,
+                                    )
+                                    .clickable { patchServerSettings(defaultAgent = ag) },
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = vis.shortBadge,
+                                    color = if (active) vis.tint else TextSecondary,
+                                    fontSize = 12.sp,
+                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+                                )
+                            }
+                        }
+                    }
                 }
+
+                AuditHashChainCard(
+                    daemonUrl = effectiveUrl,
+                    daemonToken = effectiveToken,
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .fillMaxWidth(),
+                )
+            }
+
+            // ───────────────────────────── 3. TRÌNH DUYỆT (BROWSER CDP BRIDGE) ─────────────────────────────
+            if (showBrowser) {
+                BrowserCdpBridgeCard(
+                    daemonUrl = effectiveUrl,
+                    daemonToken = effectiveToken,
+                    browserEnabled = daemonSettings.browserEnabled,
+                    refreshTrigger = browserRefreshTick,
+                    sectionEyebrow = "3. CẦU NỐI TRÌNH DUYỆT (TURBO-BROWSER-MCP)",
+                    onToggleBrowserEnabled = { enabled ->
+                        patchServerSettings(browserEnabled = enabled)
+                    },
+                    modifier = Modifier
+                        .widthIn(max = 720.dp)
+                        .fillMaxWidth(),
+                )
             }
 
             // ───────────────────────────── 4. THÔNG BÁO & NÚT DỪNG NỔI ─────────────────────────────
@@ -1085,5 +1056,712 @@ private fun ThemeFamilyPicker(selectedId: String, showDark: Boolean, onSelect: (
                 repeat(4 - row.size) { Spacer(Modifier.weight(1f)) }
             }
         }
+    }
+}
+
+@Composable
+fun BrowserCdpBridgeCard(
+    daemonUrl: String,
+    daemonToken: String,
+    browserEnabled: Boolean,
+    refreshTrigger: Int = 0,
+    sectionEyebrow: String = "CẦU NỐI TRÌNH DUYỆT (TURBO-BROWSER-MCP)",
+    onToggleBrowserEnabled: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val scope = rememberCoroutineScope()
+    var status by remember { mutableStateOf<BrowserBridgeStatus?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var actionBusy by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+
+    fun fetchStatus(clearError: Boolean = true) {
+        loading = true
+        if (clearError) errorMsg = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.getBrowserStatus(daemonUrl, daemonToken)
+            }
+            loading = false
+            res.onSuccess { st ->
+                status = st
+            }.onFailure { err ->
+                errorMsg = "Không kiểm tra được cầu nối CDP: ${err.message}"
+            }
+        }
+    }
+
+    fun startBridge(pkg: String? = null, socket: String? = null) {
+        if (actionBusy) return
+        actionBusy = true
+        errorMsg = null
+        if (!browserEnabled) {
+            onToggleBrowserEnabled(true)
+        }
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.startBrowserBridge(daemonUrl, daemonToken, pkg = pkg, socket = socket)
+            }
+            actionBusy = false
+            res.onSuccess { st ->
+                status = st
+            }.onFailure { err ->
+                errorMsg = err.message ?: "Không khởi động được cầu nối CDP"
+                fetchStatus(clearError = false)
+            }
+        }
+    }
+
+    fun stopBridge() {
+        if (actionBusy) return
+        actionBusy = true
+        errorMsg = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.stopBrowserBridge(daemonUrl, daemonToken)
+            }
+            actionBusy = false
+            res.onSuccess { st ->
+                status = st
+            }.onFailure { err ->
+                errorMsg = err.message ?: "Không tắt được cầu nối CDP"
+            }
+        }
+    }
+
+    LaunchedEffect(daemonUrl, daemonToken, refreshTrigger) {
+        fetchStatus()
+    }
+
+    val effectiveEnabled = status?.enabled ?: browserEnabled
+    val isRunning = status?.running == true
+    val browsers = status?.browsers.orEmpty()
+    val (badgeText, badgeColor) = when {
+        isRunning -> "Đang chạy cổng ${status?.port ?: 9333}" to StatusGreen
+        !effectiveEnabled -> "Đã tắt" to TextMuted
+        browsers.isEmpty() -> "Chưa mở Brave/Chrome" to StatusAmber
+        else -> "Chưa kết nối" to StatusAmber
+    }
+
+    Column(
+        modifier = modifier
+            .surfaceCard(
+                radius = CardRadius,
+                bg = CardSurface,
+                borderColor = if (isRunning) StatusGreen.copy(alpha = 0.4f) else Hairline,
+            )
+            .padding(18.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = sectionEyebrow,
+                color = TextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(badgeColor.copy(alpha = 0.14f))
+                    .border(1.dp, badgeColor.copy(alpha = 0.42f), CircleShape)
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(badgeColor, size = 6.dp)
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = badgeText,
+                    color = badgeColor,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .surfaceCard(radius = 11.dp, bg = CodeSurface)
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            IconTile(
+                d = Ic.GLOBE,
+                color = if (isRunning) StatusGreen else ClaudeAmber,
+                boxSize = 36.dp,
+                radius = 10.dp,
+                iconSize = 18.dp,
+            )
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = "Cho phép Agent điều khiển trình duyệt (turbo-browser)",
+                    color = TextPrimary,
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+                Spacer(Modifier.height(3.dp))
+                val detailText = when {
+                    isRunning -> "Đã gắn ${status?.selectedSocket ?: "socket"} → 127.0.0.1:${status?.port ?: 9333} (token phiên cục bộ, không lộ ra ngoài)."
+                    !effectiveEnabled -> "Bật công tắc để khởi chạy cầu nối CDP tới Chrome / Brave đang mở trên máy."
+                    browsers.isEmpty() -> "Hãy mở Brave hoặc Chrome (bật DevTools) rồi bấm Làm mới hoặc Kết nối lại."
+                    else -> "Phát hiện ${browsers.size} socket DevTools hợp lệ. Chọn trình duyệt bên dưới hoặc bấm Kết nối lại."
+                }
+                Text(
+                    text = detailText,
+                    color = TextSecondary,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+            Spacer(Modifier.width(12.dp))
+            AppSwitch(
+                checked = browserEnabled,
+                enabled = !actionBusy,
+                onCheckedChange = { enabled ->
+                    onToggleBrowserEnabled(enabled)
+                    if (!enabled && isRunning) {
+                        stopBridge()
+                    }
+                },
+            )
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Text(
+            text = "TRÌNH DUYỆT PHÁT HIỆN (${browsers.size})",
+            color = TextMuted,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.5.sp,
+        )
+        Spacer(Modifier.height(6.dp))
+
+        if (browsers.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .surfaceCard(radius = 10.dp, bg = CodeSurface)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "Chưa phát hiện gói Brave hoặc Chrome nào đang mở DevTools socket.",
+                    color = TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        } else {
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                browsers.forEach { target ->
+                    val isSelected = isRunning && status?.selectedSocket == target.socket
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .surfaceCard(
+                                radius = 10.dp,
+                                bg = if (isSelected) StatusGreen.copy(alpha = 0.09f) else CodeSurface,
+                                borderColor = if (isSelected) StatusGreen.copy(alpha = 0.45f) else Hairline,
+                            )
+                            .clickable(enabled = !actionBusy) {
+                                startBridge(
+                                    pkg = if (target.socket.isEmpty()) target.pkg.ifEmpty { null } else null,
+                                    socket = target.socket.ifEmpty { null },
+                                )
+                            }
+                            .padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        StatusDot(if (isSelected) StatusGreen else GeminiBlue, size = 7.dp)
+                        Spacer(Modifier.width(9.dp))
+                        Column(Modifier.weight(1f)) {
+                            Text(
+                                text = target.pkg.ifEmpty { "Trình duyệt DevTools" },
+                                color = TextPrimary,
+                                fontSize = 12.5.sp,
+                                fontWeight = FontWeight.SemiBold,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = buildString {
+                                    append(target.socket.ifEmpty { "socket" })
+                                    if (target.pid != null) append(" · PID ${target.pid}")
+                                },
+                                color = TextMuted,
+                                fontSize = 11.sp,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Spacer(Modifier.width(8.dp))
+                        Box(
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .background(
+                                    if (isSelected) StatusGreen.copy(alpha = 0.16f) else ClaudeAmber.copy(alpha = 0.14f),
+                                )
+                                .padding(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = if (isSelected) "Đang gắn" else "Gắn cầu",
+                                color = if (isSelected) StatusGreen else ClaudeAmber,
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold,
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        val visibleError = errorMsg ?: status?.lastError
+        if (!visibleError.isNullOrBlank()) {
+            Spacer(Modifier.height(10.dp))
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .surfaceCard(
+                        radius = 10.dp,
+                        bg = DangerRed.copy(alpha = 0.12f),
+                        borderColor = DangerRed.copy(alpha = 0.45f),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+            ) {
+                Text(
+                    text = visibleError,
+                    color = DangerRed,
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
+                    .clickable(enabled = !loading && !actionBusy) { fetchStatus() },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (loading) {
+                    SpinningRing(color = ClaudeAmber, size = 14.dp)
+                } else {
+                    LineIcon(Ic.REFRESH, TextPrimary, size = 14.dp)
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = "Làm mới",
+                    color = TextPrimary,
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(ClaudeAmber)
+                    .clickable(enabled = !actionBusy) { startBridge() },
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.Center,
+            ) {
+                if (actionBusy) {
+                    SpinningRing(color = Color(0xFF0B0C0E), size = 14.dp)
+                } else {
+                    LineIcon(Ic.PLUG, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.dp)
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (actionBusy) "Đang nối…" else "Kết nối lại",
+                    color = Color(0xFF0B0C0E),
+                    fontSize = 12.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+
+            if (isRunning) {
+                Box(
+                    modifier = Modifier
+                        .height(38.dp)
+                        .surfaceCard(
+                            radius = 10.dp,
+                            bg = DangerRed.copy(alpha = 0.12f),
+                            borderColor = DangerRed.copy(alpha = 0.4f),
+                        )
+                        .clickable(enabled = !actionBusy) { stopBridge() }
+                        .padding(horizontal = 12.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = "Ngắt cầu",
+                        color = DangerRed,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+fun AuditHashChainCard(
+    daemonUrl: String,
+    daemonToken: String,
+    modifier: Modifier = Modifier,
+) {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    var report by remember { mutableStateOf<AuditReport?>(null) }
+    var loading by remember { mutableStateOf(false) }
+    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var showAllEntries by remember { mutableStateOf(false) }
+
+    fun verifyNow() {
+        loading = true
+        errorMsg = null
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.getAuditReport(
+                    baseUrl = daemonUrl,
+                    token = daemonToken,
+                    limit = 50,
+                    context = context,
+                )
+            }
+            loading = false
+            res.onSuccess { rep ->
+                report = rep
+            }.onFailure { err ->
+                errorMsg = "Không đọc được nhật ký kiểm toán: ${err.message}"
+            }
+        }
+    }
+
+    LaunchedEffect(daemonUrl, daemonToken) {
+        verifyNow()
+    }
+
+    val currentReport = report
+    val isTampered = currentReport?.tamperDetected == true || (currentReport != null && !currentReport.valid)
+    val (badgeText, badgeColor) = when {
+        currentReport == null -> "Chưa kiểm tra" to TextMuted
+        isTampered -> "Cảnh báo chuỗi băm" to DangerRed
+        else -> "Chuỗi băm hợp lệ · ${currentReport.count} bản ghi" to StatusGreen
+    }
+
+    Column(
+        modifier = modifier
+            .surfaceCard(
+                radius = CardRadius,
+                bg = CardSurface,
+                borderColor = if (isTampered) DangerRed.copy(alpha = 0.6f) else Hairline,
+            )
+            .padding(18.dp),
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = "NHẬT KÝ KIỂM TOÁN BẢO MẬT (HASH-CHAIN)",
+                color = TextMuted,
+                fontSize = 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                letterSpacing = 0.6.sp,
+                modifier = Modifier.weight(1f),
+            )
+            Row(
+                modifier = Modifier
+                    .clip(CircleShape)
+                    .background(badgeColor.copy(alpha = 0.14f))
+                    .border(1.dp, badgeColor.copy(alpha = 0.42f), CircleShape)
+                    .padding(horizontal = 9.dp, vertical = 3.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                StatusDot(badgeColor, size = 6.dp)
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    text = badgeText,
+                    color = badgeColor,
+                    fontSize = 10.5.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        if (isTampered && currentReport != null) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .surfaceCard(
+                        radius = 11.dp,
+                        bg = DangerRed.copy(alpha = 0.14f),
+                        borderColor = DangerRed.copy(alpha = 0.65f),
+                    )
+                    .padding(12.dp),
+                verticalAlignment = Alignment.Top,
+            ) {
+                IconTile(Ic.SHIELD_ALERT, DangerRed, boxSize = 34.dp, radius = 9.dp, iconSize = 17.dp)
+                Spacer(Modifier.width(10.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "CẢNH BÁO TOÀN VẸN NHẬT KÝ BỊ XÂM PHẠM",
+                        color = DangerRed,
+                        fontSize = 12.5.sp,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Spacer(Modifier.height(3.dp))
+                    Text(
+                        text = currentReport.tamperReason.ifEmpty {
+                            "Chuỗi băm không hợp lệ hoặc không khớp mốc đã lưu."
+                        },
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "Mốc máy: #${currentReport.savedHeadSeq} · Daemon: #${currentReport.headSeq}",
+                        color = TextMuted,
+                        fontSize = 11.sp,
+                        fontFamily = FontFamily.Monospace,
+                    )
+                }
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        if (errorMsg != null) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .surfaceCard(
+                        radius = 10.dp,
+                        bg = DangerRed.copy(alpha = 0.12f),
+                        borderColor = DangerRed.copy(alpha = 0.45f),
+                    )
+                    .padding(horizontal = 12.dp, vertical = 9.dp),
+            ) {
+                Text(text = errorMsg.orEmpty(), color = DangerRed, fontSize = 12.sp)
+            }
+            Spacer(Modifier.height(10.dp))
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .surfaceCard(radius = 11.dp, bg = CodeSurface)
+                .padding(horizontal = 13.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    text = if (currentReport != null) {
+                        val shortHash = currentReport.headHash.ifEmpty { "000000000000" }.take(12)
+                        "Đỉnh chuỗi: #${currentReport.headSeq} · SHA-256 $shortHash…"
+                    } else {
+                        "Đang tải chuỗi băm kiểm toán…"
+                    },
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontFamily = FontFamily.Monospace,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    text = "/var/log/turbo-android/audit.jsonl · Đối chiếu mốc cục bộ tự động",
+                    color = TextMuted,
+                    fontSize = 11.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Row(
+                modifier = Modifier
+                    .height(34.dp)
+                    .surfaceCard(
+                        radius = 9.dp,
+                        bg = ElevatedSurface,
+                        borderColor = ClaudeAmber.copy(alpha = 0.45f),
+                    )
+                    .clickable(enabled = !loading) { verifyNow() }
+                    .padding(horizontal = 11.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (loading) {
+                    SpinningRing(color = ClaudeAmber, size = 13.dp)
+                } else {
+                    LineIcon(Ic.SHIELD_ALERT, ClaudeAmber, size = 14.dp)
+                }
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    text = if (loading) "Đang kiểm…" else "Kiểm tra ngay",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+
+        val entries = currentReport?.entries.orEmpty()
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "SỰ KIỆN NHẠY CẢM GẦN ĐÂY (${entries.size})",
+            color = TextMuted,
+            fontSize = 10.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            letterSpacing = 0.5.sp,
+        )
+        Spacer(Modifier.height(6.dp))
+
+        if (entries.isEmpty()) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .surfaceCard(radius = 10.dp, bg = CodeSurface)
+                    .padding(horizontal = 12.dp, vertical = 10.dp),
+            ) {
+                Text(
+                    text = "Chưa có bản ghi kiểm toán nào.",
+                    color = TextMuted,
+                    fontSize = 12.sp,
+                )
+            }
+        } else {
+            val visibleEntries = if (showAllEntries) entries else entries.take(12)
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                visibleEntries.forEach { entry ->
+                    AuditEntryRow(entry = entry)
+                }
+            }
+            if (entries.size > 12) {
+                Spacer(Modifier.height(8.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(34.dp)
+                        .surfaceCard(radius = 9.dp, bg = CodeSurface)
+                        .clickable { showAllEntries = !showAllEntries },
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Text(
+                        text = if (showAllEntries) "Thu gọn danh sách" else "Xem tất cả ${entries.size} bản ghi",
+                        color = ClaudeAmber,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun AuditEntryRow(entry: AuditEntry) {
+    val decLower = entry.decision.trim().lowercase()
+    val (decLabel, decColor) = when (decLower) {
+        "allow", "allowed", "ok", "pass" -> "CHO PHÉP" to StatusGreen
+        "deny", "denied", "blocked", "block" -> "TỪ CHỐI" to DangerRed
+        "error", "fail", "failed" -> "LỖI" to DangerRed
+        "ask", "prompt", "pending" -> "HỎI DUYỆT" to StatusAmber
+        else -> (entry.decision.ifEmpty { entry.type }.uppercase().take(10)) to TextSecondary
+    }
+    val toolOrEvent = entry.tool.ifEmpty { entry.type }.ifEmpty { "event" }
+    val timeLabel = formatAuditTimestamp(entry.ts)
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .surfaceCard(radius = 10.dp, bg = CodeSurface)
+            .padding(horizontal = 12.dp, vertical = 9.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = timeLabel,
+                color = TextMuted,
+                fontSize = 11.sp,
+                fontFamily = FontFamily.Monospace,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = toolOrEvent,
+                color = TextPrimary,
+                fontSize = 12.sp,
+                fontFamily = FontFamily.Monospace,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            Spacer(Modifier.width(8.dp))
+            Box(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(6.dp))
+                    .background(decColor.copy(alpha = 0.14f))
+                    .border(1.dp, decColor.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
+                    .padding(horizontal = 7.dp, vertical = 2.dp),
+            ) {
+                Text(
+                    text = decLabel,
+                    color = decColor,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                )
+            }
+        }
+        if (entry.summary.isNotEmpty()) {
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = entry.summary,
+                color = TextSecondary,
+                fontSize = 11.5.sp,
+                lineHeight = 16.sp,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        Spacer(Modifier.height(3.dp))
+        Text(
+            text = buildString {
+                append("#${entry.seq}")
+                if (entry.type.isNotEmpty() && entry.type != toolOrEvent) append(" · ${entry.type}")
+                if (entry.by.isNotEmpty()) append(" · bởi ${entry.by}")
+            },
+            color = TextMuted,
+            fontSize = 10.5.sp,
+            fontFamily = FontFamily.Monospace,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+        )
+    }
+}
+
+private fun formatAuditTimestamp(rawTs: String): String {
+    val ms = parseIsoMillis(rawTs) ?: return rawTs.take(8).ifEmpty { "--:--:--" }
+    return try {
+        SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date(ms))
+    } catch (_: Exception) {
+        rawTs.take(8)
     }
 }
