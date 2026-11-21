@@ -195,10 +195,11 @@ async function liveFixture(t, agent) {
     }
   });
   const server = http.createServer(daemon.handleRequest);
+  server.keepAliveTimeout = 60_000;
   await new Promise(r => server.listen(0, '127.0.0.1', r));
   async function request(route, method = 'GET', body, headers = {}) {
     const res = await fetch(`http://127.0.0.1:${server.address().port}${route}`, { method,
-      headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json', ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+      headers: { Authorization: 'Bearer secret', 'Content-Type': 'application/json', Connection: 'close', ...headers }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     return { status: res.status, body: await res.json() };
   }
   t.after(async () => {

@@ -162,10 +162,13 @@ See `docs/GD3_GD4_API.md` for full schemas.
 ## 11. Verification and device checks
 
 Run the commands in `agent.md`:
-- `node --test test/*.test.mjs`: covers v2-v5, security, Unicode IME, GĐ3 CDP bridge (`test/cdp-bridge.test.mjs`), and GĐ4 root tools/audit (`test/gd4-root-audit.test.mjs`). On Windows, one symlink test in `test/security.test.mjs` skips due to `EPERM` symlink privilege.
-- Device checks still required on `HA25FTS2`: real chroot execution (`node 22`, UID 10297 `thanh` isolation), `/proc/1/net/unix` Brave/Chrome DevTools socket forwarding, and `node benchmarks/real-30/run-30-tasks.mjs --device HA25FTS2`.
+- `node --test test/*.test.mjs`: covers v2-v5, security, Unicode IME, GĐ3 CDP bridge (`test/cdp-bridge.test.mjs`), GĐ4 root tools/audit (`test/gd4-root-audit.test.mjs`), and operational scripts (`test/watchdog.test.mjs`). On Windows, one symlink test in `test/security.test.mjs` skips due to `EPERM` symlink privilege.
+- Operational scripts (`scripts/watchdog.sh`, `scripts/start.sh`, `scripts/stop.sh`, `scripts/install.sh`, `scripts/disable-cloudcli.sh`): supervise `turbo-android-d` with `oom_score_adj` (`-500`/`-300`), 5 MB log rotation, `turbo_prev_ime` recovery, exponential backoff (`2s -> 5s -> 15s -> 60s`), `stop.flag` clean shutdown, and an opt-in `--confirm` script to stop CloudCLI (port 3001).
+- Device checks still required on `HA25FTS2`: real chroot execution (`node 22`, UID 10297 `thanh` isolation), `/proc/1/net/unix` Brave/Chrome DevTools socket forwarding, watchdog `kill -9` auto-restart verification, and `node benchmarks/real-30/run-30-tasks.mjs --device HA25FTS2`.
 
 ## 12. Documentation changelog
+
+- 2026-11-21: Added `scripts/watchdog.sh`, updated `scripts/start.sh`/`stop.sh`/`install.sh`, added manual `scripts/disable-cloudcli.sh`, and added `test/watchdog.test.mjs`.
 
 - 2026-11-20: Documented GĐ3 CDP browser bridge (`daemon/cdp-bridge.mjs`, `/api/browser/*`), GĐ4 structured root tools and `/api/audit`, and the GĐ5 30-task benchmark (`benchmarks/real-30/`, `BAO_CAO_GD5_30_VIEC.md`, `TASKS.md`).
 - 2026-11-19: Replaced the `gemini` (`Gemini CLI`) agent with `agy` (`Antigravity (agy)`) over `agy acp` (JSON-RPC 2.0 ACP) across the daemon, MCP registry, skills, usage, tests (`test/adapters-agy.test.mjs`), and Android app.
