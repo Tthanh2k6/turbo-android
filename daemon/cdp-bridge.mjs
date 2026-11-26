@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import http from 'node:http';
 import net from 'node:net';
 import path from 'node:path';
-import { isDenyZonePackage, policyDenied } from './deny-zones.mjs';
+import { isDenyZonePackage, policyDenied, resolveAndroidLang } from './deny-zones.mjs';
 import { oneLine } from './agent-policy.mjs';
 
 export const DEFAULT_CDP_PORT = 9333;
@@ -550,11 +550,16 @@ export function createCdpBridge(options = {}) {
   }
 
   async function start({ socket, pkg, port } = {}) {
+    const isVi = resolveAndroidLang(options.lang) === 'vi';
+    const t = (en, vi) => (isVi ? vi : en);
     const targetPort = port !== undefined ? validateCdpPort(port, { allowZero: false }) : configuredPort;
     if (pkg !== undefined && pkg !== null && String(pkg).trim()) {
       const pkgStr = String(pkg).trim();
       if (isDenyZonePackage(pkgStr)) {
-        const msg = `Từ chối gắn cầu CDP: ${pkgStr} thuộc vùng cấm.`;
+        const msg = t(
+          `Denied attaching CDP bridge: ${pkgStr} is in a deny zone (vùng cấm).`,
+          `Từ chối gắn cầu CDP: ${pkgStr} thuộc vùng cấm.`
+        );
         lastError = msg;
         auditLog?.append({
           type: 'deny_zone_blocked',
@@ -574,7 +579,10 @@ export function createCdpBridge(options = {}) {
       const pkgNeedle = String(pkg).trim().toLowerCase();
       chosen = discovered.find((b) => b.pkg.toLowerCase() === pkgNeedle);
       if (!chosen) {
-        const msg = `Không tìm thấy socket DevTools cho ${pkg}`;
+        const msg = t(
+          `No DevTools socket found for ${pkg}`,
+          `Không tìm thấy socket DevTools cho ${pkg}`
+        );
         lastError = msg;
         throw Object.assign(new Error(msg), { status: 404 });
       }
@@ -582,7 +590,10 @@ export function createCdpBridge(options = {}) {
       const normSocket = String(socket).trim().startsWith('@') ? String(socket).trim() : `@${String(socket).trim()}`;
       chosen = discovered.find((b) => b.socket === normSocket);
       if (!chosen) {
-        const msg = `Không tìm thấy socket DevTools ${normSocket}`;
+        const msg = t(
+          `No DevTools socket found: ${normSocket}`,
+          `Không tìm thấy socket DevTools ${normSocket}`
+        );
         lastError = msg;
         throw Object.assign(new Error(msg), { status: 404 });
       }
@@ -592,7 +603,10 @@ export function createCdpBridge(options = {}) {
       if (!chosen) {
         const denied = discovered.find((b) => isDenyZonePackage(b.pkg));
         if (denied) {
-          const msg = `Từ chối gắn cầu CDP: ${denied.pkg} (${denied.socket}) thuộc vùng cấm.`;
+          const msg = t(
+            `Denied attaching CDP bridge: ${denied.pkg} (${denied.socket}) is in a deny zone (vùng cấm).`,
+            `Từ chối gắn cầu CDP: ${denied.pkg} (${denied.socket}) thuộc vùng cấm.`
+          );
           lastError = msg;
           auditLog?.append({
             type: 'deny_zone_blocked',
@@ -603,14 +617,20 @@ export function createCdpBridge(options = {}) {
           });
           throw policyDenied(msg);
         }
-        const msg = 'Chưa phát hiện trình duyệt Brave/Chrome nào đang mở DevTools';
+        const msg = t(
+          'No active Brave/Chrome browser with DevTools socket detected',
+          'Chưa phát hiện trình duyệt Brave/Chrome nào đang mở DevTools'
+        );
         lastError = msg;
         throw Object.assign(new Error(msg), { status: 404 });
       }
     }
 
     if (isDenyZonePackage(chosen.pkg)) {
-      const msg = `Từ chối gắn cầu CDP: ${chosen.pkg} (${chosen.socket}) thuộc vùng cấm.`;
+      const msg = t(
+        `Denied attaching CDP bridge: ${chosen.pkg} (${chosen.socket}) is in a deny zone (vùng cấm).`,
+        `Từ chối gắn cầu CDP: ${chosen.pkg} (${chosen.socket}) thuộc vùng cấm.`
+      );
       lastError = msg;
       auditLog?.append({
         type: 'deny_zone_blocked',

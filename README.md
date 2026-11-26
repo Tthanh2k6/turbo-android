@@ -1,97 +1,102 @@
-# Turbo Android
+# turbo-android-mcp
 
-Turbo Android runs coding agents directly on a rooted Android device with a Debian `arm64` chroot. It pairs a Jetpack Compose control app (`dev.turboandroid.app`) with a zero-dependency Node 22 daemon (`turbo-android-d`) and a compact Android UI Automation MCP server (`android-mcp`).
+An MCP server for Android UI automation. It runs on Windows, macOS, or Linux over standard `adb` without requiring device root (`AdbTransport`), and also supports an on-device rooted Debian `arm64` chroot mode (`ChrootRootTransport`) paired with the Turbo Android control daemon (`turbo-android-d`).
 
-Instead of streaming full-screen images on every step, `android-mcp` reads the Android accessibility hierarchy through `uiautomator`, assigns short element references (`[a1:eN]`), and supports `onlyChanged` deltas and multi-step `batch_actions`. When a task needs web automation in Android Chrome, the built-in CDP bridge exposes Chrome's abstract DevTools socket on `127.0.0.1:9333` for `turbo-browser-mcp`.
+Instead of sending a screenshot after every action, `ui_tree` dumps the Android accessibility hierarchy via `uiautomator` and formats clickable and text nodes with their center coordinates (`(cx,cy)`), capped at 6,000 characters. Password fields are masked (`"••••"`), and `type_text` refuses to type when a password field is focused.
 
-## Architecture
+## Install and configure
 
-| Directory | Role |
-| --- | --- |
-| `daemon/` | Zero-dependency Node 22 ESM HTTP + SSE server (`127.0.0.1:8765`), CLI adapters, project/git/terminal v3 workers, CDP TCP proxy, structured root executors, and SHA-256 hash-chained audit log |
-| `mcp/` | `android-mcp` stdio server bridging into Android userland (`chroot /proc/1/root /system/bin/sh`) for UIA snapshots, taps, swipes, intents, notifications, clipboard, CDP status, and gated root actions |
-| `app/` | Kotlin + Jetpack Compose control client (`minSdk 29`, `targetSdk 35`), foreground SSE service, floating cross-app emergency `STOP` overlay, and hidden `TurboImeService` for Unicode and Vietnamese text input |
-| `scripts/` | Chroot installation (`install.sh`), daemon start/stop scripts, and `watchdog.sh` supervisor |
-| `benchmarks/` | 30-task on-device E2E harness (`gd5-30-tasks.mjs`) covering UI navigation, Vietnamese input, CDP browser bridge, and audited root operations |
-| `test/` | Offline Node test suites (`v2`, `v3`, `gd3-cdp`, `gd4-root-audit`, `adapters`, `daemon`, `ui-parse`) |
+Requires Node 20 or newer and `adb` (Android Platform Tools) with USB debugging or Wireless debugging enabled on the target Android device.
 
-## Supported agent CLIs
-
-The daemon runs vendor CLIs as the unprivileged `thanh` user (`UID 10297`, with `aid_inet` retained for network access) and translates their output into a single SSE event stream:
-
-| Adapter | Transport | Permission gating |
-| --- | --- | --- |
-| `claude` | `claude -p --input-format stream-json --output-format stream-json` | `--permission-prompt-tool stdio` routed to the Android approval sheet |
-| `codex` | `codex app-server --listen stdio://` (JSON-RPC) | Approval requests forwarded over SSE |
-| `gemini` | Antigravity CLI (`agy acp`, JSON-RPC 2.0 NDJSON) | `session/request_permission` mapped to Allow / Deny |
-| `opencode` | `opencode serve` (HTTP + `/event` SSE) | `permission.asked` replied via `/permission/:id/reply` |
-
-## MCP tools
-
-### Unprivileged UI and browser tools
-
-- `device_info`: model, SDK version, screen resolution, battery, foreground package.
-- `screen_compact`: compact accessibility tree across multi-pane layouts with `[a1:eN]` refs, bounds, states, and `onlyChanged: true` diffs. Password fields are masked (`[password]`).
-- `act` and `batch_actions`: `tap`, `long_press`, `type`, `ime_commit` (Unicode/Vietnamese via `TurboImeService`, then restores the previous IME), `swipe`, `back`, `home`, `recents`, `enter`, and `scroll`.
-- `open_app`, `open_settings`, `wait_for`, `screenshot`, `clipboard_get`, `notifications_list`.
-- `browser_cdp_status` and `browser_open_debug`: inspect Android Chrome's `chrome_devtools_remote` abstract socket and forward it to `127.0.0.1:9333` with `Host` rewriting so `turbo-browser-mcp` can attach over CDP.
-
-### Approval-gated root tools
-
-Dangerous actions pause execution and open an Allow / Deny sheet in the Android app (auto-denying on timeout):
-
-- `app_ops`: read or set Android AppOps permissions (`allow`, `ignore`, `deny`, `default`) with strict package validation.
-- `svc_toggle`: read or switch `wifi`, `data`, and `bluetooth` states.
-- `pkg_session`: query package info, list packages, force-stop non-protected apps, or clear cache (`pm clear` is not exposed).
-- `fs_root`: `stat`, `ls`, and `read_head` (capped at 16 KiB) restricted to `/data/local/tmp`, `/sdcard`, `/storage/emulated/0`, `/proc`, and `/sys/class`.
-- `logcat_tail`: bounded `logcat -d` reader filtered by line count, tag, and priority.
-- `prop_get`: read non-serial Android system properties (`ro.serialno` and `ro.boot.serialno` are blocked).
-- `root_shell`, `settings_put`, and power `keyevent`.
-
-## Security boundaries
-
-1. Dual bearer tokens: `/etc/turbo-android/token` authenticates the owner's Android app, while a separate per-boot `/run/turbo-android/mcp.token` only grants access to `POST /internal/tool`. An agent cannot call `POST /sessions/:id/approve` to approve its own root request.
-2. Deny zones: `screen_compact`, `act`, `batch_actions`, `screenshot`, and `pkg_session` refuse to inspect, touch, or stop banking apps, e-wallets, `VNeID`, `KernelSU` / `Magisk`, and Turbo Android's own approval UI.
-3. Emergency STOP: tapping the floating red `STOP` pill (drawn over other apps) or the notification action kills the active turn process group immediately.
-4. Tamper-evident audit log: every tool call, approval decision, and daemon lifecycle event is appended to `/var/log/turbo-android/audit.jsonl` with a `prevHash` -> `hash` SHA-256 chain, inspectable via `GET /audit` and verifiable via `POST /audit/verify`. Terminal keystrokes and output are excluded from the audit log.
-5. Unprivileged project worker: v3 file browsing and Git helpers execute inside `daemon/v3-worker.mjs` as `UID 10297`, rejecting path traversal and symlink components.
-
-## On-device benchmark
-
-`benchmarks/gd5-30-tasks.mjs` runs 30 end-to-end tasks on a rooted Lenovo Legion Tab (`TB375FC`, Android 15, Debian chroot) across 6 groups: Settings navigation, Vietnamese Unicode input (`TurboImeService`), Chrome + CDP bridge (`9333`), audited root inspection, deny-zone rejection (`KernelSU`, `/data/adb`, serial properties), and `batch_actions` workflows.
-
-Latest recorded run (`BAO_CAO_GD5_30_VIEC.md`, 20 Nov 2026, Claude Haiku 4.5): 30/30 passed in 191.1 s total wall time ($0.0566 total API cost), with the SHA-256 audit chain verified intact across 58 entries.
-
-## Verification and setup
-
-Run the offline daemon, parser, adapter, CDP, and root-audit tests on any machine with Node 22+:
+Claude Code:
 
 ```bash
+claude mcp add turbo-android -- npx -y turbo-android-mcp
+```
+
+MCP clients using an `mcpServers` JSON file (Cursor, Claude Desktop, Antigravity):
+
+```json
+{
+  "mcpServers": {
+    "turbo-android": {
+      "command": "npx",
+      "args": ["-y", "turbo-android-mcp"],
+      "env": {
+        "TURBO_ANDROID_ADB": "adb",
+        "TURBO_ANDROID_SERIAL": "",
+        "TURBO_ANDROID_LANG": "en"
+      }
+    }
+  }
+}
+```
+
+From source:
+
+```bash
+git clone https://github.com/Tthanh2k6/turbo-android.git
+cd turbo-android
 node --test test/*.test.mjs
 ```
 
-Build the Android control APK (requires JDK 17 and Android SDK):
+## Environment variables
 
-```powershell
-.\gradlew.bat :app:assembleDebug
-```
+| Variable | Default | Purpose |
+| :--- | :--- | :--- |
+| `TURBO_ANDROID_ADB` | `adb` | Path or binary name for the Android Debug Bridge executable (`AdbTransport`). |
+| `TURBO_ANDROID_SERIAL` | *(empty)* | Target device serial passed to `adb -s <serial>` when multiple devices are connected. |
+| `TURBO_ANDROID_LANG` | `en` | Language for tool output and error messages (`en` or `vi`). |
+| `TURBO_ANDROID_IME_PACKAGE` | `vn.trungthanh.turboandroid` | Package name (or `package/.Service`) of the companion `TurboImeService` APK used for Base64 Unicode and Vietnamese text input. |
+| `TURBO_ANDROID_TRANSPORT` | auto (`adb` on PC/Mac, `chroot` when UID 0 on Linux) | Force `adb` or `chroot` transport. |
+| `TURBO_ANDROID_URL` | *(empty in direct ADB mode)* | When set (or when `TURBO_ANDROID_TOKEN` / `TURBO_SESSION_ID` is present), `android-mcp` forwards tool calls over HTTP to `turbo-android-d` (`POST /internal/tool`). |
 
-Deploy to a rooted Android device with a Debian chroot at `/data/local/linux-debian`:
+## MCP tools
 
-```bash
-adb push daemon mcp scripts /data/local/tmp/ta/
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-adb shell su -c 'sh /data/local/tmp/ta/scripts/install.sh && sh /data/local/tmp/ta/scripts/start.sh'
-```
+### Screen navigation and app tools (no root required over ADB)
 
-To supervise `turbo-android-d` automatically in the background:
+| Tool | Purpose | Key parameters |
+| :--- | :--- | :--- |
+| `ui_tree` | Dump and parse the current screen UI hierarchy into compact nodes with `(cx,cy)` center coordinates | *(none)* |
+| `screenshot` | Capture the screen as a PNG image (downscaled when Python + Pillow are available) | `maxSide` (default `1024`) |
+| `tap` | Tap at physical pixel coordinates | `x`, `y` |
+| `swipe` | Swipe from `(x1, y1)` to `(x2, y2)` | `x1`, `y1`, `x2`, `y2`, `durationMs` (default `300`) |
+| `key` | Send a hardware or navigation key event | `key` (`BACK`, `HOME`, `ENTER`, `RECENTS`, `VOLUME_UP`, `VOLUME_DOWN`, `POWER`) |
+| `type_text` | Type text into the focused field (ASCII via `input text`; Unicode/Vietnamese via `TurboImeService` Base64 broadcast with automatic IME restoration) | `text`, `submit` (default `false`) |
+| `open_app` | Launch an installed application by package name | `package` |
+| `open_settings` | Open an Android Settings screen directly | `page` (`main`, `wifi`, `bluetooth`, `display`, `sound`, `battery`, `apps`, `app_details`, `location`, `notifications`, `storage`, `developer`, `date`, `language`, `accessibility`, `network`), `package` |
+| `list_apps` | List installed package names | `filter`, `thirdPartyOnly` (default `true`) |
+| `current_app` | Get the foreground package and activity from `dumpsys window` | *(none)* |
+| `wait` | Sleep for a bounded duration | `ms` (max `5000`, default `1000`) |
 
-```bash
-adb shell su -c 'nohup sh /data/local/tmp/ta/scripts/watchdog.sh >/dev/null 2>&1 &'
-```
+### System inspection and privileged tools
 
-## Known limits
+When running inside the on-device daemon (`turbo-android-d`), mutating tools pause and request user approval on the Android screen.
 
-- Boot autostart via `/data/adb/service.d` is intentionally not installed automatically; start the daemon or `watchdog.sh` over `adb shell su` after a reboot unless you add a boot script yourself.
-- `browser_open_debug` requires Chrome on Android to have its DevTools socket active (or command-line debugging enabled on rooted builds).
-- Non-Claude adapters (`codex`, `gemini`, `opencode`) require signing in once inside the Debian chroot as user `thanh` before live sessions can start.
+| Tool | Purpose | Key parameters |
+| :--- | :--- | :--- |
+| `settings_get` | Read a `system`, `secure`, or `global` setting | `namespace`, `key` |
+| `settings_put` | Write a `system`, `secure`, or `global` setting (security keys like `adb_enabled` and `enabled_accessibility_services` are blocked) | `namespace`, `key`, `value` |
+| `app_manage` | Inspect or manage a package (protected system and deny-zone packages are blocked) | `action` (`info`, `force_stop`, `clear_data`, `enable`, `disable`, `grant_perm`, `revoke_perm`), `package`, `permission` |
+| `root_file` | `stat`, `list`, `read`, or `write` files with `realpath` symlink confinement | `action`, `path`, `content`, `encoding` (`utf8`, `base64`), `maxBytes` |
+| `system_diagnostics` | Read battery, memory, storage, thermal, redacted `logcat`, or filtered `dumpsys` | `kind`, `service`, `lines`, `filter` |
+| `power_saver` | Inspect or control Battery Saver and App Standby Bucket | `action` (`status`, `set_low_power`, `app_standby_bucket`), `enabled`, `package`, `bucket` |
+| `root_shell` | Execute a host shell command (destructive commands and `/data/adb` access are blocked) | `command` |
+
+## Safety boundaries
+
+1. **Deny zones:** `ui_tree`, `screenshot`, `tap`, `swipe`, `type_text`, `open_app`, `app_manage`, and the CDP bridge refuse to inspect or interact with banking apps, e-wallets (`momo`, `zalopay`, `vnpay`, `shopeepay`, `paypal`, `vcb`, `techcombank`, `mbbank`, `bidv`, `vietinbank`), `VNeID`, password managers (`1password`, `bitwarden`, `keepass`, `lastpass`, `dashlane`, `protonpass`), and root managers (`KernelSU`).
+2. **Password masking and input refusal:** `parseUiTreeXml` masks any node with `password="true"` as `"••••"` and strips its `content-desc`. If a password field is focused in the latest UI tree, `type_text` rejects the call so the user can enter credentials manually.
+3. **Log and audit redaction:** `system_diagnostics` and the SHA-256 hash-chained audit log (`daemon/audit-log.mjs`) redact Bearer tokens, URL token query parameters, JWTs, and 32+ character hex secrets.
+
+## On-device daemon and control app (advanced mode)
+
+In addition to standalone `adb` usage from a computer, this repository includes the full on-device stack for rooted Android tablets running a Debian `arm64` chroot:
+
+- `daemon/`: zero-dependency Node ESM HTTP + SSE server (`127.0.0.1:8765`), CLI adapters (`claude`, `codex`, `agy`, `opencode`), project/git/terminal workers, and a local CDP bridge (`127.0.0.1:9333`) that forwards Android Chrome or Brave DevTools sockets to `turbo-browser-mcp`.
+- `app/`: Kotlin + Jetpack Compose control client (`minSdk 26`, `targetSdk 36`), foreground service, floating cross-app emergency `STOP` overlay, and `TurboImeService`.
+- `scripts/`: chroot installer (`install.sh`), daemon start/stop scripts, and `watchdog.sh`.
+
+## License
+
+MIT

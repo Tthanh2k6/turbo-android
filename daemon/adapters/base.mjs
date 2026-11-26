@@ -7,10 +7,10 @@ export const DEFAULT_HOST = '127.0.0.1';
 export const DEFAULT_TOKEN_PATH = '/etc/turbo-android/token';
 export const DEFAULT_SESSIONS_DIR = '/var/lib/turbo-android/sessions';
 export const DEFAULT_MCP_CONFIG_PATH = '/opt/turbo-android/mcp.json';
-export const THANH_UID = 10297;
-export const THANH_GID = 10297;
-export const THANH_HOME = '/home/thanh';
-export const THANH_PATH = '/usr/local/bin:/usr/bin:/bin:/home/thanh/.local/bin';
+export const THANH_UID = Number(process.env.TURBO_ANDROID_UID) || 10297;
+export const THANH_GID = Number(process.env.TURBO_ANDROID_GID) || THANH_UID;
+export const THANH_HOME = process.env.TURBO_ANDROID_HOME || '/home/thanh';
+export const THANH_PATH = process.env.TURBO_ANDROID_PATH || `/usr/local/bin:/usr/bin:/bin:${THANH_HOME}/.local/bin`;
 export const APPROVAL_TIMEOUT_MS = 10 * 60 * 1000; // 10 minutes
 
 export const SYSTEM_PROMPT_APPEND =

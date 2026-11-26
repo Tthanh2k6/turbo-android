@@ -9,6 +9,11 @@ export const PASSWORD_MANAGER_PACKAGE_SUBSTRINGS = [
   'keepersecurity', 'roboform', 'safeincloud'
 ];
 
+export function resolveAndroidLang(explicitLang) {
+  const raw = String(explicitLang ?? process.env.TURBO_ANDROID_LANG ?? 'en').trim().toLowerCase();
+  return raw === 'vi' || raw.startsWith('vi-') || raw.startsWith('vi_') ? 'vi' : 'en';
+}
+
 export function isHardDeniedPackage(pkg) {
   if (typeof pkg !== 'string' || !pkg) return null;
   const lower = pkg.toLowerCase();
@@ -36,11 +41,12 @@ export function policyDenied(message, extra = {}) {
   return error;
 }
 
-export function assertOutsideDenyZone(pkg) {
+export function assertOutsideDenyZone(pkg, lang) {
   if (isDenyZonePackage(pkg)) {
-    throw policyDenied(
-      `Từ chối: ứng dụng ${pkg} đang ở vùng cấm (ngân hàng/ví điện tử, VNeID, quản lý mật khẩu hoặc KernelSU). Vui lòng tự thao tác và chuyển sang ứng dụng khác.`,
-      { denyZone: true, deniedPackage: pkg }
-    );
+    const isVi = resolveAndroidLang(lang) === 'vi';
+    const msg = isVi
+      ? `Từ chối: ứng dụng ${pkg} đang ở vùng cấm (ngân hàng/ví điện tử, VNeID, quản lý mật khẩu hoặc KernelSU). Vui lòng tự thao tác và chuyển sang ứng dụng khác.`
+      : `Denied: application ${pkg} is in a deny zone (banking/e-wallet, VNeID, password manager, or KernelSU; vùng cấm). Please handle it manually and switch to another app.`;
+    throw policyDenied(msg, { denyZone: true, deniedPackage: pkg });
   }
 }

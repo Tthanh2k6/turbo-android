@@ -126,12 +126,14 @@ test('recovery file deletion is attempted even if restoration throws', async () 
   assert.deepEqual(f.commands.slice(-2), [RESTORE, REMOVE]);
 });
 
-test('missing IME retains the existing Vietnamese error and does not switch keyboards', async () => {
+test('missing IME retains the existing error and does not switch keyboards', async () => {
   const f = fixture({ missing: true });
   const result = await f.tools.executeTool('type_text', { text: 'Xin chào' });
   assert.equal(result.isError, true);
-  assert.equal(result.content[0].text,
-    'Lỗi: Chưa hỗ trợ gõ ký tự không phải ASCII (tiếng Việt có dấu) qua input text.');
+  assert.match(
+    result.content[0].text,
+    /^(?:Error: Non-ASCII characters \(such as accented Vietnamese\) are not supported via plain input text without Turbo Android IME\.|Lỗi: Chưa hỗ trợ gõ ký tự không phải ASCII \(tiếng Việt có dấu\) qua input text\.)$/
+  );
   assert.deepEqual(f.commands.slice(1), ['ime list -a -s']);
 });
 

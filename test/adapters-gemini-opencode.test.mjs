@@ -316,7 +316,9 @@ for (const decision of ['allow', 'deny']) {
 
     // Second turn reuses the same opencode serve process and existing session ID
     await f.send('Tiếp tục');
-    await tick(30);
+    for (let i = 0; i < 100 && oc.requests.filter((r) => r.pathname === '/session/ses_test_1/prompt_async').length < 2; i++) {
+      await tick(10);
+    }
     assert.equal(f.children.length, 1);
     assert.equal(oc.requests.filter((r) => r.pathname === '/session').length, 1);
     assert.equal(

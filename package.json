@@ -1,0 +1,41 @@
+{
+  "name": "turbo-android-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for Android UI automation over ADB or rooted chroot. Parses uiautomator XML into compact clickable/text nodes, supports Unicode input via Turbo Android IME, and enforces financial/password deny zones.",
+  "type": "module",
+  "main": "./mcp/android-mcp.mjs",
+  "bin": {
+    "turbo-android-mcp": "mcp/android-mcp.mjs"
+  },
+  "files": [
+    "mcp/",
+    "daemon/android-tools.mjs",
+    "daemon/deny-zones.mjs",
+    "daemon/tool-names.mjs",
+    "daemon/cdp-bridge.mjs",
+    "daemon/agent-policy.mjs",
+    "daemon/bash-risk.mjs",
+    "daemon/adapters/base.mjs",
+    "daemon/screen.py",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "node ./mcp/android-mcp.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "android",
+    "adb",
+    "uiautomator",
+    "ui-automation",
+    "llm-agent"
+  ],
+  "author": "Trung Thanh Tran",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

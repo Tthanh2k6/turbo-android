@@ -5,15 +5,40 @@ import { promises as fs } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import { assertOutsideDenyZone, isDenyZonePackage, isHardDeniedPackage, policyDenied } from './deny-zones.mjs';
-export { HARD_DENY_PACKAGE_SUBSTRINGS, isHardDeniedPackage } from './deny-zones.mjs';
+import { assertOutsideDenyZone, isDenyZonePackage, isHardDeniedPackage, policyDenied, resolveAndroidLang } from './deny-zones.mjs';
+export { HARD_DENY_PACKAGE_SUBSTRINGS, isHardDeniedPackage, resolveAndroidLang } from './deny-zones.mjs';
 
 const execFileAsync = promisify(execFile);
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SCREEN_PY_PATH = path.join(__dirname, 'screen.py');
-const TURBO_IME = 'vn.trungthanh.turboandroid/.TurboImeService';
+export const DEFAULT_IME_PACKAGE = 'vn.trungthanh.turboandroid';
+export const DEFAULT_CHROOT_ROOT = '/data/local/linux-debian';
 const PREV_IME_FILE = '/data/local/tmp/turbo_prev_ime';
-const NON_ASCII_ERROR = 'Chưa hỗ trợ gõ ký tự không phải ASCII (tiếng Việt có dấu) qua input text.';
+
+export function resolveImeConfig(explicitPkg) {
+  const raw = String(explicitPkg ?? process.env.TURBO_ANDROID_IME_PACKAGE ?? DEFAULT_IME_PACKAGE).trim() || DEFAULT_IME_PACKAGE;
+  if (raw.includes('/')) {
+    const [pkgPart, svcPart] = raw.split('/', 2);
+    const pkg = pkgPart.trim() || DEFAULT_IME_PACKAGE;
+    const svc = svcPart.trim() || '.TurboImeService';
+    return {
+      imePackage: pkg,
+      imeComponent: `${pkg}/${svc}`,
+      imeAction: `${pkg}.IME_COMMIT`
+    };
+  }
+  return {
+    imePackage: raw,
+    imeComponent: `${raw}/.TurboImeService`,
+    imeAction: `${raw}.IME_COMMIT`
+  };
+}
+
+export function getNonAsciiError(lang) {
+  return resolveAndroidLang(lang) === 'vi'
+    ? 'Chưa hỗ trợ gõ ký tự không phải ASCII (tiếng Việt có dấu) qua input text.'
+    : 'Non-ASCII characters (such as accented Vietnamese) are not supported via plain input text without Turbo Android IME.';
+}
 
 export const HARD_DENY_SETTINGS_KEYS = new Set([
   'adb_enabled',
@@ -29,7 +54,7 @@ export const CORE_PROTECTED_PACKAGES = new Set([
   'com.android.settings',
   'me.weishu.kernelsu',
   'com.rifsxd.ksunext',
-  'vn.trungthanh.turboandroid',
+  DEFAULT_IME_PACKAGE,
   'com.xiaoxin.tweaks'
 ]);
 
@@ -46,8 +71,8 @@ export const HARD_DENY_ROOT_PATH_PREFIXES = [
   '/data/adb',
   '/etc/turbo-android',
   '/var/log/turbo-android',
-  '/data/local/linux-debian/etc/turbo-android',
-  '/data/local/linux-debian/var/log/turbo-android',
+  `${DEFAULT_CHROOT_ROOT}/etc/turbo-android`,
+  `${DEFAULT_CHROOT_ROOT}/var/log/turbo-android`,
   '/dev/block',
   '/data/misc/keystore',
   '/data/system/users'
@@ -77,6 +102,8 @@ export function isProtectedInfraPackage(pkg) {
   const lower = String(pkg || '').trim().toLowerCase();
   if (!lower) return false;
   if (CORE_PROTECTED_PACKAGES.has(lower)) return true;
+  const envImePkg = resolveImeConfig().imePackage.toLowerCase();
+  if (envImePkg && lower === envImePkg) return true;
   if (lower.includes('lune') || lower.includes('crosscontrol')) return true;
   return isDenyZonePackage(lower);
 }
@@ -133,7 +160,11 @@ export function isHardDeniedRootFilePath(rawPath) {
   const lower = norm.toLowerCase();
   const segments = lower.split('/').filter(Boolean);
   if (segments.includes('service.d')) return 'service.d';
-  for (const prefix of HARD_DENY_ROOT_PATH_PREFIXES) {
+  const chrootRoot = String(process.env.TURBO_ANDROID_CHROOT_ROOT || DEFAULT_CHROOT_ROOT).trim().toLowerCase().replace(/\/+$/, '');
+  const prefixes = chrootRoot && chrootRoot !== DEFAULT_CHROOT_ROOT
+    ? [...HARD_DENY_ROOT_PATH_PREFIXES, `${chrootRoot}/etc/turbo-android`, `${chrootRoot}/var/log/turbo-android`]
+    : HARD_DENY_ROOT_PATH_PREFIXES;
+  for (const prefix of prefixes) {
     if (matchesPrefix(lower, prefix)) return prefix;
   }
   const dataPkg = extractPackageFromDataPath(norm);
@@ -612,14 +643,18 @@ export function shellQuoteSingle(str) {
   return `'${String(str).replace(/'/g, `'\\''`)}'`;
 }
 
-export function escapeInputText(text) {
+export function escapeInputText(text, lang) {
+  const isVi = resolveAndroidLang(lang) === 'vi';
   if (typeof text !== 'string' || text.length === 0) {
-    return { ok: false, error: 'Văn bản cần nhập không được rỗng.' };
+    return {
+      ok: false,
+      error: isVi ? 'Văn bản cần nhập không được rỗng.' : 'Input text must not be empty.'
+    };
   }
   if (/[^\x20-\x7E]/.test(text)) {
     return {
       ok: false,
-      error: NON_ASCII_ERROR
+      error: getNonAsciiError(lang)
     };
   }
   // Android `input text` treats %s as space. Escape single quotes for /system/bin/sh.
@@ -632,10 +667,18 @@ export function escapeInputText(text) {
 
 // The daemon runs with a clean Debian env. Android tools (monkey, uiautomator, am) need the Android PATH and BOOTCLASSPATH,
 // captured from a real `su` shell by scripts/install.sh into this host-side file (host path, seen from the Android root).
-const ANDROID_ENV_FILE = '/data/local/linux-debian/etc/turbo-android/android.env';
-const ANDROID_ENV_PREFIX =
-  `export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin; ` +
-  `[ -f ${ANDROID_ENV_FILE} ] && . ${ANDROID_ENV_FILE}; `;
+export function getAndroidEnvFile(chrootRoot = process.env.TURBO_ANDROID_CHROOT_ROOT || DEFAULT_CHROOT_ROOT) {
+  const cleanRoot = String(chrootRoot || DEFAULT_CHROOT_ROOT).trim().replace(/\/+$/, '');
+  return `${cleanRoot}/etc/turbo-android/android.env`;
+}
+
+export function getAndroidEnvPrefix(chrootRoot) {
+  const envFile = getAndroidEnvFile(chrootRoot);
+  return (
+    `export PATH=/product/bin:/apex/com.android.runtime/bin:/apex/com.android.art/bin:/system_ext/bin:/system/bin:/system/xbin:/odm/bin:/vendor/bin:/vendor/xbin; ` +
+    `[ -f ${envFile} ] && . ${envFile}; `
+  );
+}
 
 /**
  * Reduce a multi-window `uiautomator dump --windows` XML to the windows that matter for the agent:
@@ -658,41 +701,171 @@ export function keepAppWindows(xml, currentPackage) {
   return `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy rotation="0">${inner}</hierarchy>`;
 }
 
-export function createDefaultRunner() {
-  return {
-    async hostShell(cmd, { timeoutMs = 20000 } = {}) {
+async function runPythonDownscale(inputBufferOrPath, maxSide = 1024, execImpl = execFileAsync) {
+  const pythonCandidates = process.platform === 'win32' ? ['python', 'python3'] : ['python3', 'python'];
+  if (Buffer.isBuffer(inputBufferOrPath)) {
+    for (const py of pythonCandidates) {
       try {
-        const { stdout, stderr } = await execFileAsync(
-          'chroot',
-          ['/proc/1/root', '/system/bin/sh', '-c', `${ANDROID_ENV_PREFIX}${cmd}`],
-          { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
-        );
-        return { stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code: 0 };
-      } catch (err) {
-        return {
-          stdout: String(err.stdout ?? ''),
-          stderr: String(err.stderr ?? err.message ?? ''),
-          code: typeof err.code === 'number' ? err.code : 1
-        };
+        const { stdout } = await new Promise((resolve, reject) => {
+          const child = execFile(
+            py,
+            [SCREEN_PY_PATH, '-', String(maxSide)],
+            { encoding: 'buffer', timeout: 15000, maxBuffer: 16 * 1024 * 1024 },
+            (err, out) => (err ? reject(err) : resolve({ stdout: out }))
+          );
+          child.stdin?.on('error', () => {});
+          child.stdin?.end(inputBufferOrPath);
+        });
+        if (stdout && stdout.length > 0) {
+          return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
+        }
+      } catch {
+        // Fallback to raw PNG bytes if python/Pillow is unavailable on host
       }
-    },
-    async readHostFile(hostPath) {
-      const chrootViewPath = path.posix.join('/proc/1/root', hostPath);
-      return fs.readFile(chrootViewPath, 'utf8');
-    },
-    async downscalePng(hostPath, maxSide = 1024) {
-      const chrootViewPath = path.posix.join('/proc/1/root', hostPath);
-      const { stdout } = await execFileAsync(
-        'python3',
-        [SCREEN_PY_PATH, chrootViewPath, String(maxSide)],
+    }
+    return inputBufferOrPath;
+  }
+
+  for (const py of pythonCandidates) {
+    try {
+      const { stdout } = await execImpl(
+        py,
+        [SCREEN_PY_PATH, String(inputBufferOrPath), String(maxSide)],
         { encoding: 'buffer', timeout: 15000, maxBuffer: 16 * 1024 * 1024 }
       );
       return Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout);
-    },
-    async sleep(ms) {
-      await new Promise((resolve) => setTimeout(resolve, ms));
+    } catch {
+      // try next candidate
     }
-  };
+  }
+  return fs.readFile(String(inputBufferOrPath));
+}
+
+export class AdbTransport {
+  constructor(options = {}) {
+    this.adbPath = String(options.adbPath ?? process.env.TURBO_ANDROID_ADB ?? 'adb').trim() || 'adb';
+    this.serial = String(options.serial ?? process.env.TURBO_ANDROID_SERIAL ?? '').trim();
+    this.execFile = options.execFile || execFileAsync;
+    this.kind = 'adb';
+  }
+
+  buildArgs(subArgs = []) {
+    return this.serial ? ['-s', this.serial, ...subArgs] : [...subArgs];
+  }
+
+  async hostShell(cmd, { timeoutMs = 20000 } = {}) {
+    try {
+      const { stdout, stderr } = await this.execFile(
+        this.adbPath,
+        this.buildArgs(['shell', cmd]),
+        { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
+      );
+      return {
+        stdout: Buffer.isBuffer(stdout) ? stdout.toString('utf8') : String(stdout ?? ''),
+        stderr: Buffer.isBuffer(stderr) ? stderr.toString('utf8') : String(stderr ?? ''),
+        code: 0
+      };
+    } catch (err) {
+      return {
+        stdout: Buffer.isBuffer(err.stdout) ? err.stdout.toString('utf8') : String(err.stdout ?? ''),
+        stderr: Buffer.isBuffer(err.stderr) ? err.stderr.toString('utf8') : String(err.stderr ?? err.message ?? ''),
+        code: typeof err.code === 'number' ? err.code : 1
+      };
+    }
+  }
+
+  async readHostFile(hostPath, { timeoutMs = 20000 } = {}) {
+    const res = await this.hostShell(`cat ${shellQuoteSingle(hostPath)}`, { timeoutMs });
+    if (res.code !== 0) {
+      throw new Error(res.stderr || `Failed reading ${hostPath} via adb`);
+    }
+    return res.stdout;
+  }
+
+  async downscalePng(hostPath, maxSide = 1024) {
+    try {
+      const { stdout } = await this.execFile(
+        this.adbPath,
+        this.buildArgs(['exec-out', `cat ${shellQuoteSingle(hostPath)}`]),
+        { encoding: 'buffer', timeout: 15000, maxBuffer: 16 * 1024 * 1024 }
+      );
+      const rawBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || '');
+      if (rawBuf.length > 0) {
+        return await runPythonDownscale(rawBuf, maxSide, this.execFile);
+      }
+    } catch {
+      // Fall back to base64 over hostShell if exec-out is mocked or unsupported
+    }
+    const b64Res = await this.hostShell(`base64 ${shellQuoteSingle(hostPath)} 2>/dev/null`);
+    if (b64Res.code === 0 && b64Res.stdout.trim()) {
+      const rawBuf = Buffer.from(b64Res.stdout.replace(/\s+/g, ''), 'base64');
+      return await runPythonDownscale(rawBuf, maxSide, this.execFile);
+    }
+    return DUMMY_1X1_PNG;
+  }
+
+  async sleep(ms) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}
+
+export class ChrootRootTransport {
+  constructor(options = {}) {
+    this.chrootRoot = String(options.chrootRoot ?? process.env.TURBO_ANDROID_CHROOT_ROOT ?? DEFAULT_CHROOT_ROOT).trim() || DEFAULT_CHROOT_ROOT;
+    this.hostRootView = String(options.hostRootView ?? '/proc/1/root').trim() || '/proc/1/root';
+    this.execFile = options.execFile || execFileAsync;
+    this.kind = 'chroot';
+  }
+
+  async hostShell(cmd, { timeoutMs = 20000 } = {}) {
+    const envPrefix = getAndroidEnvPrefix(this.chrootRoot);
+    try {
+      const { stdout, stderr } = await this.execFile(
+        'chroot',
+        [this.hostRootView, '/system/bin/sh', '-c', `${envPrefix}${cmd}`],
+        { timeout: timeoutMs, maxBuffer: 8 * 1024 * 1024 }
+      );
+      return { stdout: String(stdout ?? ''), stderr: String(stderr ?? ''), code: 0 };
+    } catch (err) {
+      return {
+        stdout: String(err.stdout ?? ''),
+        stderr: String(err.stderr ?? err.message ?? ''),
+        code: typeof err.code === 'number' ? err.code : 1
+      };
+    }
+  }
+
+  async readHostFile(hostPath) {
+    const chrootViewPath = path.posix.join(this.hostRootView, hostPath);
+    return fs.readFile(chrootViewPath, 'utf8');
+  }
+
+  async downscalePng(hostPath, maxSide = 1024) {
+    const chrootViewPath = path.posix.join(this.hostRootView, hostPath);
+    return runPythonDownscale(chrootViewPath, maxSide, this.execFile);
+  }
+
+  async sleep(ms) {
+    await new Promise((resolve) => setTimeout(resolve, ms));
+  }
+}
+
+export function createAdbTransport(options = {}) {
+  return new AdbTransport(options);
+}
+
+export function createChrootRootTransport(options = {}) {
+  return new ChrootRootTransport(options);
+}
+
+export function createDefaultRunner(options = {}) {
+  const mode = String(options.transport ?? process.env.TURBO_ANDROID_TRANSPORT ?? '').trim().toLowerCase();
+  if (mode === 'chroot') return new ChrootRootTransport(options);
+  if (mode === 'adb') return new AdbTransport(options);
+  if (process.platform === 'linux' && typeof process.getuid === 'function' && process.getuid() === 0) {
+    return new ChrootRootTransport(options);
+  }
+  return new AdbTransport(options);
 }
 
 function normalizeRunner(runner) {
@@ -745,9 +918,11 @@ const DUMMY_1X1_PNG = Buffer.from(
   'base64'
 );
 
-export function createAndroidTools(customRunner) {
+export function createAndroidTools(customRunner, options = {}) {
   const isDefault = !customRunner;
-  const runner = isDefault ? createDefaultRunner() : normalizeRunner(customRunner);
+  const runner = isDefault ? createDefaultRunner(options) : normalizeRunner(customRunner);
+  const getLang = () => resolveAndroidLang(options.lang ?? customRunner?.lang);
+  const t = (en, vi) => (getLang() === 'vi' ? vi : en);
 
   let hasFocusedPassword = false;
 
@@ -765,9 +940,14 @@ export function createAndroidTools(customRunner) {
 
   async function checkForeground() {
     const app = await getCurrentAppInfo();
-    assertOutsideDenyZone(app.package);
+    assertOutsideDenyZone(app.package, getLang());
     if (app.package === 'unknown') {
-      throw policyDenied('Từ chối: không xác định được ứng dụng đang hiển thị để kiểm tra vùng cấm.');
+      throw policyDenied(
+        t(
+          'Denied: unable to determine foreground application for deny-zone check.',
+          'Từ chối: không xác định được ứng dụng đang hiển thị để kiểm tra vùng cấm.'
+        )
+      );
     }
     return app.package;
   }
@@ -778,7 +958,12 @@ export function createAndroidTools(customRunner) {
     const dumpPath = '/data/local/tmp/turbo_screen.png';
     const capRes = await runner.hostShell(`screencap -p ${dumpPath}`);
     if (capRes.code !== 0 && !runner.downscalePng && !capRes.stdout) {
-      throw new Error(`screencap thất bại: ${capRes.stderr || capRes.code}`);
+      throw new Error(
+        t(
+          `screencap failed: ${capRes.stderr || capRes.code}`,
+          `screencap thất bại: ${capRes.stderr || capRes.code}`
+        )
+      );
     }
     if (runner.downscalePng) {
       return runner.downscalePng(dumpPath, clampedMax);
@@ -804,13 +989,25 @@ export function createAndroidTools(customRunner) {
       else lastErr = (out + ' ' + (res.stderr || '')).trim().slice(0, 300);
     }
     if (!xml) {
-      return { content: [{ type: 'text', text: `Không đọc được cây giao diện (uiautomator: ${lastErr || 'không có dữ liệu'}). Thử lại sau 1 giây hoặc dùng screenshot.` }], isError: true };
+      const fallbackErr = lastErr || t('no data', 'không có dữ liệu');
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Failed to dump UI hierarchy (uiautomator: ${fallbackErr}). Retry in 1 second or use screenshot.`,
+              `Không đọc được cây giao diện (uiautomator: ${fallbackErr}). Thử lại sau 1 giây hoặc dùng screenshot.`
+            )
+          }
+        ],
+        isError: true
+      };
     }
 
     const currentPackage = await checkForeground();
     if (xml.includes('<displays')) xml = keepAppWindows(xml, currentPackage);
     const nodes = parseUiNodes(xml);
-    for (const node of nodes) assertOutsideDenyZone(node.package);
+    for (const node of nodes) assertOutsideDenyZone(node.package, getLang());
     // Best effort from the last complete tree, including nodes beyond the output limit.
     // Retain only this flag, never the XML or password text.
     hasFocusedPassword = nodes.some((node) => node.password === 'true' && node.focused === 'true');
@@ -847,19 +1044,27 @@ export function createAndroidTools(customRunner) {
     const y = Math.round(Number(args.y));
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: Tọa độ tap (x, y) không hợp lệ.' }],
+        content: [{ type: 'text', text: t('Error: Invalid tap coordinates (x, y).', 'Lỗi: Tọa độ tap (x, y) không hợp lệ.') }],
         isError: true
       };
     }
     const res = await runner.hostShell(`input tap ${x} ${y}`);
     if (res.code !== 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi chạm (${x}, ${y}): ${res.stderr || res.stdout}` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error tapping (${x}, ${y}): ${res.stderr || res.stdout}`,
+              `Lỗi chạm (${x}, ${y}): ${res.stderr || res.stdout}`
+            )
+          }
+        ],
         isError: true
       };
     }
     return {
-      content: [{ type: 'text', text: `Đã chạm (${x}, ${y})` }],
+      content: [{ type: 'text', text: t(`Tapped (${x}, ${y})`, `Đã chạm (${x}, ${y})`) }],
       isError: false
     };
   }
@@ -873,14 +1078,14 @@ export function createAndroidTools(customRunner) {
     const durationMs = Math.max(10, Math.round(Number(args.durationMs ?? 300)));
     if (![x1, y1, x2, y2, durationMs].every(Number.isFinite)) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: Tham số swipe không hợp lệ.' }],
+        content: [{ type: 'text', text: t('Error: Invalid swipe parameters.', 'Lỗi: Tham số swipe không hợp lệ.') }],
         isError: true
       };
     }
     const res = await runner.hostShell(`input swipe ${x1} ${y1} ${x2} ${y2} ${durationMs}`);
     if (res.code !== 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi vuốt: ${res.stderr || res.stdout}` }],
+        content: [{ type: 'text', text: t(`Error swiping: ${res.stderr || res.stdout}`, `Lỗi vuốt: ${res.stderr || res.stdout}`) }],
         isError: true
       };
     }
@@ -888,7 +1093,10 @@ export function createAndroidTools(customRunner) {
       content: [
         {
           type: 'text',
-          text: `Đã vuốt từ (${x1}, ${y1}) đến (${x2}, ${y2}) trong ${durationMs}ms`
+          text: t(
+            `Swiped from (${x1}, ${y1}) to (${x2}, ${y2}) in ${durationMs}ms`,
+            `Đã vuốt từ (${x1}, ${y1}) đến (${x2}, ${y2}) trong ${durationMs}ms`
+          )
         }
       ],
       isError: false
@@ -903,7 +1111,10 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: `Lỗi: Phím không hỗ trợ "${args.key}". Chỉ hỗ trợ: ${Object.keys(KEY_EVENT_MAP).join(', ')}.`
+            text: t(
+              `Error: Unsupported key "${args.key}". Supported keys: ${Object.keys(KEY_EVENT_MAP).join(', ')}.`,
+              `Lỗi: Phím không hỗ trợ "${args.key}". Chỉ hỗ trợ: ${Object.keys(KEY_EVENT_MAP).join(', ')}.`
+            )
           }
         ],
         isError: true
@@ -912,12 +1123,20 @@ export function createAndroidTools(customRunner) {
     const res = await runner.hostShell(`input keyevent ${keycode}`);
     if (res.code !== 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi nhấn phím ${rawKey}: ${res.stderr || res.stdout}` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error pressing key ${rawKey}: ${res.stderr || res.stdout}`,
+              `Lỗi nhấn phím ${rawKey}: ${res.stderr || res.stdout}`
+            )
+          }
+        ],
         isError: true
       };
     }
     return {
-      content: [{ type: 'text', text: `Đã nhấn phím ${rawKey}` }],
+      content: [{ type: 'text', text: t(`Pressed key ${rawKey}`, `Đã nhấn phím ${rawKey}`) }],
       isError: false
     };
   }
@@ -925,39 +1144,56 @@ export function createAndroidTools(customRunner) {
   async function typeText(args = {}) {
     await checkForeground();
     if (hasFocusedPassword) {
-      throw policyDenied('Từ chối nhập văn bản: ô đang được chọn là ô mật khẩu. Vui lòng tự nhập mật khẩu.');
+      throw policyDenied(
+        t(
+          'Denied typing text: the focused field is a password field (ô mật khẩu). Please enter the password manually.',
+          'Từ chối nhập văn bản: ô đang được chọn là ô mật khẩu. Vui lòng tự nhập mật khẩu.'
+        )
+      );
     }
     if (typeof args.text !== 'string' || args.text.length === 0) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: Văn bản cần nhập không được rỗng.' }],
+        content: [{ type: 'text', text: t('Error: Input text must not be empty.', 'Lỗi: Văn bản cần nhập không được rỗng.') }],
         isError: true
       };
     }
     const text = args.text.normalize('NFC');
     const submit = args.submit === true;
     if (/^[a-zA-Z0-9 .,/_-]+$/.test(text)) {
-      await runInputCommand(`input text ${escapeInputText(text).quoted}`);
+      await runInputCommand(`input text ${escapeInputText(text, getLang()).quoted}`);
       if (submit) await runInputCommand('input keyevent KEYCODE_ENTER');
     } else {
+      const { imePackage, imeComponent, imeAction } = resolveImeConfig(options.imePackage);
       const installed = await runInputCommand('ime list -a -s');
-      if (!installed.stdout.split(/\r?\n/).some((line) => line.trim() === TURBO_IME)) {
-        return { content: [{ type: 'text', text: `Lỗi: ${NON_ASCII_ERROR}` }], isError: true };
+      if (!installed.stdout.split(/\r?\n/).some((line) => line.trim() === imeComponent)) {
+        const nonAsciiMsg = getNonAsciiError(getLang());
+        return {
+          content: [{ type: 'text', text: t(`Error: ${nonAsciiMsg}`, `Lỗi: ${nonAsciiMsg}`) }],
+          isError: true
+        };
       }
       const previous = (await runInputCommand('settings get secure default_input_method')).stdout.trim();
       if (!previous || previous === 'null') {
-        throw new Error('Không đọc được bàn phím hiện tại để khôi phục.');
+        throw new Error(
+          t(
+            'Unable to read current input method for restoration.',
+            'Không đọc được bàn phím hiện tại để khôi phục.'
+          )
+        );
       }
+      const escapedPkg = imePackage.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const boundRegex = new RegExp(`\\bmCurId=${escapedPkg}\\/(?:\\.TurboImeService|${escapedPkg}\\.TurboImeService)(?=\\s|$)`);
       try {
         await runInputCommand(`printf '%s\\n' ${shellQuoteSingle(previous)} > ${PREV_IME_FILE}`);
-        await runInputCommand(`ime enable ${TURBO_IME}`);
-        await runInputCommand(`ime set ${TURBO_IME}`);
+        await runInputCommand(`ime enable ${imeComponent}`);
+        await runInputCommand(`ime set ${imeComponent}`);
         // Cap both real elapsed time and injected sleeps (mock runners need no clock).
         const deadline = Date.now() + 600;
         for (let elapsed = 0; elapsed < 600 && Date.now() < deadline; elapsed += 60) {
           const state = await runner.hostShell('dumpsys input_method', {
             timeoutMs: Math.max(1, deadline - Date.now())
           });
-          const bound = /\bmCurId=vn\.trungthanh\.turboandroid\/(?:\.TurboImeService|vn\.trungthanh\.turboandroid\.TurboImeService)(?=\s|$)/.test(state.stdout);
+          const bound = boundRegex.test(state.stdout);
           const connected = /\bmStartedInputConnection=(?!null\b)\S+/.test(state.stdout);
           if (state.code === 0 && bound && connected && /\bmInputStarted=true\b/.test(state.stdout)) break;
           const remaining = deadline - Date.now();
@@ -965,7 +1201,7 @@ export function createAndroidTools(customRunner) {
           await runner.sleep(Math.min(60, remaining));
         }
         const b64 = Buffer.from(text, 'utf8').toString('base64');
-        await runInputCommand(`am broadcast -p vn.trungthanh.turboandroid -a vn.trungthanh.turboandroid.IME_COMMIT --es b64 ${shellQuoteSingle(b64)}${submit ? ' --ez submit true' : ''}`);
+        await runInputCommand(`am broadcast -p ${imePackage} -a ${imeAction} --es b64 ${shellQuoteSingle(b64)}${submit ? ' --ez submit true' : ''}`);
       } finally {
         try {
           await runInputCommand(`ime set ${shellQuoteSingle(previous)}`);
@@ -975,7 +1211,7 @@ export function createAndroidTools(customRunner) {
       }
     }
     return {
-      content: [{ type: 'text', text: `Đã nhập văn bản: ${text}` }],
+      content: [{ type: 'text', text: t(`Typed text: ${text}`, `Đã nhập văn bản: ${text}`) }],
       isError: false
     };
   }
@@ -983,7 +1219,12 @@ export function createAndroidTools(customRunner) {
   async function runInputCommand(command) {
     const result = await runner.hostShell(command);
     if (result.code !== 0 || /(?:Error:|Exception)/.test(result.stderr + result.stdout)) {
-      throw new Error(`Lỗi nhập văn bản: ${result.stderr || result.stdout || result.code}`);
+      throw new Error(
+        t(
+          `Text input error: ${result.stderr || result.stdout || result.code}`,
+          `Lỗi nhập văn bản: ${result.stderr || result.stdout || result.code}`
+        )
+      );
     }
     return result;
   }
@@ -1011,29 +1252,67 @@ export function createAndroidTools(customRunner) {
     const page = String(args.page || 'main').trim().toLowerCase();
     const action = SETTINGS_PAGES[page];
     if (!action) {
-      return { content: [{ type: 'text', text: `Lỗi: trang cài đặt không hỗ trợ: "${page}". Có: ${Object.keys(SETTINGS_PAGES).join(', ')}.` }], isError: true };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error: unsupported settings page: "${page}". Available: ${Object.keys(SETTINGS_PAGES).join(', ')}.`,
+              `Lỗi: trang cài đặt không hỗ trợ: "${page}". Có: ${Object.keys(SETTINGS_PAGES).join(', ')}.`
+            )
+          }
+        ],
+        isError: true
+      };
     }
     let cmd = `am start -a ${action}`;
     if (page === 'app_details') {
       const pkg = String(args.package || '').trim();
       if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(pkg)) {
-        return { content: [{ type: 'text', text: 'Lỗi: app_details cần package hợp lệ.' }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t('Error: app_details requires a valid package name.', 'Lỗi: app_details cần package hợp lệ.')
+            }
+          ],
+          isError: true
+        };
       }
       cmd += ` -d package:${pkg}`;
     }
     const res = await runner.hostShell(cmd);
     const out = `${res.stdout || ''}${res.stderr || ''}`;
     if (res.code !== 0 || /Error|Exception/.test(out)) {
-      return { content: [{ type: 'text', text: `Lỗi mở trang cài đặt ${page}: ${out.trim().slice(0, 300)}` }], isError: true };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error opening settings page ${page}: ${out.trim().slice(0, 300)}`,
+              `Lỗi mở trang cài đặt ${page}: ${out.trim().slice(0, 300)}`
+            )
+          }
+        ],
+        isError: true
+      };
     }
-    return { content: [{ type: 'text', text: `Đã mở trang cài đặt: ${page}` }], isError: false };
+    return {
+      content: [{ type: 'text', text: t(`Opened settings page: ${page}`, `Đã mở trang cài đặt: ${page}`) }],
+      isError: false
+    };
   }
 
   async function openApp(args = {}) {
     const pkg = String(args.package || '').trim();
     if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(pkg)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: Tên package không hợp lệ: "${pkg}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(`Error: Invalid package name: "${pkg}".`, `Lỗi: Tên package không hợp lệ: "${pkg}".`)
+          }
+        ],
         isError: true
       };
     }
@@ -1043,7 +1322,10 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: `Bị chặn bởi chính sách an toàn: không được phép mở ứng dụng tài chính/ngân hàng (${pkg}).`
+            text: t(
+              `Blocked by safety policy: launching banking/financial application (${pkg}) is not allowed.`,
+              `Bị chặn bởi chính sách an toàn: không được phép mở ứng dụng tài chính/ngân hàng (${pkg}).`
+            )
           }
         ],
         isError: true
@@ -1057,14 +1339,17 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: `Lỗi mở ứng dụng ${pkg}: ${(res.stderr || res.stdout).trim()}`
+            text: t(
+              `Error launching application ${pkg}: ${(res.stderr || res.stdout).trim()}`,
+              `Lỗi mở ứng dụng ${pkg}: ${(res.stderr || res.stdout).trim()}`
+            )
           }
         ],
         isError: true
       };
     }
     return {
-      content: [{ type: 'text', text: `Đã mở ứng dụng ${pkg}` }],
+      content: [{ type: 'text', text: t(`Launched application ${pkg}`, `Đã mở ứng dụng ${pkg}`) }],
       isError: false
     };
   }
@@ -1076,7 +1361,15 @@ export function createAndroidTools(customRunner) {
     const res = await runner.hostShell(cmd);
     if (res.code !== 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi liệt kê ứng dụng: ${res.stderr || res.stdout}` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error listing applications: ${res.stderr || res.stdout}`,
+              `Lỗi liệt kê ứng dụng: ${res.stderr || res.stdout}`
+            )
+          }
+        ],
         isError: true
       };
     }
@@ -1091,7 +1384,10 @@ export function createAndroidTools(customRunner) {
       content: [
         {
           type: 'text',
-          text: `Đã liệt kê ${pkgs.length} ứng dụng:\n${pkgs.join('\n')}`.trim()
+          text: t(
+            `Listed ${pkgs.length} applications:\n${pkgs.join('\n')}`,
+            `Đã liệt kê ${pkgs.length} ứng dụng:\n${pkgs.join('\n')}`
+          ).trim()
         }
       ],
       isError: false
@@ -1102,7 +1398,12 @@ export function createAndroidTools(customRunner) {
     const parsed = await getCurrentAppInfo();
     const detail = parsed.activity ? `${parsed.package}/${parsed.activity}` : parsed.package;
     return {
-      content: [{ type: 'text', text: `Đã kiểm tra ứng dụng hiện tại: ${detail}` }],
+      content: [
+        {
+          type: 'text',
+          text: t(`Current foreground application: ${detail}`, `Đã kiểm tra ứng dụng hiện tại: ${detail}`)
+        }
+      ],
       isError: false
     };
   }
@@ -1111,14 +1412,19 @@ export function createAndroidTools(customRunner) {
     const rawMs = Number(args.ms ?? 1000);
     if (!Number.isFinite(rawMs) || rawMs < 0) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: Thời gian wait (ms) không hợp lệ.' }],
+        content: [
+          {
+            type: 'text',
+            text: t('Error: Invalid wait duration (ms).', 'Lỗi: Thời gian wait (ms) không hợp lệ.')
+          }
+        ],
         isError: true
       };
     }
     const ms = Math.min(5000, Math.round(rawMs));
     await runner.sleep(ms);
     return {
-      content: [{ type: 'text', text: `Đã đợi ${ms}ms` }],
+      content: [{ type: 'text', text: t(`Waited ${ms}ms`, `Đã đợi ${ms}ms`) }],
       isError: false
     };
   }
@@ -1127,7 +1433,12 @@ export function createAndroidTools(customRunner) {
     const command = String(args.command ?? '').trim();
     if (!command) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: Lệnh root_shell không được rỗng.' }],
+        content: [
+          {
+            type: 'text',
+            text: t('Error: root_shell command must not be empty.', 'Lỗi: Lệnh root_shell không được rỗng.')
+          }
+        ],
         isError: true
       };
     }
@@ -1137,7 +1448,10 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: `Bị chặn bởi chính sách an toàn (hard-deny: ${denied}).`
+            text: t(
+              `Blocked by safety policy (hard-deny: ${denied}).`,
+              `Bị chặn bởi chính sách an toàn (hard-deny: ${denied}).`
+            )
           }
         ],
         isError: true
@@ -1149,7 +1463,10 @@ export function createAndroidTools(customRunner) {
       content: [
         {
           type: 'text',
-          text: `Đã chạy lệnh root (${command}) [exit=${res.code}]${combined ? `:\n${combined}` : ''}`
+          text: t(
+            `Executed root command (${command}) [exit=${res.code}]${combined ? `:\n${combined}` : ''}`,
+            `Đã chạy lệnh root (${command}) [exit=${res.code}]${combined ? `:\n${combined}` : ''}`
+          )
         }
       ],
       isError: res.code !== 0
@@ -1162,13 +1479,29 @@ export function createAndroidTools(customRunner) {
 
     if (!['system', 'secure', 'global'].includes(namespace)) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: namespace phải là một trong: system, secure, global.' }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              'Error: namespace must be one of: system, secure, global.',
+              'Lỗi: namespace phải là một trong: system, secure, global.'
+            )
+          }
+        ],
         isError: true
       };
     }
     if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(settingKey)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: Tên khóa settings không hợp lệ: "${settingKey}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error: Invalid settings key name: "${settingKey}".`,
+              `Lỗi: Tên khóa settings không hợp lệ: "${settingKey}".`
+            )
+          }
+        ],
         isError: true
       };
     }
@@ -1176,7 +1509,15 @@ export function createAndroidTools(customRunner) {
     const res = await runner.hostShell(`settings get ${namespace} ${settingKey}`);
     if (res.code !== 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi đọc cài đặt ${namespace} ${settingKey}: ${res.stderr || res.stdout}` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error reading setting ${namespace} ${settingKey}: ${res.stderr || res.stdout}`,
+              `Lỗi đọc cài đặt ${namespace} ${settingKey}: ${res.stderr || res.stdout}`
+            )
+          }
+        ],
         isError: true
       };
     }
@@ -1192,7 +1533,12 @@ export function createAndroidTools(customRunner) {
     const settingKey = String(args.key ?? '').trim();
     if (typeof args.value !== 'string' || args.value.includes('\0')) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: Giá trị cài đặt phải là chuỗi hợp lệ.' }],
+        content: [
+          {
+            type: 'text',
+            text: t('Error: Setting value must be a valid string.', 'Lỗi: Giá trị cài đặt phải là chuỗi hợp lệ.')
+          }
+        ],
         isError: true
       };
     }
@@ -1203,7 +1549,10 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: 'Lỗi: namespace phải là một trong: system, secure, global.'
+            text: t(
+              'Error: namespace must be one of: system, secure, global.',
+              'Lỗi: namespace phải là một trong: system, secure, global.'
+            )
           }
         ],
         isError: true
@@ -1211,16 +1560,34 @@ export function createAndroidTools(customRunner) {
     }
     if (!/^[a-zA-Z0-9_.-]{1,128}$/.test(settingKey)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: Tên khóa settings không hợp lệ: "${settingKey}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error: Invalid settings key name: "${settingKey}".`,
+              `Lỗi: Tên khóa settings không hợp lệ: "${settingKey}".`
+            )
+          }
+        ],
         isError: true
       };
     }
     if (isHardDeniedSettingsKey(settingKey)) {
-      throw policyDenied(`Bị chặn bởi chính sách an toàn: không được thay đổi khóa bảo mật ${namespace}.${settingKey}.`);
+      throw policyDenied(
+        t(
+          `Blocked by safety policy: modifying security setting ${namespace}.${settingKey} is not allowed.`,
+          `Bị chặn bởi chính sách an toàn: không được thay đổi khóa bảo mật ${namespace}.${settingKey}.`
+        )
+      );
     }
     const denied = isHardDeniedCommand(`${settingKey} ${value}`);
     if (denied) {
-      throw policyDenied(`Bị chặn bởi chính sách an toàn (hard-deny: ${denied}).`);
+      throw policyDenied(
+        t(
+          `Blocked by safety policy (hard-deny: ${denied}).`,
+          `Bị chặn bởi chính sách an toàn (hard-deny: ${denied}).`
+        )
+      );
     }
 
     const cmd = `settings put ${namespace} ${settingKey} ${shellQuoteSingle(value)}`;
@@ -1230,7 +1597,10 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: `Lỗi đặt cài đặt ${namespace} ${settingKey}: ${res.stderr || res.stdout}`
+            text: t(
+              `Error writing setting ${namespace} ${settingKey}: ${res.stderr || res.stdout}`,
+              `Lỗi đặt cài đặt ${namespace} ${settingKey}: ${res.stderr || res.stdout}`
+            )
           }
         ],
         isError: true
@@ -1240,7 +1610,10 @@ export function createAndroidTools(customRunner) {
       content: [
         {
           type: 'text',
-          text: `Đã đặt cài đặt ${namespace} ${settingKey}=${value}`
+          text: t(
+            `Set setting ${namespace} ${settingKey}=${value}`,
+            `Đã đặt cài đặt ${namespace} ${settingKey}=${value}`
+          )
         }
       ],
       isError: false
@@ -1252,20 +1625,36 @@ export function createAndroidTools(customRunner) {
     const pkg = String(args.package ?? '').trim();
     if (!APP_MANAGE_ACTIONS.has(action)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: action app_manage không hợp lệ: "${action}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error: Invalid app_manage action: "${action}".`,
+              `Lỗi: action app_manage không hợp lệ: "${action}".`
+            )
+          }
+        ],
         isError: true
       };
     }
     if (!/^[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*$/.test(pkg) || pkg.length > 256) {
       return {
-        content: [{ type: 'text', text: `Lỗi: Tên package không hợp lệ: "${pkg}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(`Error: Invalid package name: "${pkg}".`, `Lỗi: Tên package không hợp lệ: "${pkg}".`)
+          }
+        ],
         isError: true
       };
     }
     if (isHardDeniedAppManagePackage(pkg)) {
       const dz = isDenyZonePackage(pkg);
       throw policyDenied(
-        `Bị chặn quản lý ứng dụng bảo vệ/hệ thống/vùng cấm (${pkg}).`,
+        t(
+          `Blocked managing protected/system/deny-zone application (${pkg}).`,
+          `Bị chặn quản lý ứng dụng bảo vệ/hệ thống/vùng cấm (${pkg}).`
+        ),
         { denyZone: dz, deniedPackage: pkg }
       );
     }
@@ -1275,7 +1664,15 @@ export function createAndroidTools(customRunner) {
       permission = String(args.permission ?? '').trim();
       if (!/^[a-zA-Z0-9_.-]{3,200}$/.test(permission)) {
         return {
-          content: [{ type: 'text', text: `Lỗi: Tên quyền permission không hợp lệ: "${permission}".` }],
+          content: [
+            {
+              type: 'text',
+              text: t(
+                `Error: Invalid permission name: "${permission}".`,
+                `Lỗi: Tên quyền permission không hợp lệ: "${permission}".`
+              )
+            }
+          ],
           isError: true
         };
       }
@@ -1309,21 +1706,37 @@ export function createAndroidTools(customRunner) {
     const res = await runner.hostShell(cmd);
     if (res.code !== 0) {
       return {
-        content: [{ type: 'text', text: `Lỗi app_manage (${action} ${pkg}): ${res.stderr || res.stdout}` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error in app_manage (${action} ${pkg}): ${res.stderr || res.stdout}`,
+              `Lỗi app_manage (${action} ${pkg}): ${res.stderr || res.stdout}`
+            )
+          }
+        ],
         isError: true
       };
     }
     const output = (res.stdout || res.stderr || '').trim();
     if (action === 'info') {
       return {
-        content: [{ type: 'text', text: (output || `Không có thông tin cho ${pkg}`).slice(0, 6000) }],
+        content: [
+          {
+            type: 'text',
+            text: (output || t(`No information for ${pkg}`, `Không có thông tin cho ${pkg}`)).slice(0, 6000)
+          }
+        ],
         isError: false
       };
     }
     return {
       content: [{
         type: 'text',
-        text: `Đã thực thi app_manage ${action} cho ${pkg}${permission ? ` (${permission})` : ''}${output ? `: ${output.slice(0, 400)}` : ''}`
+        text: t(
+          `Executed app_manage ${action} for ${pkg}${permission ? ` (${permission})` : ''}${output ? `: ${output.slice(0, 400)}` : ''}`,
+          `Đã thực thi app_manage ${action} cho ${pkg}${permission ? ` (${permission})` : ''}${output ? `: ${output.slice(0, 400)}` : ''}`
+        )
       }],
       isError: false
     };
@@ -1337,7 +1750,12 @@ export function createAndroidTools(customRunner) {
     if (action === 'write') {
       const linkCheck = await runner.hostShell(`test -L ${shellQuoteSingle(normPath)} && echo __TURBO_SYMLINK__`);
       if (linkCheck.stdout.includes('__TURBO_SYMLINK__')) {
-        throw policyDenied(`Từ chối ghi đè qua symlink: ${normPath}`);
+        throw policyDenied(
+          t(
+            `Denied overwriting through symlink: ${normPath}`,
+            `Từ chối ghi đè qua symlink: ${normPath}`
+          )
+        );
       }
       let cursor = normPath;
       const tail = [];
@@ -1378,14 +1796,30 @@ export function createAndroidTools(customRunner) {
     const action = String(args.action ?? '').trim().toLowerCase();
     if (!ROOT_FILE_ACTIONS.has(action)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: action root_file không hợp lệ: "${action}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error: Invalid root_file action: "${action}".`,
+              `Lỗi: action root_file không hợp lệ: "${action}".`
+            )
+          }
+        ],
         isError: true
       };
     }
     const normPath = normalizePosixPath(args.path);
     if (!normPath) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: path phải là đường dẫn POSIX tuyệt đối hợp lệ.' }],
+        content: [
+          {
+            type: 'text',
+            text: t(
+              'Error: path must be a valid absolute POSIX path.',
+              'Lỗi: path phải là đường dẫn POSIX tuyệt đối hợp lệ.'
+            )
+          }
+        ],
         isError: true
       };
     }
@@ -1393,7 +1827,10 @@ export function createAndroidTools(customRunner) {
     if (lexicalDeny) {
       const dataPkg = extractPackageFromDataPath(normPath);
       throw policyDenied(
-        `Bị chặn truy cập đường dẫn cấm (${lexicalDeny}).`,
+        t(
+          `Blocked access to forbidden path (${lexicalDeny}).`,
+          `Bị chặn truy cập đường dẫn cấm (${lexicalDeny}).`
+        ),
         { denyZone: Boolean(dataPkg && isDenyZonePackage(dataPkg)) }
       );
     }
@@ -1401,7 +1838,12 @@ export function createAndroidTools(customRunner) {
     const encoding = args.encoding === undefined ? 'utf8' : String(args.encoding).trim().toLowerCase();
     if (!['utf8', 'base64'].includes(encoding)) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: encoding phải là utf8 hoặc base64.' }],
+        content: [
+          {
+            type: 'text',
+            text: t('Error: encoding must be utf8 or base64.', 'Lỗi: encoding phải là utf8 hoặc base64.')
+          }
+        ],
         isError: true
       };
     }
@@ -1409,7 +1851,12 @@ export function createAndroidTools(customRunner) {
     const rawMaxBytes = args.maxBytes === undefined ? 65536 : Number(args.maxBytes);
     if (!Number.isFinite(rawMaxBytes) || rawMaxBytes < 1) {
       return {
-        content: [{ type: 'text', text: 'Lỗi: maxBytes phải là số dương.' }],
+        content: [
+          {
+            type: 'text',
+            text: t('Error: maxBytes must be a positive number.', 'Lỗi: maxBytes phải là số dương.')
+          }
+        ],
         isError: true
       };
     }
@@ -1419,7 +1866,12 @@ export function createAndroidTools(customRunner) {
     if (action === 'write') {
       if (typeof args.content !== 'string') {
         return {
-          content: [{ type: 'text', text: 'Lỗi: write yêu cầu content là chuỗi.' }],
+          content: [
+            {
+              type: 'text',
+              text: t('Error: write requires content as a string.', 'Lỗi: write yêu cầu content là chuỗi.')
+            }
+          ],
           isError: true
         };
       }
@@ -1427,7 +1879,12 @@ export function createAndroidTools(customRunner) {
         const cleaned = args.content.replace(/\s+/g, '');
         if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
           return {
-            content: [{ type: 'text', text: 'Lỗi: content base64 không hợp lệ.' }],
+            content: [
+              {
+                type: 'text',
+                text: t('Error: invalid base64 content.', 'Lỗi: content base64 không hợp lệ.')
+              }
+            ],
             isError: true
           };
         }
@@ -1437,7 +1894,12 @@ export function createAndroidTools(customRunner) {
       }
       if (writeBuf.length > 1024 * 1024) {
         return {
-          content: [{ type: 'text', text: 'Lỗi: content vượt quá giới hạn 1 MiB.' }],
+          content: [
+            {
+              type: 'text',
+              text: t('Error: content exceeds 1 MiB limit.', 'Lỗi: content vượt quá giới hạn 1 MiB.')
+            }
+          ],
           isError: true
         };
       }
@@ -1445,32 +1907,61 @@ export function createAndroidTools(customRunner) {
 
     const resolvedPath = await resolveHostTargetPath(normPath, action);
     if (!resolvedPath) {
-      throw policyDenied(`Không xác thực được realpath cho ${normPath}.`);
+      throw policyDenied(
+        t(
+          `Unable to verify realpath for ${normPath}.`,
+          `Không xác thực được realpath cho ${normPath}.`
+        )
+      );
     }
     const resolvedDeny = isHardDeniedRootFilePath(resolvedPath);
     if (resolvedDeny) {
       const dataPkg = extractPackageFromDataPath(resolvedPath);
       throw policyDenied(
-        `Bị chặn truy cập đường dẫn cấm sau khi giải quyết symlink (${resolvedDeny}).`,
+        t(
+          `Blocked access to forbidden path after resolving symlink (${resolvedDeny}).`,
+          `Bị chặn truy cập đường dẫn cấm sau khi giải quyết symlink (${resolvedDeny}).`
+        ),
         { denyZone: Boolean(dataPkg && isDenyZonePackage(dataPkg)) }
       );
     }
     if (action !== 'write' && isSafeRootReadPath(normPath) && !isSafeRootReadPath(resolvedPath)) {
-      throw policyDenied(`Từ chối: symlink ${normPath} -> ${resolvedPath} thoát ra ngoài vùng đọc cho phép.`);
+      throw policyDenied(
+        t(
+          `Denied: symlink ${normPath} -> ${resolvedPath} escapes allowed read root.`,
+          `Từ chối: symlink ${normPath} -> ${resolvedPath} thoát ra ngoài vùng đọc cho phép.`
+        )
+      );
     }
 
     const quotedPath = shellQuoteSingle(resolvedPath);
     if (action === 'stat') {
       const res = await runner.hostShell(`stat -c '%F|%s|%a|%u:%g|%Y' ${quotedPath}`);
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi stat ${resolvedPath}: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(`Error stat ${resolvedPath}: ${res.stderr || res.stdout}`, `Lỗi stat ${resolvedPath}: ${res.stderr || res.stdout}`)
+            }
+          ],
+          isError: true
+        };
       }
       return { content: [{ type: 'text', text: `${resolvedPath}\n${res.stdout.trim()}` }], isError: false };
     }
     if (action === 'list') {
       const res = await runner.hostShell(`ls -la ${quotedPath}`);
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi list ${resolvedPath}: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(`Error list ${resolvedPath}: ${res.stderr || res.stdout}`, `Lỗi list ${resolvedPath}: ${res.stderr || res.stdout}`)
+            }
+          ],
+          isError: true
+        };
       }
       return { content: [{ type: 'text', text: res.stdout.trim().slice(0, 8000) }], isError: false };
     }
@@ -1478,13 +1969,29 @@ export function createAndroidTools(customRunner) {
       if (encoding === 'base64') {
         const res = await runner.hostShell(`head -c ${maxBytes} ${quotedPath} | base64`);
         if (res.code !== 0) {
-          return { content: [{ type: 'text', text: `Lỗi read ${resolvedPath}: ${res.stderr || res.stdout}` }], isError: true };
+          return {
+            content: [
+              {
+                type: 'text',
+                text: t(`Error read ${resolvedPath}: ${res.stderr || res.stdout}`, `Lỗi read ${resolvedPath}: ${res.stderr || res.stdout}`)
+              }
+            ],
+            isError: true
+          };
         }
         return { content: [{ type: 'text', text: res.stdout.replace(/\s+/g, '') }], isError: false };
       }
       const res = await runner.hostShell(`head -c ${maxBytes} ${quotedPath}`);
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi read ${resolvedPath}: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(`Error read ${resolvedPath}: ${res.stderr || res.stdout}`, `Lỗi read ${resolvedPath}: ${res.stderr || res.stdout}`)
+            }
+          ],
+          isError: true
+        };
       }
       return { content: [{ type: 'text', text: res.stdout.slice(0, maxBytes) }], isError: false };
     }
@@ -1493,10 +2000,26 @@ export function createAndroidTools(customRunner) {
     const b64Payload = writeBuf.toString('base64');
     const res = await runner.hostShell(`printf '%s' ${shellQuoteSingle(b64Payload)} | base64 -d > ${quotedPath}`);
     if (res.code !== 0) {
-      return { content: [{ type: 'text', text: `Lỗi write ${resolvedPath}: ${res.stderr || res.stdout}` }], isError: true };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(`Error write ${resolvedPath}: ${res.stderr || res.stdout}`, `Lỗi write ${resolvedPath}: ${res.stderr || res.stdout}`)
+          }
+        ],
+        isError: true
+      };
     }
     return {
-      content: [{ type: 'text', text: `Đã ghi ${resolvedPath} (${writeBuf.length} bytes, sha256=${sha256})` }],
+      content: [
+        {
+          type: 'text',
+          text: t(
+            `Wrote ${resolvedPath} (${writeBuf.length} bytes, sha256=${sha256})`,
+            `Đã ghi ${resolvedPath} (${writeBuf.length} bytes, sha256=${sha256})`
+          )
+        }
+      ],
       isError: false
     };
   }
@@ -1505,7 +2028,12 @@ export function createAndroidTools(customRunner) {
     const kind = String(args.kind ?? '').trim().toLowerCase();
     if (!DIAGNOSTIC_KINDS.has(kind)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: kind không hợp lệ: "${kind}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(`Error: Invalid kind: "${kind}".`, `Lỗi: kind không hợp lệ: "${kind}".`)
+          }
+        ],
         isError: true
       };
     }
@@ -1514,16 +2042,34 @@ export function createAndroidTools(customRunner) {
       const service = String(args.service ?? '').trim();
       if (!/^[a-zA-Z0-9_.-]{1,80}$/.test(service)) {
         return {
-          content: [{ type: 'text', text: `Lỗi: service dumpsys không hợp lệ: "${service}".` }],
+          content: [
+            {
+              type: 'text',
+              text: t(`Error: Invalid dumpsys service: "${service}".`, `Lỗi: service dumpsys không hợp lệ: "${service}".`)
+            }
+          ],
           isError: true
         };
       }
       if (isHardDeniedDumpsysService(service)) {
-        throw policyDenied(`Bị chặn bởi chính sách an toàn: không được đọc dumpsys ${service}.`);
+        throw policyDenied(
+          t(
+            `Blocked by safety policy: reading dumpsys ${service} is not allowed.`,
+            `Bị chặn bởi chính sách an toàn: không được đọc dumpsys ${service}.`
+          )
+        );
       }
       const res = await runner.hostShell(`dumpsys ${service}`);
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi dumpsys ${service}: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(`Error dumpsys ${service}: ${res.stderr || res.stdout}`, `Lỗi dumpsys ${service}: ${res.stderr || res.stdout}`)
+            }
+          ],
+          isError: true
+        };
       }
       return { content: [{ type: 'text', text: redactSensitiveTokens(res.stdout).slice(0, 12000) }], isError: false };
     }
@@ -1531,19 +2077,38 @@ export function createAndroidTools(customRunner) {
     if (kind === 'logcat') {
       const rawLines = args.lines === undefined ? 100 : Number(args.lines);
       if (!Number.isFinite(rawLines) || rawLines < 1) {
-        return { content: [{ type: 'text', text: 'Lỗi: lines phải là số nguyên dương.' }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t('Error: lines must be a positive integer.', 'Lỗi: lines phải là số nguyên dương.')
+            }
+          ],
+          isError: true
+        };
       }
       const lines = Math.min(500, Math.floor(rawLines));
       let filter = '';
       if (args.filter !== undefined && args.filter !== null && args.filter !== '') {
         filter = String(args.filter).trim();
         if (!/^[a-zA-Z0-9_.*: -]{1,120}$/.test(filter)) {
-          return { content: [{ type: 'text', text: 'Lỗi: filter logcat chứa ký tự không hợp lệ.' }], isError: true };
+          return {
+            content: [
+              {
+                type: 'text',
+                text: t('Error: logcat filter contains invalid characters.', 'Lỗi: filter logcat chứa ký tự không hợp lệ.')
+              }
+            ],
+            isError: true
+          };
         }
       }
       const res = await runner.hostShell(`logcat -d -t ${lines}`);
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi logcat: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [{ type: 'text', text: t(`Error logcat: ${res.stderr || res.stdout}`, `Lỗi logcat: ${res.stderr || res.stdout}`) }],
+          isError: true
+        };
       }
       let outLines = String(res.stdout || '').split(/\r?\n/);
       if (filter) {
@@ -1562,7 +2127,15 @@ export function createAndroidTools(customRunner) {
     };
     const res = await runner.hostShell(cmdMap[kind]);
     if (res.code !== 0) {
-      return { content: [{ type: 'text', text: `Lỗi chẩn đoán ${kind}: ${res.stderr || res.stdout}` }], isError: true };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(`Error diagnosing ${kind}: ${res.stderr || res.stdout}`, `Lỗi chẩn đoán ${kind}: ${res.stderr || res.stdout}`)
+          }
+        ],
+        isError: true
+      };
     }
     return { content: [{ type: 'text', text: String(res.stdout || '').slice(0, 12000) }], isError: false };
   }
@@ -1571,7 +2144,12 @@ export function createAndroidTools(customRunner) {
     const action = String(args.action ?? '').trim().toLowerCase();
     if (!POWER_SAVER_ACTIONS.has(action)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: action power_saver không hợp lệ: "${action}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(`Error: Invalid power_saver action: "${action}".`, `Lỗi: action power_saver không hợp lệ: "${action}".`)
+          }
+        ],
         isError: true
       };
     }
@@ -1579,7 +2157,18 @@ export function createAndroidTools(customRunner) {
     if (action === 'status') {
       const res = await runner.hostShell('settings get global low_power');
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi đọc trạng thái tiết kiệm pin: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(
+                `Error reading battery saver status: ${res.stderr || res.stdout}`,
+                `Lỗi đọc trạng thái tiết kiệm pin: ${res.stderr || res.stdout}`
+              )
+            }
+          ],
+          isError: true
+        };
       }
       const val = res.stdout.trim();
       return { content: [{ type: 'text', text: `low_power=${val || '0'}` }], isError: false };
@@ -1587,39 +2176,101 @@ export function createAndroidTools(customRunner) {
 
     if (action === 'set_low_power') {
       if (typeof args.enabled !== 'boolean') {
-        return { content: [{ type: 'text', text: 'Lỗi: set_low_power yêu cầu enabled là boolean.' }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t('Error: set_low_power requires enabled to be a boolean.', 'Lỗi: set_low_power yêu cầu enabled là boolean.')
+            }
+          ],
+          isError: true
+        };
       }
       const modeVal = args.enabled ? '1' : '0';
       const res = await runner.hostShell(`cmd power set-mode ${modeVal}`);
       if (res.code !== 0) {
-        return { content: [{ type: 'text', text: `Lỗi đặt tiết kiệm pin: ${res.stderr || res.stdout}` }], isError: true };
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(`Error setting battery saver: ${res.stderr || res.stdout}`, `Lỗi đặt tiết kiệm pin: ${res.stderr || res.stdout}`)
+            }
+          ],
+          isError: true
+        };
       }
-      return { content: [{ type: 'text', text: `Đã ${args.enabled ? 'bật' : 'tắt'} chế độ tiết kiệm pin (low_power=${modeVal})` }], isError: false };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `${args.enabled ? 'Enabled' : 'Disabled'} battery saver mode (low_power=${modeVal})`,
+              `Đã ${args.enabled ? 'bật' : 'tắt'} chế độ tiết kiệm pin (low_power=${modeVal})`
+            )
+          }
+        ],
+        isError: false
+      };
     }
 
     const pkg = String(args.package ?? '').trim();
     if (!/^[a-zA-Z0-9_]+(\.[a-zA-Z0-9_]+)+$/.test(pkg) || pkg.length > 256) {
-      return { content: [{ type: 'text', text: `Lỗi: Tên package không hợp lệ: "${pkg}".` }], isError: true };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(`Error: Invalid package name: "${pkg}".`, `Lỗi: Tên package không hợp lệ: "${pkg}".`)
+          }
+        ],
+        isError: true
+      };
     }
     if (isHardDeniedPowerPackage(pkg)) {
       const dz = isDenyZonePackage(pkg);
       throw policyDenied(
-        `Bị chặn thay đổi app standby bucket cho ứng dụng được bảo vệ (${pkg}).`,
+        t(
+          `Blocked changing app standby bucket for protected application (${pkg}).`,
+          `Bị chặn thay đổi app standby bucket cho ứng dụng được bảo vệ (${pkg}).`
+        ),
         { denyZone: dz, deniedPackage: pkg }
       );
     }
     const bucket = String(args.bucket ?? '').trim().toLowerCase();
     if (!STANDBY_BUCKETS.has(bucket)) {
       return {
-        content: [{ type: 'text', text: `Lỗi: bucket không hợp lệ: "${bucket}".` }],
+        content: [
+          {
+            type: 'text',
+            text: t(`Error: Invalid standby bucket: "${bucket}".`, `Lỗi: bucket không hợp lệ: "${bucket}".`)
+          }
+        ],
         isError: true
       };
     }
     const res = await runner.hostShell(`am set-standby-bucket ${pkg} ${bucket}`);
     if (res.code !== 0) {
-      return { content: [{ type: 'text', text: `Lỗi đặt standby bucket cho ${pkg}: ${res.stderr || res.stdout}` }], isError: true };
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(
+              `Error setting standby bucket for ${pkg}: ${res.stderr || res.stdout}`,
+              `Lỗi đặt standby bucket cho ${pkg}: ${res.stderr || res.stdout}`
+            )
+          }
+        ],
+        isError: true
+      };
     }
-    return { content: [{ type: 'text', text: `Đã đặt standby bucket ${pkg}=${bucket}` }], isError: false };
+    return {
+      content: [
+        {
+          type: 'text',
+          text: t(`Set standby bucket ${pkg}=${bucket}`, `Đã đặt standby bucket ${pkg}=${bucket}`)
+        }
+      ],
+      isError: false
+    };
   }
 
   async function executeTool(rawName, args = {}) {
@@ -1665,7 +2316,12 @@ export function createAndroidTools(customRunner) {
           return await powerSaver(args);
         default:
           return {
-            content: [{ type: 'text', text: `Lỗi: Công cụ không tồn tại: ${rawName}` }],
+            content: [
+              {
+                type: 'text',
+                text: t(`Error: Unknown tool: ${rawName}`, `Lỗi: Công cụ không tồn tại: ${rawName}`)
+              }
+            ],
             isError: true
           };
       }
@@ -1674,7 +2330,10 @@ export function createAndroidTools(customRunner) {
         content: [
           {
             type: 'text',
-            text: `Lỗi khi thực thi ${name}: ${err?.message || String(err)}`
+            text: t(
+              `Error executing ${name}: ${err?.message || String(err)}`,
+              `Lỗi khi thực thi ${name}: ${err?.message || String(err)}`
+            )
           }
         ],
         isError: true,
@@ -1685,6 +2344,7 @@ export function createAndroidTools(customRunner) {
   }
 
   return {
+    runner,
     executeTool,
     captureScreenPng,
     uiTree,
@@ -1694,6 +2354,7 @@ export function createAndroidTools(customRunner) {
     key,
     typeText,
     openApp,
+    openSettings,
     listApps,
     currentApp,
     wait,
@@ -1707,7 +2368,7 @@ export function createAndroidTools(customRunner) {
   };
 }
 
-export async function executeAndroidTool(name, args = {}, runner = undefined) {
-  const tools = createAndroidTools(runner);
+export async function executeAndroidTool(name, args = {}, runner = undefined, options = {}) {
+  const tools = createAndroidTools(runner, options);
   return tools.executeTool(name, args);
 }

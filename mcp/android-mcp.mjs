@@ -4,7 +4,7 @@ import https from 'node:https';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { TOOL_DEFINITIONS } from '../daemon/android-tools.mjs';
+import { TOOL_DEFINITIONS, createAndroidTools, resolveAndroidLang } from '../daemon/android-tools.mjs';
 
 export { TOOL_DEFINITIONS };
 
@@ -22,9 +22,11 @@ export function callDaemonInternalTool(
     baseUrl = process.env.TURBO_ANDROID_URL || 'http://127.0.0.1:8765',
     token = process.env.TURBO_ANDROID_TOKEN || '',
     sessionId = process.env.TURBO_SESSION_ID || '',
-    timeoutMs = 660000
+    timeoutMs = 660000,
+    lang = process.env.TURBO_ANDROID_LANG
   } = {}
 ) {
+  const isVi = resolveAndroidLang(lang) === 'vi';
   return new Promise((resolve, reject) => {
     const url = new URL('/internal/tool', baseUrl);
     const body = Buffer.from(JSON.stringify({ name, args }), 'utf8');
@@ -54,7 +56,9 @@ export function callDaemonInternalTool(
                 content: [
                   {
                     type: 'text',
-                    text: `Lỗi daemon HTTP ${res.statusCode}: ${parsed.error || raw}`
+                    text: isVi
+                      ? `Lỗi daemon HTTP ${res.statusCode}: ${parsed.error || raw}`
+                      : `Daemon HTTP error ${res.statusCode}: ${parsed.error || raw}`
                   }
                 ],
                 isError: true
@@ -72,7 +76,9 @@ export function callDaemonInternalTool(
               content: [
                 {
                   type: 'text',
-                  text: `Lỗi phản hồi không hợp lệ từ daemon: ${err.message}`
+                  text: isVi
+                    ? `Lỗi phản hồi không hợp lệ từ daemon: ${err.message}`
+                    : `Invalid daemon response: ${err.message}`
                 }
               ],
               isError: true
@@ -83,7 +89,13 @@ export function callDaemonInternalTool(
     );
 
     req.on('timeout', () => {
-      req.destroy(new Error('Quá thời gian chờ phản hồi từ daemon'));
+      req.destroy(
+        new Error(
+          isVi
+            ? 'Quá thời gian chờ phản hồi từ daemon'
+            : 'Timed out waiting for daemon response'
+        )
+      );
     });
 
     req.on('error', (err) => {
@@ -95,12 +107,38 @@ export function callDaemonInternalTool(
   });
 }
 
+let defaultDirectTools = null;
+
+export function createDirectMcpToolCaller(options = {}) {
+  const tools = options.androidTools || createAndroidTools(options.runner, options);
+  return async (name, args = {}) => tools.executeTool(name, args);
+}
+
+function resolveDefaultToolCaller(options = {}) {
+  if (options.callDaemonTool) return options.callDaemonTool;
+  const hasDaemonEnv = Boolean(
+    options.useDaemon ||
+    process.env.TURBO_ANDROID_URL ||
+    process.env.TURBO_ANDROID_TOKEN ||
+    process.env.TURBO_SESSION_ID
+  );
+  if (hasDaemonEnv) return callDaemonInternalTool;
+  if (options.androidTools || options.runner) {
+    return createDirectMcpToolCaller(options);
+  }
+  if (!defaultDirectTools) {
+    defaultDirectTools = createAndroidTools(undefined, options);
+  }
+  return async (name, args = {}) => defaultDirectTools.executeTool(name, args);
+}
+
 /**
  * Pure JSON-RPC 2.0 handler for MCP messages.
  * Returns a JSON-RPC response object, or null for notifications.
  */
 export async function handleMcpJsonRpc(msg, options = {}) {
-  const callTool = options.callDaemonTool || callDaemonInternalTool;
+  const callTool = resolveDefaultToolCaller(options);
+  const isVi = resolveAndroidLang(options.lang) === 'vi';
 
   if (!msg || typeof msg !== 'object' || Array.isArray(msg)) {
     return {
@@ -200,7 +238,9 @@ export async function handleMcpJsonRpc(msg, options = {}) {
             content: [
               {
                 type: 'text',
-                text: `Lỗi kết nối tới turbo-android-d: ${err?.message || String(err)}`
+                text: isVi
+                  ? `Lỗi kết nối tới turbo-android-d: ${err?.message || String(err)}`
+                  : `Error connecting to turbo-android-d: ${err?.message || String(err)}`
               }
             ],
             isError: true

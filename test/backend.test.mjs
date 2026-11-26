@@ -121,7 +121,7 @@ test('android-tools injectable runner: runs tools on Windows without a device', 
   // tap
   const tapRes = await tools.executeTool('tap', { x: 520, y: 880 });
   assert.equal(tapRes.isError, false);
-  assert.equal(tapRes.content[0].text, 'Đã chạm (520, 880)');
+  assert.match(tapRes.content[0].text, /^(?:Tapped|Đã chạm) \(520, 880\)$/);
   assert.ok(executedCommands.includes('input tap 520 880'));
 
   // swipe
@@ -133,33 +133,33 @@ test('android-tools injectable runner: runs tools on Windows without a device', 
     durationMs: 250
   });
   assert.equal(swipeRes.isError, false);
-  assert.match(swipeRes.content[0].text, /^Đã vuốt từ \(900, 2000\) đến \(900, 600\)/);
+  assert.match(swipeRes.content[0].text, /^(?:Swiped from \(900, 2000\) to|Đã vuốt từ \(900, 2000\) đến) \(900, 600\)/);
   assert.ok(executedCommands.includes('input swipe 900 2000 900 600 250'));
 
   // key
   const keyRes = await tools.executeTool('key', { key: 'BACK' });
   assert.equal(keyRes.isError, false);
-  assert.equal(keyRes.content[0].text, 'Đã nhấn phím BACK');
+  assert.match(keyRes.content[0].text, /^(?:Pressed key|Đã nhấn phím) BACK$/);
   assert.ok(executedCommands.includes('input keyevent KEYCODE_BACK'));
 
   // type_text ASCII vs Vietnamese non-ASCII
   const asciiRes = await tools.executeTool('type_text', { text: 'wifi 5g' });
   assert.equal(asciiRes.isError, false);
-  assert.equal(asciiRes.content[0].text, 'Đã nhập văn bản: wifi 5g');
+  assert.match(asciiRes.content[0].text, /^(?:Typed text|Đã nhập văn bản): wifi 5g$/);
   assert.ok(executedCommands.includes("input text 'wifi%s5g'"));
 
   const vnRes = await tools.executeTool('type_text', { text: 'Cài đặt Wi-Fi' });
   assert.equal(vnRes.isError, true);
-  assert.match(vnRes.content[0].text, /không phải ASCII/i);
+  assert.match(vnRes.content[0].text, /(?:Non-ASCII|không phải ASCII)/i);
 
   // open_app safe vs banking hard-deny
   const openRes = await tools.executeTool('open_app', { package: 'com.android.settings' });
   assert.equal(openRes.isError, false);
-  assert.equal(openRes.content[0].text, 'Đã mở ứng dụng com.android.settings');
+  assert.match(openRes.content[0].text, /^(?:Launched application|Đã mở ứng dụng) com\.android\.settings$/);
 
   const bankOpenRes = await tools.executeTool('open_app', { package: 'com.vnpay.wallet' });
   assert.equal(bankOpenRes.isError, true);
-  assert.match(bankOpenRes.content[0].text, /Bị chặn/);
+  assert.match(bankOpenRes.content[0].text, /(?:Blocked|Bị chặn)/);
 
   // list_apps
   const listRes = await tools.executeTool('list_apps', { filter: 'turbo' });
