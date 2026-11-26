@@ -75,7 +75,8 @@ export const AUTO_ALLOW_ANDROID_TOOLS = new Set([
   'type_text',
   'open_app',
   'open_settings',
-  'wait'
+  'wait',
+  'batch_actions'
 ]);
 
 export const READ_ONLY_BASH_PREFIXES = [
@@ -189,6 +190,10 @@ export function summarizeToolUse(tool, input = {}) {
         return 'Kiểm tra ứng dụng hiện tại';
       case 'wait':
         return oneLine(`Đợi ${args.ms ?? 1000}ms`);
+      case 'batch_actions': {
+        const count = Array.isArray(args.steps) ? args.steps.length : 0;
+        return oneLine(`Chạy chuỗi ${count} thao tác Android`);
+      }
       case 'root_shell':
         return oneLine(`Chạy lệnh root: ${args.command ?? ''}`);
       case 'settings_get':
@@ -1483,6 +1488,28 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
       reason: 'Bị chặn nhập văn bản vào ô mật khẩu (hard-deny: password)',
       summary
     };
+  }
+
+  if (androidName === 'batch_actions' && Array.isArray(args.steps)) {
+    let highestAsk = null;
+    for (const step of args.steps) {
+      if (!step || typeof step !== 'object') continue;
+      const stepTool = canonicalAndroidShortName(String(step.action || step.tool || step.type || step.op || '').trim());
+      if (!stepTool || stepTool === 'batch_actions') continue;
+      const stepArgs = (step.args && typeof step.args === 'object') ? step.args : step;
+      const stepEval = evaluatePolicy(`mcp__android__${stepTool}`, stepArgs, options);
+      if (stepEval.decision === 'deny') {
+        return { ...stepEval, summary };
+      }
+      if (stepEval.decision === 'ask') {
+        if (!highestAsk || stepEval.risk === 'high') {
+          highestAsk = stepEval;
+        }
+      }
+    }
+    if (highestAsk) {
+      return { ...highestAsk, summary };
+    }
   }
 
   if (androidName === 'settings_put' && isHardDeniedSettingsKey(args.key)) {

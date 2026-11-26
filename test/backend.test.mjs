@@ -580,13 +580,44 @@ test('MCP JSON-RPC handling: initialize, notifications/initialized, tools/list, 
   });
   assert.equal(notifResp, null);
 
-  // 3. tools/list returns all 12 Android tools
-  const listResp = await handleMcpJsonRpc({
-    jsonrpc: '2.0',
-    id: 2,
-    method: 'tools/list',
-    params: {}
-  });
+  // 3. tools/list hides 7 root tools in default AdbTransport mode and returns all tools in daemon/root mode
+  const adbListResp = await handleMcpJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: {}
+    },
+    { transport: 'adb' }
+  );
+  assert.equal(adbListResp.id, 2);
+  assert.deepEqual(
+    adbListResp.result.tools.map((t) => t.name),
+    [
+      'ui_tree',
+      'screenshot',
+      'tap',
+      'swipe',
+      'key',
+      'type_text',
+      'open_app',
+      'list_apps',
+      'current_app',
+      'wait',
+      'open_settings',
+      'batch_actions'
+    ]
+  );
+
+  const listResp = await handleMcpJsonRpc(
+    {
+      jsonrpc: '2.0',
+      id: 2,
+      method: 'tools/list',
+      params: {}
+    },
+    { useDaemon: true }
+  );
   assert.equal(listResp.id, 2);
   assert.equal(listResp.result.tools.length, TOOL_DEFINITIONS.length);
   const names = listResp.result.tools.map((t) => t.name);
@@ -602,6 +633,7 @@ test('MCP JSON-RPC handling: initialize, notifications/initialized, tools/list, 
     'current_app',
     'wait',
     'open_settings',
+    'batch_actions',
     'root_shell',
     'settings_put',
     'settings_get',

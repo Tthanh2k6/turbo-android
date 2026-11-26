@@ -1,7 +1,8 @@
 {
   "name": "turbo-android-mcp",
+  "mcpName": "io.github.Tthanh2k6/turbo-android-mcp",
   "version": "0.1.0",
-  "description": "MCP server for Android UI automation over ADB or rooted chroot. Parses uiautomator XML into compact clickable/text nodes, supports Unicode input via Turbo Android IME, and enforces financial/password deny zones.",
+  "description": "MCP server for Android UI automation over ADB or rooted chroot. Parses uiautomator XML into compact clickable/text nodes with delta diffs, supports Unicode input via Turbo Android IME, bridges mobile Chrome CDP, and enforces financial/password deny zones.",
   "type": "module",
   "main": "./mcp/android-mcp.mjs",
   "bin": {
@@ -18,7 +19,8 @@
     "daemon/adapters/base.mjs",
     "daemon/screen.py",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "server.json"
   ],
   "scripts": {
     "start": "node ./mcp/android-mcp.mjs",

@@ -12,6 +12,8 @@ const ANDROID_TOOL_ALIASES = {
   'list-apps': 'list_apps',
   currentApp: 'current_app',
   'current-app': 'current_app',
+  batchActions: 'batch_actions',
+  'batch-actions': 'batch_actions',
   rootShell: 'root_shell',
   'root-shell': 'root_shell',
   settingsGet: 'settings_get',

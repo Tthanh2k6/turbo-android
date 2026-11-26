@@ -217,13 +217,29 @@ export const KEY_EVENT_MAP = {
   POWER: 'KEYCODE_POWER'
 };
 
+export const ROOT_TOOL_NAMES = new Set([
+  'root_shell',
+  'settings_put',
+  'settings_get',
+  'app_manage',
+  'root_file',
+  'system_diagnostics',
+  'power_saver'
+]);
+
 export const TOOL_DEFINITIONS = [
   {
     name: 'ui_tree',
-    description: 'Dump and parse the current Android screen UI hierarchy into compact clickable/text nodes with center coordinates (cx,cy).',
+    description: 'Dump and parse the current Android screen UI hierarchy into compact clickable/text nodes with center coordinates (cx,cy). Set onlyChanged=true to return a delta diff (+/~/-) against the previous snapshot.',
     inputSchema: {
       type: 'object',
-      properties: {},
+      properties: {
+        onlyChanged: {
+          type: 'boolean',
+          default: false,
+          description: 'When true, return only added (+), changed (~), and removed (-) nodes since the previous ui_tree snapshot.'
+        }
+      },
       additionalProperties: false
     }
   },
@@ -244,14 +260,16 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'tap',
-    description: 'Tap at physical screen coordinates (x, y).',
+    description: 'Tap an element by 1-based index, text/desc, or resource-id from the latest ui_tree, or at physical screen coordinates (x, y).',
     inputSchema: {
       type: 'object',
       properties: {
         x: { type: 'number', description: 'Physical X coordinate in pixels.' },
-        y: { type: 'number', description: 'Physical Y coordinate in pixels.' }
+        y: { type: 'number', description: 'Physical Y coordinate in pixels.' },
+        index: { type: 'number', description: '1-based node index from the latest ui_tree (e.g. 1, 2).' },
+        text: { type: 'string', description: 'Visible text or content-desc of the node from the latest ui_tree.' },
+        id: { type: 'string', description: 'Resource ID (short or full) of the node from the latest ui_tree.' }
       },
-      required: ['x', 'y'],
       additionalProperties: false
     }
   },
@@ -288,11 +306,15 @@ export const TOOL_DEFINITIONS = [
   },
   {
     name: 'type_text',
-    description: 'Type text into the focused input field. Unicode and special characters require Turbo Android IME.',
+    description: 'Type text into the focused input field, or first tap a target field resolved by index, id, or targetText from the latest ui_tree. Unicode and special characters use Turbo Android IME.',
     inputSchema: {
       type: 'object',
       properties: {
-        text: { type: 'string' },
+        text: { type: 'string', description: 'Text to type (or selector text when value is also provided).' },
+        value: { type: 'string', description: 'Optional text to type when text is used as a node selector.' },
+        index: { type: 'number', description: 'Optional 1-based node index from the latest ui_tree to tap before typing.' },
+        id: { type: 'string', description: 'Optional resource-id from the latest ui_tree to tap before typing.' },
+        targetText: { type: 'string', description: 'Optional visible text or content-desc from the latest ui_tree to tap before typing.' },
         submit: { type: 'boolean', default: false, description: 'Submit after typing (default false).' }
       },
       required: ['text'],
@@ -353,6 +375,39 @@ export const TOOL_DEFINITIONS = [
         package: { type: 'string', description: 'Only for page=app_details' }
       },
       required: ['page'],
+      additionalProperties: false
+    }
+  },
+  {
+    name: 'batch_actions',
+    description: 'Execute a sequence of non-root Android UI actions (tap, type_text, swipe, key, wait, open_app, open_settings, current_app, list_apps, ui_tree) in one call. Stops on the first error by default.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        steps: {
+          type: 'array',
+          description: 'Ordered list of action steps, e.g. [{ "action": "tap", "index": 1 }, { "action": "type_text", "text": "wifi", "submit": true }, { "action": "ui_tree", "onlyChanged": true }].',
+          items: {
+            type: 'object'
+          }
+        },
+        stopOnError: {
+          type: 'boolean',
+          default: true,
+          description: 'Stop execution immediately if a step fails (default true).'
+        },
+        returnUiTree: {
+          type: 'boolean',
+          default: false,
+          description: 'Append a final ui_tree snapshot after running all steps.'
+        },
+        onlyChanged: {
+          type: 'boolean',
+          default: false,
+          description: 'When returnUiTree is true, return only the delta diff (+/~/-) against the previous ui_tree.'
+        }
+      },
+      required: ['steps'],
       additionalProperties: false
     }
   },
@@ -460,6 +515,12 @@ export const TOOL_DEFINITIONS = [
   }
 ];
 
+export const ADB_TOOL_DEFINITIONS = TOOL_DEFINITIONS.filter((tool) => !ROOT_TOOL_NAMES.has(tool.name));
+
+export function getToolDefinitions({ includeRoot = false } = {}) {
+  return includeRoot ? TOOL_DEFINITIONS : ADB_TOOL_DEFINITIONS;
+}
+
 export function isHardDeniedCommand(text) {
   if (typeof text !== 'string' || !text) return null;
   const lower = text.toLowerCase();
@@ -528,13 +589,16 @@ function parseUiNodes(xml) {
 }
 
 /**
- * Format uiautomator XML as a package line plus compact text/clickable nodes,
- * with center coordinates and masked password text; max 6000 chars.
+ * Parse uiautomator XML into detected foreground package and structured visible/clickable nodes
+ * capped at maxChars.
  */
-export function parseUiTreeXml(xml, options = {}) {
+export function parseUiTreeNodes(xml, options = {}) {
   const maxChars = typeof options === 'number' ? options : (options.maxChars ?? 6000);
   const explicitPkg = typeof options === 'string' ? options : options.currentPackage;
-  if (typeof xml !== 'string' || !xml.trim()) return (explicitPkg || 'unknown').slice(0, maxChars);
+  if (typeof xml !== 'string' || !xml.trim()) {
+    const pkg = (explicitPkg || 'unknown').slice(0, maxChars);
+    return { package: pkg, nodes: [], formatted: pkg };
+  }
 
   const rawNodes = parseUiNodes(xml);
   const packageCounts = new Map();
@@ -560,11 +624,13 @@ export function parseUiTreeXml(xml, options = {}) {
   }
 
   const lines = [detectedPackage];
+  const nodes = [];
   let totalLen = detectedPackage.length;
   let index = 1;
 
   for (const attrs of rawNodes) {
     const password = attrs.password === 'true';
+    const focused = attrs.focused === 'true';
     const text = (password ? '••••' : (attrs.text || '')).replace(/\s+/g, ' ').trim();
     const desc = (password ? '' : (attrs['content-desc'] || '')).replace(/\s+/g, ' ').trim();
     const clickable = attrs.clickable === 'true';
@@ -583,31 +649,177 @@ export function parseUiTreeXml(xml, options = {}) {
     const cx = bounds ? bounds.cx : 0;
     const cy = bounds ? bounds.cy : 0;
 
-    const parts = [`[${index}]`, shortClass];
+    const bodyParts = [shortClass];
     if (text) {
-      parts.push(`"${text.replace(/"/g, '\\"')}"`);
+      bodyParts.push(`"${text.replace(/"/g, '\\"')}"`);
     }
     if (desc) {
-      parts.push(`desc="${desc.replace(/"/g, '\\"')}"`);
+      bodyParts.push(`desc="${desc.replace(/"/g, '\\"')}"`);
     }
     if (shortResId) {
-      parts.push(`id=${shortResId}`);
+      bodyParts.push(`id=${shortResId}`);
     }
     if (clickable) {
-      parts.push('clickable');
+      bodyParts.push('clickable');
     }
-    parts.push(`(${cx},${cy})`);
+    bodyParts.push(`(${cx},${cy})`);
 
-    const line = parts.join(' ');
+    const nodeBody = bodyParts.join(' ');
+    const line = `[${index}] ${nodeBody}`;
     if (totalLen + 1 + line.length > maxChars) {
       break;
     }
 
     lines.push(line);
+    nodes.push({
+      index,
+      shortClass,
+      text,
+      desc,
+      id: shortResId,
+      rawId: rawResId,
+      clickable,
+      password,
+      focused,
+      cx,
+      cy,
+      nodeBody,
+      line
+    });
     totalLen += 1 + line.length;
     index += 1;
   }
 
+  return {
+    package: detectedPackage,
+    nodes,
+    formatted: lines.join('\n').slice(0, maxChars)
+  };
+}
+
+/**
+ * Format uiautomator XML as a package line plus compact text/clickable nodes,
+ * with center coordinates and masked password text; max 6000 chars.
+ */
+export function parseUiTreeXml(xml, options = {}) {
+  return parseUiTreeNodes(xml, options).formatted;
+}
+
+/**
+ * Compute a delta diff (+ added, ~ changed, - removed) between two parsed UI tree snapshots.
+ */
+export function computeUiTreeDelta(prevSnapshot, currSnapshot, { maxChars = 6000 } = {}) {
+  if (!currSnapshot) return '';
+  if (!prevSnapshot || !Array.isArray(prevSnapshot.nodes)) {
+    return currSnapshot.formatted || currSnapshot.package || 'unknown';
+  }
+
+  const prevNodes = prevSnapshot.nodes;
+  const currNodes = currSnapshot.nodes || [];
+  const unmatchedPrev = new Set(prevNodes.map((_, i) => i));
+  const unmatchedCurr = new Set(currNodes.map((_, i) => i));
+  const currStatus = new Map();
+  let unchangedCount = 0;
+
+  // Pass 1a: exact unchanged match at the same index
+  for (let i = 0; i < currNodes.length && i < prevNodes.length; i++) {
+    if (currNodes[i].nodeBody === prevNodes[i].nodeBody) {
+      unmatchedCurr.delete(i);
+      unmatchedPrev.delete(i);
+      unchangedCount++;
+    }
+  }
+
+  // Pass 1b: exact unchanged match at shifted index
+  for (const i of [...unmatchedCurr]) {
+    const curr = currNodes[i];
+    for (const j of unmatchedPrev) {
+      if (curr.nodeBody === prevNodes[j].nodeBody) {
+        unmatchedCurr.delete(i);
+        unmatchedPrev.delete(j);
+        unchangedCount++;
+        break;
+      }
+    }
+  }
+
+  // Pass 2a: modified node (~) with same non-empty id and shortClass
+  for (const i of [...unmatchedCurr]) {
+    const curr = currNodes[i];
+    if (!curr.id) continue;
+    let matchedJ = -1;
+    if (unmatchedPrev.has(i) && prevNodes[i].id === curr.id && prevNodes[i].shortClass === curr.shortClass) {
+      matchedJ = i;
+    } else {
+      for (const j of unmatchedPrev) {
+        if (prevNodes[j].id === curr.id && prevNodes[j].shortClass === curr.shortClass) {
+          matchedJ = j;
+          break;
+        }
+      }
+    }
+    if (matchedJ >= 0) {
+      unmatchedCurr.delete(i);
+      unmatchedPrev.delete(matchedJ);
+      currStatus.set(i, '~');
+    }
+  }
+
+  // Pass 2b: modified node (~) at same index with same shortClass and either same id or same (cx, cy)
+  for (const i of [...unmatchedCurr]) {
+    if (!unmatchedPrev.has(i)) continue;
+    const curr = currNodes[i];
+    const prev = prevNodes[i];
+    if (
+      curr.shortClass === prev.shortClass &&
+      (curr.id === prev.id || (curr.cx === prev.cx && curr.cy === prev.cy))
+    ) {
+      unmatchedCurr.delete(i);
+      unmatchedPrev.delete(i);
+      currStatus.set(i, '~');
+    }
+  }
+
+  // Pass 2c: modified node (~) with same shortClass and same (cx, cy)
+  for (const i of [...unmatchedCurr]) {
+    const curr = currNodes[i];
+    for (const j of unmatchedPrev) {
+      const prev = prevNodes[j];
+      if (curr.shortClass === prev.shortClass && curr.cx === prev.cx && curr.cy === prev.cy) {
+        unmatchedCurr.delete(i);
+        unmatchedPrev.delete(j);
+        currStatus.set(i, '~');
+        break;
+      }
+    }
+  }
+
+  // Remaining unmatchedCurr are added (+)
+  for (const i of unmatchedCurr) {
+    currStatus.set(i, '+');
+  }
+
+  const lines = [currSnapshot.package || 'unknown'];
+  let addedCount = 0;
+  let changedCount = 0;
+
+  for (let i = 0; i < currNodes.length; i++) {
+    const status = currStatus.get(i);
+    if (!status) continue;
+    if (status === '+') addedCount++;
+    else if (status === '~') changedCount++;
+    lines.push(`${status} ${currNodes[i].line}`);
+  }
+
+  let removedCount = 0;
+  for (const j of unmatchedPrev) {
+    removedCount++;
+    lines.push(`- ${prevNodes[j].line}`);
+  }
+
+  lines.push(
+    `-- delta: ${addedCount} added, ${changedCount} changed, ${removedCount} removed, ${unchangedCount} unchanged`
+  );
   return lines.join('\n').slice(0, maxChars);
 }
 
@@ -885,6 +1097,7 @@ function normalizeRunner(runner) {
       };
     };
     return {
+      kind: defaults.kind,
       hostShell: callFn,
       readHostFile: null,
       downscalePng: null,
@@ -894,6 +1107,7 @@ function normalizeRunner(runner) {
 
   const hostShellFn = runner.hostShell || runner.run || runner.exec || defaults.hostShell;
   return {
+    kind: runner.kind || defaults.kind,
     async hostShell(cmd, opts) {
       const res = await hostShellFn.call(runner, cmd, opts);
       if (typeof res === 'string') {
@@ -925,6 +1139,7 @@ export function createAndroidTools(customRunner, options = {}) {
   const t = (en, vi) => (getLang() === 'vi' ? vi : en);
 
   let hasFocusedPassword = false;
+  let lastUiSnapshot = null;
 
   async function getCurrentAppInfo() {
     const res = await runner.hostShell(
@@ -971,7 +1186,7 @@ export function createAndroidTools(customRunner, options = {}) {
     return DUMMY_1X1_PNG;
   }
 
-  async function uiTree() {
+  async function uiTree(args = {}) {
     await checkForeground();
     const dumpPath = '/data/local/tmp/turbo_uidump.xml';
     // Dump and cat in one host shell call; uiautomator fails with "could not get idle state" while an app animates, so retry.
@@ -1012,14 +1227,108 @@ export function createAndroidTools(customRunner, options = {}) {
     // Retain only this flag, never the XML or password text.
     hasFocusedPassword = nodes.some((node) => node.password === 'true' && node.focused === 'true');
 
-    const formatted = parseUiTreeXml(xml, {
+    const snapshot = parseUiTreeNodes(xml, {
       currentPackage: currentPackage || undefined,
       maxChars: 6000
     });
+    const prevSnapshot = lastUiSnapshot;
+    lastUiSnapshot = snapshot;
+
+    const onlyChanged = Boolean(args && args.onlyChanged);
+    const text =
+      onlyChanged && prevSnapshot
+        ? computeUiTreeDelta(prevSnapshot, snapshot, { maxChars: 6000 })
+        : snapshot.formatted;
 
     return {
-      content: [{ type: 'text', text: formatted }],
+      content: [{ type: 'text', text }],
       isError: false
+    };
+  }
+
+  async function resolveNodeFromUiTree(selector = {}, { allowAutoDump = true } = {}) {
+    if (!lastUiSnapshot && allowAutoDump) {
+      const dumpRes = await uiTree({});
+      if (dumpRes.isError) {
+        return { ok: false, error: dumpRes.content[0]?.text || t('Error: Failed to dump ui_tree.', 'Lỗi: Không đọc được ui_tree.') };
+      }
+    }
+    const nodes = lastUiSnapshot?.nodes || [];
+
+    if (selector.index !== undefined && selector.index !== null && selector.index !== '') {
+      const rawIdx = typeof selector.index === 'string'
+        ? selector.index.trim().replace(/^\[|\]$/g, '')
+        : selector.index;
+      const idx = Number(rawIdx);
+      if (!Number.isInteger(idx) || idx < 1) {
+        return {
+          ok: false,
+          error: t(
+            `Error: Invalid ui_tree index: "${selector.index}".`,
+            `Lỗi: Chỉ số ui_tree không hợp lệ: "${selector.index}".`
+          )
+        };
+      }
+      const matched = nodes.find((n) => n.index === idx);
+      if (!matched) {
+        return {
+          ok: false,
+          error: t(
+            `Error: Node [${idx}] not found in the latest ui_tree.`,
+            `Lỗi: Không tìm thấy phần tử [${idx}] trong ui_tree gần nhất.`
+          )
+        };
+      }
+      return { ok: true, node: matched };
+    }
+
+    if (typeof selector.id === 'string' && selector.id.trim()) {
+      const rawNeedle = selector.id.trim();
+      const shortNeedle = rawNeedle.includes(':id/') ? rawNeedle.split(':id/')[1] : rawNeedle;
+      const lowerShort = shortNeedle.toLowerCase();
+      const lowerRaw = rawNeedle.toLowerCase();
+      const matched =
+        nodes.find((n) => n.id === shortNeedle || n.rawId === rawNeedle) ||
+        nodes.find((n) => n.id.toLowerCase() === lowerShort || n.rawId.toLowerCase() === lowerRaw) ||
+        nodes.find((n) => n.id && n.id.toLowerCase().includes(lowerShort));
+      if (!matched) {
+        return {
+          ok: false,
+          error: t(
+            `Error: Node with id="${rawNeedle}" not found in the latest ui_tree.`,
+            `Lỗi: Không tìm thấy phần tử có id="${rawNeedle}" trong ui_tree gần nhất.`
+          )
+        };
+      }
+      return { ok: true, node: matched };
+    }
+
+    if (typeof selector.matchText === 'string' && selector.matchText.trim()) {
+      const needle = selector.matchText.trim();
+      const lowerNeedle = needle.toLowerCase();
+      const matched =
+        nodes.find((n) => n.text === needle || n.desc === needle) ||
+        nodes.find((n) => n.text.toLowerCase() === lowerNeedle || n.desc.toLowerCase() === lowerNeedle) ||
+        nodes.find(
+          (n) =>
+            (n.text && n.text.toLowerCase().includes(lowerNeedle)) ||
+            (n.desc && n.desc.toLowerCase().includes(lowerNeedle))
+        );
+      if (!matched) {
+        return {
+          ok: false,
+          error: t(
+            `Error: Node matching text "${needle}" not found in the latest ui_tree.`,
+            `Lỗi: Không tìm thấy phần tử khớp văn bản "${needle}" trong ui_tree gần nhất.`
+          )
+        };
+      }
+      return { ok: true, node: matched };
+    }
+
+    return {
+      ok: false,
+      error: t('Error: Missing target selector (index, text, or id).', 'Lỗi: Thiếu bộ chọn phần tử (index, text, hoặc id).')
     };
   }
 
@@ -1040,8 +1349,37 @@ export function createAndroidTools(customRunner, options = {}) {
 
   async function tap(args = {}) {
     await checkForeground();
-    const x = Math.round(Number(args.x));
-    const y = Math.round(Number(args.y));
+    let x;
+    let y;
+    const hasCoords = args.x !== undefined && args.x !== null && args.y !== undefined && args.y !== null;
+    const hasSelector =
+      (args.index !== undefined && args.index !== null && args.index !== '') ||
+      (typeof args.id === 'string' && args.id.trim() !== '') ||
+      (typeof args.text === 'string' && args.text.trim() !== '');
+
+    if (hasCoords) {
+      x = Math.round(Number(args.x));
+      y = Math.round(Number(args.y));
+    } else if (hasSelector) {
+      const resolved = await resolveNodeFromUiTree({
+        index: args.index,
+        id: args.id,
+        matchText: args.text
+      });
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text', text: resolved.error }],
+          isError: true
+        };
+      }
+      x = resolved.node.cx;
+      y = resolved.node.cy;
+      hasFocusedPassword = Boolean(resolved.node.password);
+    } else {
+      x = Math.round(Number(args.x));
+      y = Math.round(Number(args.y));
+    }
+
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       return {
         content: [{ type: 'text', text: t('Error: Invalid tap coordinates (x, y).', 'Lỗi: Tọa độ tap (x, y) không hợp lệ.') }],
@@ -1143,7 +1481,66 @@ export function createAndroidTools(customRunner, options = {}) {
 
   async function typeText(args = {}) {
     await checkForeground();
-    if (hasFocusedPassword) {
+
+    const hasExplicitValue = typeof args.value === 'string' || typeof args.input === 'string';
+    const rawInputText = hasExplicitValue ? (args.value ?? args.input) : args.text;
+    const matchText =
+      typeof args.targetText === 'string' && args.targetText.trim()
+        ? args.targetText
+        : typeof args.label === 'string' && args.label.trim()
+          ? args.label
+          : hasExplicitValue && typeof args.text === 'string' && args.text.trim()
+            ? args.text
+            : undefined;
+    const hasTarget =
+      (args.index !== undefined && args.index !== null && args.index !== '') ||
+      (typeof args.id === 'string' && args.id.trim() !== '') ||
+      (typeof matchText === 'string' && matchText.trim() !== '');
+
+    if (hasTarget) {
+      const resolved = await resolveNodeFromUiTree({
+        index: args.index,
+        id: args.id,
+        matchText
+      });
+      if (!resolved.ok) {
+        return {
+          content: [{ type: 'text', text: resolved.error }],
+          isError: true
+        };
+      }
+      if (resolved.node.password) {
+        hasFocusedPassword = true;
+        throw policyDenied(
+          t(
+            'Denied typing text: the focused field is a password field (ô mật khẩu). Please enter the password manually.',
+            'Từ chối nhập văn bản: ô đang được chọn là ô mật khẩu. Vui lòng tự nhập mật khẩu.'
+          )
+        );
+      }
+      hasFocusedPassword = false;
+      if (typeof rawInputText !== 'string' || rawInputText.length === 0) {
+        return {
+          content: [{ type: 'text', text: t('Error: Input text must not be empty.', 'Lỗi: Văn bản cần nhập không được rỗng.') }],
+          isError: true
+        };
+      }
+      const tapRes = await runner.hostShell(`input tap ${resolved.node.cx} ${resolved.node.cy}`);
+      if (tapRes.code !== 0) {
+        return {
+          content: [
+            {
+              type: 'text',
+              text: t(
+                `Error tapping (${resolved.node.cx}, ${resolved.node.cy}): ${tapRes.stderr || tapRes.stdout}`,
+                `Lỗi chạm (${resolved.node.cx}, ${resolved.node.cy}): ${tapRes.stderr || tapRes.stdout}`
+              )
+            }
+          ],
+          isError: true
+        };
+      }
+    } else if (hasFocusedPassword) {
       throw policyDenied(
         t(
           'Denied typing text: the focused field is a password field (ô mật khẩu). Please enter the password manually.',
@@ -1151,13 +1548,14 @@ export function createAndroidTools(customRunner, options = {}) {
         )
       );
     }
-    if (typeof args.text !== 'string' || args.text.length === 0) {
+
+    if (typeof rawInputText !== 'string' || rawInputText.length === 0) {
       return {
         content: [{ type: 'text', text: t('Error: Input text must not be empty.', 'Lỗi: Văn bản cần nhập không được rỗng.') }],
         isError: true
       };
     }
-    const text = args.text.normalize('NFC');
+    const text = rawInputText.normalize('NFC');
     const submit = args.submit === true;
     if (/^[a-zA-Z0-9 .,/_-]+$/.test(text)) {
       await runInputCommand(`input text ${escapeInputText(text, getLang()).quoted}`);
@@ -2273,6 +2671,114 @@ export function createAndroidTools(customRunner, options = {}) {
     };
   }
 
+  const BATCH_STEP_ALIASES = {
+    type: 'type_text',
+    press: 'key',
+    press_key: 'key',
+    'press-key': 'key',
+    sleep: 'wait',
+    click: 'tap'
+  };
+
+  async function batchActions(args = {}) {
+    const rawSteps = Array.isArray(args.steps)
+      ? args.steps
+      : Array.isArray(args.actions)
+        ? args.actions
+        : null;
+    if (!rawSteps || rawSteps.length === 0) {
+      return {
+        content: [
+          {
+            type: 'text',
+            text: t(
+              'Error: batch_actions requires a non-empty steps array.',
+              'Lỗi: batch_actions yêu cầu mảng steps không rỗng.'
+            )
+          }
+        ],
+        isError: true
+      };
+    }
+
+    const stopOnError =
+      args.continueOnError === true ? false : args.stopOnError !== undefined ? Boolean(args.stopOnError) : true;
+    const outputs = [];
+    let hadError = false;
+    let denyDecision = undefined;
+    let denyZoneFlag = undefined;
+
+    for (let i = 0; i < rawSteps.length; i++) {
+      const step = rawSteps[i];
+      if (!step || typeof step !== 'object') {
+        const msg = t(
+          `[${i + 1}/${rawSteps.length}] Error: step must be an object.`,
+          `[${i + 1}/${rawSteps.length}] Lỗi: step phải là một object.`
+        );
+        outputs.push(msg);
+        hadError = true;
+        if (stopOnError) break;
+        continue;
+      }
+
+      const rawAction = String(step.action || step.tool || step.type || step.op || '').trim();
+      const normalized = normalizeToolName(rawAction).replace(/^mcp__android__/, '');
+      const stepName = BATCH_STEP_ALIASES[normalized] || canonicalAndroidShortName(normalized);
+
+      if (!stepName || stepName === 'batch_actions' || ROOT_TOOL_NAMES.has(stepName)) {
+        const msg = t(
+          `[${i + 1}/${rawSteps.length}] Error: unsupported or privileged batch step "${rawAction}".`,
+          `[${i + 1}/${rawSteps.length}] Lỗi: bước batch không hỗ trợ hoặc đòi quyền root "${rawAction}".`
+        );
+        outputs.push(msg);
+        hadError = true;
+        if (stopOnError) break;
+        continue;
+      }
+
+      const stepArgs =
+        step.args && typeof step.args === 'object'
+          ? step.args
+          : step.arguments && typeof step.arguments === 'object'
+            ? step.arguments
+            : step;
+
+      const res = await executeTool(stepName, stepArgs);
+      const stepText = (res.content || [])
+        .map((c) => (c.type === 'text' ? c.text : `[${c.type}]`))
+        .join('\n');
+      outputs.push(`[${i + 1}/${rawSteps.length}] ${stepName}: ${stepText}`);
+
+      if (res.isError) {
+        hadError = true;
+        if (res.decision === 'deny') denyDecision = 'deny';
+        if (res.denyZone) denyZoneFlag = true;
+        if (stopOnError) break;
+      }
+    }
+
+    const wantTrailingTree = Boolean(args.returnUiTree || args.returnSnapshot);
+    if (wantTrailingTree && (!hadError || !stopOnError)) {
+      const treeRes = await executeTool('ui_tree', {
+        onlyChanged: Boolean(args.onlyChanged)
+      });
+      const treeText = (treeRes.content || []).map((c) => c.text || '').join('\n');
+      outputs.push(`[ui_tree] ${treeText}`);
+      if (treeRes.isError) {
+        hadError = true;
+        if (treeRes.decision === 'deny') denyDecision = 'deny';
+        if (treeRes.denyZone) denyZoneFlag = true;
+      }
+    }
+
+    return {
+      content: [{ type: 'text', text: outputs.join('\n') }],
+      isError: hadError,
+      ...(denyDecision ? { decision: denyDecision } : {}),
+      ...(denyZoneFlag ? { denyZone: true } : {})
+    };
+  }
+
   async function executeTool(rawName, args = {}) {
     const normalized = normalizeToolName(rawName).replace(/^mcp__android__/, '');
     const name = canonicalAndroidShortName(normalized);
@@ -2300,6 +2806,8 @@ export function createAndroidTools(customRunner, options = {}) {
           return await currentApp(args);
         case 'wait':
           return await wait(args);
+        case 'batch_actions':
+          return await batchActions(args);
         case 'root_shell':
           return await rootShell(args);
         case 'settings_get':
@@ -2358,6 +2866,7 @@ export function createAndroidTools(customRunner, options = {}) {
     listApps,
     currentApp,
     wait,
+    batchActions,
     rootShell,
     settingsGet,
     settingsPut,

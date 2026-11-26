@@ -4,9 +4,17 @@ import https from 'node:https';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { TOOL_DEFINITIONS, createAndroidTools, resolveAndroidLang } from '../daemon/android-tools.mjs';
+import {
+  ADB_TOOL_DEFINITIONS,
+  ROOT_TOOL_NAMES,
+  TOOL_DEFINITIONS,
+  createAndroidTools,
+  createDefaultRunner,
+  getToolDefinitions,
+  resolveAndroidLang
+} from '../daemon/android-tools.mjs';
 
-export { TOOL_DEFINITIONS };
+export { ADB_TOOL_DEFINITIONS, ROOT_TOOL_NAMES, TOOL_DEFINITIONS, getToolDefinitions };
 
 export const SERVER_INFO = {
   name: 'android',
@@ -114,15 +122,19 @@ export function createDirectMcpToolCaller(options = {}) {
   return async (name, args = {}) => tools.executeTool(name, args);
 }
 
-function resolveDefaultToolCaller(options = {}) {
-  if (options.callDaemonTool) return options.callDaemonTool;
-  const hasDaemonEnv = Boolean(
+function isDaemonMode(options = {}) {
+  return Boolean(
     options.useDaemon ||
+    options.callDaemonTool ||
     process.env.TURBO_ANDROID_URL ||
     process.env.TURBO_ANDROID_TOKEN ||
     process.env.TURBO_SESSION_ID
   );
-  if (hasDaemonEnv) return callDaemonInternalTool;
+}
+
+function resolveDefaultToolCaller(options = {}) {
+  if (options.callDaemonTool) return options.callDaemonTool;
+  if (isDaemonMode(options)) return callDaemonInternalTool;
   if (options.androidTools || options.runner) {
     return createDirectMcpToolCaller(options);
   }
@@ -130,6 +142,27 @@ function resolveDefaultToolCaller(options = {}) {
     defaultDirectTools = createAndroidTools(undefined, options);
   }
   return async (name, args = {}) => defaultDirectTools.executeTool(name, args);
+}
+
+export function resolveMcpToolDefinitions(options = {}) {
+  if (options.includeRootTools !== undefined) {
+    return getToolDefinitions({ includeRoot: Boolean(options.includeRootTools) });
+  }
+  if (process.env.TURBO_ANDROID_INCLUDE_ROOT_TOOLS === '1') {
+    return getToolDefinitions({ includeRoot: true });
+  }
+  if (isDaemonMode(options)) {
+    return getToolDefinitions({ includeRoot: true });
+  }
+  const explicitKind =
+    options.androidTools?.runner?.kind ||
+    options.runner?.kind ||
+    (options.transport ? String(options.transport).trim().toLowerCase() : '');
+  if (explicitKind) {
+    return getToolDefinitions({ includeRoot: explicitKind !== 'adb' });
+  }
+  const activeRunner = defaultDirectTools?.runner || createDefaultRunner(options);
+  return getToolDefinitions({ includeRoot: activeRunner?.kind !== 'adb' });
 }
 
 /**
@@ -197,7 +230,7 @@ export async function handleMcpJsonRpc(msg, options = {}) {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: TOOL_DEFINITIONS
+          tools: resolveMcpToolDefinitions(options)
         }
       };
     }

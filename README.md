@@ -1,8 +1,13 @@
 # turbo-android-mcp
 
-An MCP server for Android UI automation. It runs on Windows, macOS, or Linux over standard `adb` without requiring device root (`AdbTransport`), and also supports an on-device rooted Debian `arm64` chroot mode (`ChrootRootTransport`) paired with the Turbo Android control daemon (`turbo-android-d`).
+`turbo-android-mcp` is a zero-dependency Node.js MCP server that drives Android phones, tablets, and emulators over standard `adb` (`npx -y turbo-android-mcp`) on Windows, macOS, and Linux without device root. When connected over `adb` (`AdbTransport`), `tools/list` exposes only the 12 non-root screen and app tools and hides the 7 host root tools so the model does not waste context tokens or call unavailable commands.
 
-Instead of sending a screenshot after every action, `ui_tree` dumps the Android accessibility hierarchy via `uiautomator` and formats clickable and text nodes with their center coordinates (`(cx,cy)`), capped at 6,000 characters. Password fields are masked (`"••••"`), and `type_text` refuses to type when a password field is focused.
+Core capabilities over standard `adb`:
+
+- Multi-window UI trees and delta diffs: `ui_tree` dumps the Android accessibility hierarchy via `uiautomator dump --windows` (preserving split-screen panes and dialogs), strips system bars, and formats clickable or text nodes with center coordinates `(cx,cy)` capped at 6,000 characters. Pass `onlyChanged: true` for a `+` / `~` / `-` delta diff against the previous snapshot, and pass `index`, `text`, or `id` directly to `tap`, `type_text`, and `batch_actions`.
+- Mobile Chrome and WebView CDP bridge on port `9333`: Android browsers and WebViews often expose empty trees to `uiautomator`. The built-in CDP bridge (`daemon/cdp-bridge.mjs`) detects `@chrome_devtools_remote`, `@brave_devtools_remote`, and `@webview_devtools_remote_<pid>` sockets, checks the active package against the deny-zone list, and forwards DevTools traffic to `127.0.0.1:9333` for [`turbo-browser-mcp`](https://github.com/Tthanh2k6/turbo-browser-mcp).
+- Banking, wallet, and password deny-zones: Every screen read, tap, swipe, text input, app launch, and CDP attach blocks banking and e-wallet apps (`momo`, `zalopay`, `vnpay`, `shopeepay`, `paypal`, `vcb`, `techcombank`, `mbbank`, `bidv`, `vietinbank`), `VNeID`, password managers (`1password`, `bitwarden`, `keepass`, `lastpass`, `dashlane`, `protonpass`), and root managers (`KernelSU`). Password nodes (`password="true"`) are masked as `"••••"`, and `type_text` rejects calls when a password field is focused or targeted.
+- Vietnamese and Unicode IME input: ASCII text uses `input text`, while accented Vietnamese, CJK, and emoji text is sent as Base64 broadcasts via `TurboImeService` with automatic restoration of the previous keyboard (`/data/local/tmp/turbo_prev_ime`).
 
 ## Install and configure
 
@@ -57,21 +62,22 @@ node --test test/*.test.mjs
 
 | Tool | Purpose | Key parameters |
 | :--- | :--- | :--- |
-| `ui_tree` | Dump and parse the current screen UI hierarchy into compact nodes with `(cx,cy)` center coordinates | *(none)* |
+| `ui_tree` | Dump and parse the current screen UI hierarchy into compact nodes with `(cx,cy)` center coordinates, or return a `+` / `~` / `-` delta diff | `onlyChanged` (default `false`) |
 | `screenshot` | Capture the screen as a PNG image (downscaled when Python + Pillow are available) | `maxSide` (default `1024`) |
-| `tap` | Tap at physical pixel coordinates | `x`, `y` |
+| `tap` | Tap a node by `index`, `text`, or `id` from the latest `ui_tree`, or at physical pixel coordinates | `index`, `text`, `id`, `x`, `y` |
 | `swipe` | Swipe from `(x1, y1)` to `(x2, y2)` | `x1`, `y1`, `x2`, `y2`, `durationMs` (default `300`) |
 | `key` | Send a hardware or navigation key event | `key` (`BACK`, `HOME`, `ENTER`, `RECENTS`, `VOLUME_UP`, `VOLUME_DOWN`, `POWER`) |
-| `type_text` | Type text into the focused field (ASCII via `input text`; Unicode/Vietnamese via `TurboImeService` Base64 broadcast with automatic IME restoration) | `text`, `submit` (default `false`) |
+| `type_text` | Type text into the focused field, or first tap a field matched by `index`, `id`, or `targetText` from the latest `ui_tree` | `text`, `value`, `index`, `id`, `targetText`, `submit` (default `false`) |
 | `open_app` | Launch an installed application by package name | `package` |
 | `open_settings` | Open an Android Settings screen directly | `page` (`main`, `wifi`, `bluetooth`, `display`, `sound`, `battery`, `apps`, `app_details`, `location`, `notifications`, `storage`, `developer`, `date`, `language`, `accessibility`, `network`), `package` |
 | `list_apps` | List installed package names | `filter`, `thirdPartyOnly` (default `true`) |
 | `current_app` | Get the foreground package and activity from `dumpsys window` | *(none)* |
 | `wait` | Sleep for a bounded duration | `ms` (max `5000`, default `1000`) |
+| `batch_actions` | Run multiple non-root UI steps (`tap`, `type_text`, `swipe`, `key`, `wait`, `open_app`, `open_settings`, `ui_tree`) in one call | `steps`, `stopOnError` (default `true`), `returnUiTree` (default `false`), `onlyChanged` (default `false`) |
 
-### System inspection and privileged tools
+### System inspection and privileged tools (daemon / chroot root mode only)
 
-When running inside the on-device daemon (`turbo-android-d`), mutating tools pause and request user approval on the Android screen.
+These 7 tools are hidden from `tools/list` in standard `AdbTransport` mode. When running inside the on-device daemon (`turbo-android-d`) or `ChrootRootTransport`, mutating tools pause and request user approval on the Android screen.
 
 | Tool | Purpose | Key parameters |
 | :--- | :--- | :--- |

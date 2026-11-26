@@ -1,0 +1,20 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.Tthanh2k6/turbo-android-mcp",
+  "description": "Android ADB MCP server with UI tree deltas, Unicode IME, Chrome CDP bridge, and deny-zones.",
+  "version": "0.1.0",
+  "repository": {
+    "url": "https://github.com/Tthanh2k6/turbo-android",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "turbo-android-mcp",
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
