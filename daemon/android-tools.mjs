@@ -230,7 +230,7 @@ export const ROOT_TOOL_NAMES = new Set([
 export const TOOL_DEFINITIONS = [
   {
     name: 'ui_tree',
-    description: 'Dump and parse the current Android screen UI hierarchy into compact clickable/text nodes with center coordinates (cx,cy). Set onlyChanged=true to return a delta diff (+/~/-) against the previous snapshot.',
+    description: 'Dump and parse the current Android screen UI hierarchy into compact clickable/text nodes with center coordinates (cx,cy). Set onlyChanged=true to return a delta diff (+/~/-) against the previous snapshot, query to filter nodes, or maxChars to bound output length.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -238,6 +238,17 @@ export const TOOL_DEFINITIONS = [
           type: 'boolean',
           default: false,
           description: 'When true, return only added (+), changed (~), and removed (-) nodes since the previous ui_tree snapshot.'
+        },
+        query: {
+          type: 'string',
+          description: 'Optional case-insensitive substring filter matching node text, content-desc, resource-id, or class.'
+        },
+        maxChars: {
+          type: 'number',
+          default: 6000,
+          minimum: 500,
+          maximum: 20000,
+          description: 'Maximum character length of the returned UI tree snapshot (default 6000, up to 20000).'
         }
       },
       additionalProperties: false
@@ -590,11 +601,20 @@ function parseUiNodes(xml) {
 
 /**
  * Parse uiautomator XML into detected foreground package and structured visible/clickable nodes
- * capped at maxChars.
+ * capped at maxChars, with optional case-insensitive substring query filtering.
  */
 export function parseUiTreeNodes(xml, options = {}) {
-  const maxChars = typeof options === 'number' ? options : (options.maxChars ?? 6000);
+  const rawMax = typeof options === 'number' ? options : (options.maxChars ?? 6000);
+  const parsedMax = Number(rawMax);
+  const maxChars =
+    Number.isFinite(parsedMax) && parsedMax > 0
+      ? Math.min(20000, Math.floor(parsedMax))
+      : 6000;
   const explicitPkg = typeof options === 'string' ? options : options.currentPackage;
+  const query =
+    typeof options === 'object' && options !== null && typeof options.query === 'string'
+      ? options.query.trim().toLowerCase()
+      : '';
   if (typeof xml !== 'string' || !xml.trim()) {
     const pkg = (explicitPkg || 'unknown').slice(0, maxChars);
     return { package: pkg, nodes: [], formatted: pkg };
@@ -644,6 +664,18 @@ export function parseUiTreeNodes(xml, options = {}) {
 
     const rawResId = (attrs['resource-id'] || '').trim();
     const shortResId = rawResId.includes(':id/') ? rawResId.split(':id/')[1] : rawResId;
+
+    if (query) {
+      const matchesQuery =
+        (text && text.toLowerCase().includes(query)) ||
+        (desc && desc.toLowerCase().includes(query)) ||
+        (shortResId && shortResId.toLowerCase().includes(query)) ||
+        (rawResId && rawResId.toLowerCase().includes(query)) ||
+        (shortClass && shortClass.toLowerCase().includes(query));
+      if (!matchesQuery) {
+        continue;
+      }
+    }
 
     const bounds = parseBoundsCenter(attrs.bounds || '');
     const cx = bounds ? bounds.cx : 0;
@@ -1227,9 +1259,18 @@ export function createAndroidTools(customRunner, options = {}) {
     // Retain only this flag, never the XML or password text.
     hasFocusedPassword = nodes.some((node) => node.password === 'true' && node.focused === 'true');
 
+    const rawMax = args?.maxChars;
+    const parsedMax = Number(rawMax);
+    const maxChars =
+      rawMax !== undefined && rawMax !== null && Number.isFinite(parsedMax) && parsedMax > 0
+        ? Math.min(20000, Math.floor(parsedMax))
+        : 6000;
+    const query = typeof args?.query === 'string' ? args.query.trim() : '';
+
     const snapshot = parseUiTreeNodes(xml, {
       currentPackage: currentPackage || undefined,
-      maxChars: 6000
+      maxChars,
+      query
     });
     const prevSnapshot = lastUiSnapshot;
     lastUiSnapshot = snapshot;
@@ -1237,7 +1278,7 @@ export function createAndroidTools(customRunner, options = {}) {
     const onlyChanged = Boolean(args && args.onlyChanged);
     const text =
       onlyChanged && prevSnapshot
-        ? computeUiTreeDelta(prevSnapshot, snapshot, { maxChars: 6000 })
+        ? computeUiTreeDelta(prevSnapshot, snapshot, { maxChars })
         : snapshot.formatted;
 
     return {

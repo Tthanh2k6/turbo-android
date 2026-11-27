@@ -62,7 +62,7 @@ node --test test/*.test.mjs
 
 | Tool | Purpose | Key parameters |
 | :--- | :--- | :--- |
-| `ui_tree` | Dump and parse the current screen UI hierarchy into compact nodes with `(cx,cy)` center coordinates, or return a `+` / `~` / `-` delta diff | `onlyChanged` (default `false`) |
+| `ui_tree` | Dump and parse the current screen UI hierarchy into compact nodes with `(cx,cy)` center coordinates, filter by substring `query`, or return a `+` / `~` / `-` delta diff | `onlyChanged` (default `false`), `query`, `maxChars` (default `6000`) |
 | `screenshot` | Capture the screen as a PNG image (downscaled when Python + Pillow are available) | `maxSide` (default `1024`) |
 | `tap` | Tap a node by `index`, `text`, or `id` from the latest `ui_tree`, or at physical pixel coordinates | `index`, `text`, `id`, `x`, `y` |
 | `swipe` | Swipe from `(x1, y1)` to `(x2, y2)` | `x1`, `y1`, `x2`, `y2`, `durationMs` (default `300`) |

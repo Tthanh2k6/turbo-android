@@ -1,18 +1,30 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   ADB_TOOL_DEFINITIONS,
   ROOT_TOOL_NAMES,
   TOOL_DEFINITIONS,
   createAdbTransport,
   createAndroidTools,
-  createChrootRootTransport
+  createChrootRootTransport,
+  parseUiTreeNodes
 } from '../daemon/android-tools.mjs';
 import { evaluatePolicy } from '../daemon/agent-policy.mjs';
-import { handleMcpJsonRpc } from '../mcp/android-mcp.mjs';
+import {
+  SERVER_INFO,
+  diagnoseAdbEnvironment,
+  formatCliHelp,
+  handleMcpJsonRpc,
+  parseCliArgs,
+  runCli
+} from '../mcp/android-mcp.mjs';
+
+const execFileAsync = promisify(execFile);
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
@@ -320,4 +332,175 @@ test('P0-4: GĐ A1 packaging metadata (package.json mcpName, server.json schema 
   assert.match(readmeLines, /turbo-browser-mcp/);
   assert.match(readmeLines, /deny-zones/i);
   assert.equal(/[—–]/.test(readmeLines), false, 'First 30 lines of README must not contain em/en dashes');
+});
+
+test('P0-5: CLI flags --version, --help, and --doctor work via runCli and child process without hanging on stdin', async () => {
+  assert.deepEqual(parseCliArgs(['--version']), {
+    help: false,
+    version: true,
+    doctor: false,
+    adbPath: '',
+    serial: ''
+  });
+  assert.deepEqual(parseCliArgs(['-h']), {
+    help: true,
+    version: false,
+    doctor: false,
+    adbPath: '',
+    serial: ''
+  });
+  assert.deepEqual(parseCliArgs(['--doctor', '--adb', '/opt/adb', '--serial', 'emulator-5554']), {
+    help: false,
+    version: false,
+    doctor: true,
+    adbPath: '/opt/adb',
+    serial: 'emulator-5554'
+  });
+
+  // 1. In-process runCli checks for --version and --help
+  let captured = '';
+  const fakeOut = { write(chunk) { captured += String(chunk); } };
+  const verRes = await runCli(['--version'], { output: fakeOut });
+  assert.equal(verRes.handled, true);
+  assert.equal(verRes.mode, 'version');
+  assert.equal(captured.trim(), SERVER_INFO.version);
+
+  captured = '';
+  const helpRes = await runCli(['--help'], { output: fakeOut });
+  assert.equal(helpRes.handled, true);
+  assert.equal(helpRes.mode, 'help');
+  assert.match(captured, /turbo-android-mcp/);
+  assert.match(captured, /--doctor/);
+  assert.match(captured, /TURBO_ANDROID_ADB/);
+  assert.equal(formatCliHelp().includes('--version'), true);
+
+  // 2. diagnoseAdbEnvironment when device + TurboImeService are available
+  const doctorConnected = await diagnoseAdbEnvironment({
+    adbPath: '/usr/bin/adb',
+    serial: 'emulator-5554',
+    execFile: async (_file, args) => {
+      if (args[0] === 'version') {
+        return { stdout: 'Android Debug Bridge version 1.0.41\nVersion 35.0.2\n', stderr: '' };
+      }
+      if (args[0] === 'devices') {
+        return {
+          stdout: 'List of devices attached\nemulator-5554          device product:sdk_gphone64_x86_64 model:Pixel_8\n',
+          stderr: ''
+        };
+      }
+      if (args.includes('ime list -a -s')) {
+        return {
+          stdout: 'com.google.android.inputmethod.latin/com.android.inputmethod.latin.LatinIME\nvn.trungthanh.turboandroid/.TurboImeService\n',
+          stderr: ''
+        };
+      }
+      return { stdout: '', stderr: '' };
+    }
+  });
+  assert.equal(doctorConnected.ok, true);
+  assert.equal(doctorConnected.adbAvailable, true);
+  assert.equal(doctorConnected.adbVersion, 'Android Debug Bridge version 1.0.41');
+  assert.equal(doctorConnected.deviceConnected, true);
+  assert.equal(doctorConnected.serial, 'emulator-5554');
+  assert.equal(doctorConnected.devices.length, 1);
+  assert.equal(doctorConnected.imeAvailable, true);
+  assert.equal(doctorConnected.turboImeAvailable, true);
+
+  // 3. diagnoseAdbEnvironment when adb is missing
+  const doctorMissingAdb = await diagnoseAdbEnvironment({
+    adbPath: '/nonexistent/adb',
+    execFile: async () => {
+      throw new Error('spawn /nonexistent/adb ENOENT');
+    }
+  });
+  assert.equal(doctorMissingAdb.ok, false);
+  assert.equal(doctorMissingAdb.adbAvailable, false);
+  assert.equal(doctorMissingAdb.deviceConnected, false);
+  assert.equal(doctorMissingAdb.turboImeAvailable, false);
+  assert.match(doctorMissingAdb.error, /ENOENT/);
+
+  // 4. Real child-process execution of --version, --help, and --doctor completes fast without hanging on stdin
+  const mcpBin = path.join(REPO_ROOT, 'mcp', 'android-mcp.mjs');
+  const { stdout: subVer } = await execFileAsync(process.execPath, [mcpBin, '--version'], { timeout: 5000 });
+  assert.equal(subVer.trim(), SERVER_INFO.version);
+
+  const { stdout: subHelp } = await execFileAsync(process.execPath, [mcpBin, '--help'], { timeout: 5000 });
+  assert.match(subHelp, /Usage:\s+npx -y turbo-android-mcp/);
+
+  const { stdout: subDoctor } = await execFileAsync(
+    process.execPath,
+    [mcpBin, '--doctor', '--adb', '__nonexistent_adb_binary__'],
+    { timeout: 5000 }
+  );
+  const parsedDoctor = JSON.parse(subDoctor);
+  assert.equal(parsedDoctor.name, 'turbo-android-mcp');
+  assert.equal(parsedDoctor.version, SERVER_INFO.version);
+  assert.equal(parsedDoctor.adbAvailable, false);
+});
+
+test('P0-6: ui_tree supports case-insensitive query filtering and maxChars truncation', async () => {
+  const uiTreeDef = ADB_TOOL_DEFINITIONS.find((t) => t.name === 'ui_tree');
+  assert.ok(uiTreeDef);
+  assert.ok(uiTreeDef.inputSchema.properties.onlyChanged);
+  assert.ok(uiTreeDef.inputSchema.properties.query);
+  assert.ok(uiTreeDef.inputSchema.properties.maxChars);
+
+  const xml = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="Wi-Fi" resource-id="android:id/title" class="android.widget.TextView" package="com.android.settings" content-desc="Wireless network" clickable="true" bounds="[100,200][300,400]" />
+  <node index="1" text="Bluetooth" resource-id="com.android.settings:id/bt_title" class="android.widget.TextView" package="com.android.settings" content-desc="Connected devices" clickable="true" bounds="[100,450][300,550]" />
+  <node index="2" text="Off" resource-id="com.android.settings:id/switch_widget" class="android.widget.Switch" package="com.android.settings" content-desc="Toggle Bluetooth" clickable="true" bounds="[800,450][1000,550]" />
+</hierarchy>`;
+
+  const transport = createAdbTransport({
+    execFile: async (_file, args) => {
+      const cmd = args.at(-1) || '';
+      if (cmd.startsWith('dumpsys window')) {
+        return { stdout: 'mCurrentFocus=Window{1 u0 com.android.settings/.Settings}\n', stderr: '' };
+      }
+      if (cmd.includes('uiautomator dump')) {
+        return { stdout: xml, stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    }
+  });
+
+  const tools = createAndroidTools(transport, { lang: 'en' });
+
+  // Filter by text/content-desc substring (case-insensitive)
+  const btRes = await tools.executeTool('ui_tree', { query: 'bluetooth' });
+  assert.equal(btRes.isError, false);
+  assert.equal(
+    btRes.content[0].text,
+    [
+      'com.android.settings',
+      '[1] TextView "Bluetooth" desc="Connected devices" id=bt_title clickable (200,500)',
+      '[2] Switch "Off" desc="Toggle Bluetooth" id=switch_widget clickable (900,500)'
+    ].join('\n')
+  );
+
+  // Filter by resource-id substring
+  const idRes = await tools.executeTool('ui_tree', { query: 'SWITCH_WIDGET' });
+  assert.equal(idRes.isError, false);
+  assert.equal(
+    idRes.content[0].text,
+    [
+      'com.android.settings',
+      '[1] Switch "Off" desc="Toggle Bluetooth" id=switch_widget clickable (900,500)'
+    ].join('\n')
+  );
+
+  // Truncate output via maxChars
+  const truncRes = await tools.executeTool('ui_tree', { maxChars: 95 });
+  assert.equal(truncRes.isError, false);
+  assert.ok(truncRes.content[0].text.length <= 95);
+  assert.equal(
+    truncRes.content[0].text,
+    'com.android.settings\n[1] TextView "Wi-Fi" desc="Wireless network" id=title clickable (200,300)'
+  );
+
+  // Direct parseUiTreeNodes query + maxChars check
+  const direct = parseUiTreeNodes(xml, { query: 'wireless', maxChars: 500 });
+  assert.equal(direct.nodes.length, 1);
+  assert.equal(direct.nodes[0].text, 'Wi-Fi');
 });

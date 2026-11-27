@@ -1,9 +1,11 @@
 #!/usr/bin/env node
+import { execFile } from 'node:child_process';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import {
   ADB_TOOL_DEFINITIONS,
   ROOT_TOOL_NAMES,
@@ -11,8 +13,11 @@ import {
   createAndroidTools,
   createDefaultRunner,
   getToolDefinitions,
-  resolveAndroidLang
+  resolveAndroidLang,
+  resolveImeConfig
 } from '../daemon/android-tools.mjs';
+
+const execFileAsync = promisify(execFile);
 
 export { ADB_TOOL_DEFINITIONS, ROOT_TOOL_NAMES, TOOL_DEFINITIONS, getToolDefinitions };
 
@@ -371,10 +376,196 @@ export function startMcpStdioServer(options = {}) {
   return rl;
 }
 
+export function parseCliArgs(argv = process.argv.slice(2)) {
+  const args = Array.isArray(argv) ? argv.map((a) => String(a)) : [];
+  const result = {
+    help: false,
+    version: false,
+    doctor: false,
+    adbPath: '',
+    serial: ''
+  };
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === '-h' || arg === '--help') {
+      result.help = true;
+    } else if (arg === '-v' || arg === '--version') {
+      result.version = true;
+    } else if (arg === '--doctor') {
+      result.doctor = true;
+    } else if (arg === '--adb' && i + 1 < args.length) {
+      result.adbPath = args[++i];
+    } else if (arg.startsWith('--adb=')) {
+      result.adbPath = arg.slice('--adb='.length);
+    } else if ((arg === '-s' || arg === '--serial') && i + 1 < args.length) {
+      result.serial = args[++i];
+    } else if (arg.startsWith('--serial=')) {
+      result.serial = arg.slice('--serial='.length);
+    }
+  }
+  return result;
+}
+
+export function formatCliHelp() {
+  return [
+    `turbo-android-mcp v${SERVER_INFO.version}`,
+    '',
+    'MCP server for Android UI automation over ADB or rooted chroot.',
+    '',
+    'Usage:',
+    '  npx -y turbo-android-mcp [options]',
+    '',
+    'Options:',
+    '  -h, --help              Show this help message and exit',
+    '  -v, --version           Print package version and exit',
+    '      --doctor            Check adb binary, connected Android devices, and TurboImeService',
+    '      --adb <path>        Override adb binary path (default: TURBO_ANDROID_ADB or "adb")',
+    '  -s, --serial <serial>   Target Android device serial (default: TURBO_ANDROID_SERIAL)',
+    '',
+    'Environment Variables:',
+    '  TURBO_ANDROID_ADB           Path to adb executable (default: "adb")',
+    '  TURBO_ANDROID_SERIAL        Device serial passed to adb -s <serial>',
+    '  TURBO_ANDROID_LANG          Output language: "en" (default) or "vi"',
+    '  TURBO_ANDROID_IME_PACKAGE   Companion IME package (default: "vn.trungthanh.turboandroid")',
+    '  TURBO_ANDROID_TRANSPORT     Force "adb" or "chroot" transport',
+    '',
+    'Claude Code:',
+    '  claude mcp add turbo-android -- npx -y turbo-android-mcp'
+  ].join('\n');
+}
+
+export async function diagnoseAdbEnvironment(options = {}) {
+  const adbPath =
+    String(options.adbPath || process.env.TURBO_ANDROID_ADB || 'adb').trim() || 'adb';
+  const requestedSerial =
+    String(options.serial ?? process.env.TURBO_ANDROID_SERIAL ?? '').trim();
+  const { imePackage, imeComponent } = resolveImeConfig(options.imePackage);
+  const execImpl = options.execFile || execFileAsync;
+
+  const report = {
+    ok: false,
+    name: 'turbo-android-mcp',
+    version: SERVER_INFO.version,
+    nodeVersion: options.nodeVersion || process.version,
+    adbPath,
+    adbAvailable: false,
+    adbVersion: null,
+    serial: requestedSerial || null,
+    deviceConnected: false,
+    devices: [],
+    imePackage,
+    imeComponent,
+    imeAvailable: false,
+    turboImeAvailable: false
+  };
+
+  try {
+    const verRes = await execImpl(adbPath, ['version'], { timeout: 5000 });
+    const verOut = Buffer.isBuffer(verRes?.stdout)
+      ? verRes.stdout.toString('utf8')
+      : String(verRes?.stdout ?? '');
+    report.adbAvailable = true;
+    report.adbVersion = verOut.split(/\r?\n/).map((l) => l.trim()).find(Boolean) || 'adb';
+  } catch (err) {
+    report.error = `adb binary check failed (${adbPath}): ${err?.message || String(err)}`;
+    return report;
+  }
+
+  try {
+    const devRes = await execImpl(adbPath, ['devices', '-l'], { timeout: 5000 });
+    const devOut = Buffer.isBuffer(devRes?.stdout)
+      ? devRes.stdout.toString('utf8')
+      : String(devRes?.stdout ?? '');
+    const lines = devOut.split(/\r?\n/).map((l) => l.trim());
+    const devices = [];
+    for (const line of lines) {
+      if (!line || line.startsWith('List of devices') || line.startsWith('*')) continue;
+      const parts = line.split(/\s+/);
+      if (parts.length >= 2) {
+        devices.push({
+          serial: parts[0],
+          state: parts[1],
+          details: parts.slice(2).join(' ')
+        });
+      }
+    }
+    report.devices = devices;
+    const readyDevices = devices.filter((d) => d.state === 'device');
+    const targetDevice = requestedSerial
+      ? readyDevices.find((d) => d.serial === requestedSerial)
+      : readyDevices[0];
+
+    if (targetDevice) {
+      report.deviceConnected = true;
+      report.serial = targetDevice.serial;
+      const imeArgs = targetDevice.serial
+        ? ['-s', targetDevice.serial, 'shell', 'ime list -a -s']
+        : ['shell', 'ime list -a -s'];
+      try {
+        const imeRes = await execImpl(adbPath, imeArgs, { timeout: 5000 });
+        const imeOut = Buffer.isBuffer(imeRes?.stdout)
+          ? imeRes.stdout.toString('utf8')
+          : String(imeRes?.stdout ?? '');
+        const hasIme = imeOut
+          .split(/\r?\n/)
+          .some((line) => line.trim() === imeComponent);
+        report.imeAvailable = hasIme;
+        report.turboImeAvailable = hasIme;
+      } catch (imeErr) {
+        report.imeError = imeErr?.message || String(imeErr);
+      }
+    }
+  } catch (err) {
+    report.error = `adb devices check failed: ${err?.message || String(err)}`;
+    return report;
+  }
+
+  report.ok = report.adbAvailable && report.deviceConnected;
+  return report;
+}
+
+export async function runCli(argv = process.argv.slice(2), options = {}) {
+  const parsed = parseCliArgs(argv);
+  const output = options.output || process.stdout;
+
+  if (parsed.version) {
+    output.write(`${SERVER_INFO.version}\n`);
+    return { handled: true, code: 0, mode: 'version' };
+  }
+
+  if (parsed.help) {
+    output.write(`${formatCliHelp()}\n`);
+    return { handled: true, code: 0, mode: 'help' };
+  }
+
+  if (parsed.doctor) {
+    const report = await diagnoseAdbEnvironment({
+      ...options,
+      ...(parsed.adbPath ? { adbPath: parsed.adbPath } : {}),
+      ...(parsed.serial ? { serial: parsed.serial } : {})
+    });
+    output.write(`${JSON.stringify(report, null, 2)}\n`);
+    return { handled: true, code: 0, mode: 'doctor', report };
+  }
+
+  return { handled: false, code: 0, mode: 'stdio' };
+}
+
 const isMain =
   process.argv[1] &&
   path.resolve(fileURLToPath(import.meta.url)) === path.resolve(process.argv[1]);
 
 if (isMain) {
-  startMcpStdioServer();
+  const cliArgs = parseCliArgs(process.argv.slice(2));
+  if (cliArgs.version || cliArgs.help || cliArgs.doctor) {
+    runCli(process.argv.slice(2)).then(
+      ({ code }) => process.exit(code),
+      (err) => {
+        process.stderr.write(`[android-mcp] CLI error: ${err?.stack || err}\n`);
+        process.exit(1);
+      }
+    );
+  } else {
+    startMcpStdioServer();
+  }
 }
