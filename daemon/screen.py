@@ -6,7 +6,14 @@ import sys
 from PIL import Image
 
 
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+
+
 def downscale_png(data: bytes, max_side: int = 1024) -> bytes:
+    # Foldable / multi-display devices prepend "[Warning] Multiple displays..." to screencap stdout.
+    idx = data.find(PNG_MAGIC)
+    if idx > 0:
+        data = data[idx:]
     with Image.open(io.BytesIO(data)) as img:
         w, h = img.size
         if max_side > 0 and max(w, h) > max_side:

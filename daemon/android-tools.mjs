@@ -861,9 +861,10 @@ export function parseCurrentAppFromDumpsys(dumpsysText) {
   }
 
   const priorityPatterns = [
+    /topResumedActivity=ActivityRecord\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\/([a-zA-Z0-9_.$]+)/,
     /mCurrentFocus=Window\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\/([a-zA-Z0-9_.$]+)/,
     /mFocusedApp=ActivityRecord\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\/([a-zA-Z0-9_.$]+)/,
-    /ResumedActivity:\s*ActivityRecord\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\/([a-zA-Z0-9_.$]+)/,
+    /(?:mResumedActivity|ResumedActivity):\s*ActivityRecord\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\/([a-zA-Z0-9_.$]+)/,
     /mTopFullscreenOpaqueWindowState=Window\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\/([a-zA-Z0-9_.$]+)/,
     /mCurrentFocus=Window\{[^\n}]*?\s+([a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)+)\}/
   ];
@@ -1178,6 +1179,12 @@ export function createAndroidTools(customRunner, options = {}) {
       "dumpsys window | grep -E 'mCurrentFocus|mFocusedApp|mTopFullscreenOpaqueWindowState|ResumedActivity'"
     );
     let parsed = parseCurrentAppFromDumpsys(res.stdout);
+    if (parsed.package === 'unknown') {
+      const actRes = await runner.hostShell(
+        "dumpsys activity activities | grep -E 'topResumedActivity|mResumedActivity'"
+      );
+      parsed = parseCurrentAppFromDumpsys(actRes.stdout);
+    }
     if (parsed.package === 'unknown') {
       const fullRes = await runner.hostShell('dumpsys window');
       parsed = parseCurrentAppFromDumpsys(fullRes.stdout);
