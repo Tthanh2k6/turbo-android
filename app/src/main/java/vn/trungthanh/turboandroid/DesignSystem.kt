@@ -1,15 +1,20 @@
 package vn.trungthanh.turboandroid
 
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
 import androidx.compose.animation.core.animateFloat
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.infiniteRepeatable
 import androidx.compose.animation.core.rememberInfiniteTransition
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -33,6 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.composed
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -44,6 +50,7 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Fill
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.scale
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.PathParser
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -65,9 +72,10 @@ val CodeSurface: Color get() = AppThemeState.palette.codeSurface
 val Hairline: Color get() = AppThemeState.palette.hairline
 
 val ClaudeAmber: Color get() = AppThemeState.palette.accent
-val CodexGreen = Color(0xFF34D399)
-val GeminiBlue = Color(0xFF60A5FA)
-val OpenCodeNeutral = Color(0xFFA3ABB8)
+val CodexGreen = Color(0xFF10B981)
+val GeminiBlue = Color(0xFF3B82F6)
+val CobaltAccent = Color(0xFF3B82F6)
+val OpenCodeNeutral = Color(0xFF9CA3AF)
 
 val TextPrimary: Color get() = AppThemeState.palette.textPrimary
 val TextSecondary: Color get() = AppThemeState.palette.textSecondary
@@ -77,8 +85,42 @@ val StatusGreen: Color get() = AppThemeState.palette.statusGreen
 val StatusAmber: Color get() = AppThemeState.palette.statusAmber
 val DangerRed: Color get() = AppThemeState.palette.dangerRed
 
-val CardRadius = 14.dp
+val CardRadius = 8.dp
+val ControlRadius = 6.dp
 val CardShape = RoundedCornerShape(CardRadius)
+
+val PrecisionEaseOutQuint = CubicBezierEasing(0.22f, 1f, 0.36f, 1f)
+
+val TabularNumStyle = TextStyle(fontFeatureSettings = "tnum")
+val TabularMonoStyle = TextStyle(
+    fontFamily = FontFamily.Monospace,
+    fontFeatureSettings = "tnum",
+)
+
+fun Modifier.tactilePress(
+    enabled: Boolean = true,
+    pressedScale: Float = 0.98f,
+    onClick: () -> Unit,
+): Modifier = composed {
+    val interactionSource = remember { MutableInteractionSource() }
+    val isPressed by interactionSource.collectIsPressedAsState()
+    val scale by animateFloatAsState(
+        targetValue = if (isPressed && enabled) pressedScale else 1f,
+        animationSpec = tween(durationMillis = 140, easing = PrecisionEaseOutQuint),
+        label = "tactilePressScale",
+    )
+    this
+        .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+        }
+        .clickable(
+            interactionSource = interactionSource,
+            indication = LocalIndication.current,
+            enabled = enabled,
+            onClick = onClick,
+        )
+}
 
 data class AgentVisual(
     val id: String,
@@ -247,7 +289,7 @@ fun IconTile(
     d: String,
     color: Color,
     boxSize: Dp = 32.dp,
-    radius: Dp = 9.dp,
+    radius: Dp = ControlRadius,
     iconSize: Dp = 16.dp,
     alpha: Float = 0.14f,
     fill: Boolean = false,
@@ -256,7 +298,8 @@ fun IconTile(
         modifier = Modifier
             .size(boxSize)
             .clip(RoundedCornerShape(radius))
-            .background(color.copy(alpha = alpha)),
+            .background(color.copy(alpha = alpha))
+            .border(1.dp, color.copy(alpha = 0.24f), RoundedCornerShape(radius)),
         contentAlignment = Alignment.Center,
     ) {
         LineIcon(d = d, color = color, size = iconSize, fill = fill)
@@ -404,10 +447,10 @@ fun AgentTagChip(
 
     Row(
         modifier = modifier
-            .clip(RoundedCornerShape(6.dp))
+            .clip(RoundedCornerShape(ControlRadius))
             .background(bg)
-            .border(1.dp, border, RoundedCornerShape(6.dp))
-            .let { if (onClick != null) it.clickable(onClick = onClick) else it }
+            .border(1.dp, border, RoundedCornerShape(ControlRadius))
+            .let { if (onClick != null) it.tactilePress(onClick = onClick) else it }
             .padding(horizontal = 7.dp, vertical = 3.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -436,7 +479,7 @@ fun ConfirmActionDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .surfaceCard(radius = CardRadius, bg = PanelBg)
                 .padding(20.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -444,7 +487,7 @@ fun ConfirmActionDialog(
                     d = if (isDanger) Ic.TRASH else Ic.SHIELD_ALERT,
                     color = accent,
                     boxSize = 36.dp,
-                    radius = 10.dp,
+                    radius = ControlRadius,
                     iconSize = 18.dp,
                 )
                 Spacer(Modifier.width(12.dp))
@@ -471,9 +514,9 @@ fun ConfirmActionDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
-                        .surfaceCard(radius = 11.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
+                        .height(44.dp)
+                        .surfaceCard(radius = ControlRadius, bg = CardSurface)
+                        .tactilePress(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -486,10 +529,10 @@ fun ConfirmActionDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
-                        .clip(RoundedCornerShape(11.dp))
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(ControlRadius))
                         .background(accent)
-                        .clickable {
+                        .tactilePress {
                             onConfirm()
                         },
                     contentAlignment = Alignment.Center,
@@ -522,7 +565,7 @@ fun TextPromptDialog(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
+                .surfaceCard(radius = CardRadius, bg = PanelBg)
                 .padding(20.dp),
         ) {
             Text(
@@ -543,8 +586,8 @@ fun TextPromptDialog(
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(48.dp)
-                    .surfaceCard(radius = 11.dp, bg = CodeSurface)
+                    .height(46.dp)
+                    .surfaceCard(radius = ControlRadius, bg = CodeSurface)
                     .padding(horizontal = 14.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
@@ -564,6 +607,7 @@ fun TextPromptDialog(
                         color = TextPrimary,
                         fontSize = 14.sp,
                         fontFamily = if (monospace) FontFamily.Monospace else FontFamily.Default,
+                        fontFeatureSettings = "tnum",
                     ),
                     cursorBrush = SolidColor(ClaudeAmber),
                     modifier = Modifier.fillMaxWidth(),
@@ -577,9 +621,9 @@ fun TextPromptDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
-                        .surfaceCard(radius = 11.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
+                        .height(44.dp)
+                        .surfaceCard(radius = ControlRadius, bg = CardSurface)
+                        .tactilePress(onClick = onDismiss),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
@@ -593,10 +637,10 @@ fun TextPromptDialog(
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .height(46.dp)
-                        .clip(RoundedCornerShape(11.dp))
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(ControlRadius))
                         .background(if (canSave) ClaudeAmber else CardSurface)
-                        .clickable(enabled = canSave) {
+                        .tactilePress(enabled = canSave) {
                             onConfirm(text.trim())
                         },
                     contentAlignment = Alignment.Center,

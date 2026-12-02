@@ -3,18 +3,34 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
+    <!-- Crisp carbon terminal surface tile with exposed 1px hairline -->
     <path
-        android:fillColor="#24E07A47"
-        android:pathData="M31,54a23,23 0,1 0,46 0a23,23 0,1 0,-46 0z" />
+        android:fillColor="#FF131518"
+        android:strokeColor="#FF252932"
+        android:strokeWidth="1.6"
+        android:pathData="M34,32 L74,32 Q78,32 78,36 L78,72 Q78,76 74,76 L34,76 Q30,76 30,72 L30,36 Q30,32 34,32 Z" />
+    <!-- Top window hairline rule -->
     <path
-        android:pathData="M40,45 L50,54 L40,63 M54,63 L68,63"
-        android:strokeColor="#FFE07A47"
+        android:pathData="M30,42 L78,42"
+        android:strokeColor="#FF252932"
+        android:strokeWidth="1.2" />
+    <!-- Cobalt chevron prompt ">" -->
+    <path
+        android:pathData="M40,51 L49,58.5 L40,66"
+        android:strokeColor="#FF3B82F6"
         android:strokeWidth="3.2"
         android:strokeLineCap="round"
         android:strokeLineJoin="round" />
+    <!-- Crisp ink cursor bar "_" -->
     <path
-        android:fillColor="#FF2FD159"
-        android:strokeColor="#FF111317"
-        android:strokeWidth="2"
-        android:pathData="M65,38a4.5,4.5 0,1 0,9 0a4.5,4.5 0,1 0,-9 0z" />
+        android:pathData="M53,66 L67,66"
+        android:strokeColor="#FFF3F4F6"
+        android:strokeWidth="3.2"
+        android:strokeLineCap="round" />
+    <!-- Signal emerald running status indicator -->
+    <path
+        android:fillColor="#FF10B981"
+        android:strokeColor="#FF0B0C0E"
+        android:strokeWidth="1.4"
+        android:pathData="M68,37a3.2,3.2 0,1 0,6.4 0a3.2,3.2 0,1 0,-6.4 0z" />
 </vector>

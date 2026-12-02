@@ -642,7 +642,7 @@ private fun buildXtermThemeJson(): String {
     val bgHex = colorToCssHex(CodeSurface)
     val fgHex = colorToCssHex(TextPrimary)
     val accentHex = colorToCssHex(ClaudeAmber)
-    val selectionCss = if (isLight) "rgba(196, 98, 63, 0.25)" else "rgba(217, 119, 87, 0.32)"
+    val selectionCss = if (isLight) "rgba(59, 130, 246, 0.24)" else "rgba(59, 130, 246, 0.30)"
 
     return JSONObject().apply {
         put("background", bgHex)
@@ -653,35 +653,35 @@ private fun buildXtermThemeJson(): String {
         if (isLight) {
             put("black", "#18181A")
             put("red", "#DC2626")
-            put("green", "#16A34A")
-            put("yellow", "#CA8A04")
+            put("green", "#059669")
+            put("yellow", "#D97706")
             put("blue", "#2563EB")
-            put("magenta", "#9333EA")
+            put("magenta", "#7C3AED")
             put("cyan", "#0891B2")
             put("white", "#F4F2ED")
             put("brightBlack", "#575653")
             put("brightRed", "#EF4444")
-            put("brightGreen", "#22C55E")
-            put("brightYellow", "#EAB308")
+            put("brightGreen", "#10B981")
+            put("brightYellow", "#F59E0B")
             put("brightBlue", "#3B82F6")
-            put("brightMagenta", "#A855F7")
+            put("brightMagenta", "#A78BFA")
             put("brightCyan", "#06B6D4")
             put("brightWhite", "#18181A")
         } else {
-            put("black", "#1F232A")
+            put("black", "#131518")
             put("red", "#EF4444")
-            put("green", "#22C55E")
-            put("yellow", "#EAB308")
+            put("green", "#10B981")
+            put("yellow", "#F59E0B")
             put("blue", "#3B82F6")
-            put("magenta", "#A855F7")
+            put("magenta", "#A78BFA")
             put("cyan", "#06B6D4")
             put("white", "#E5E7EB")
             put("brightBlack", "#6B7280")
             put("brightRed", "#F87171")
-            put("brightGreen", "#4ADE80")
-            put("brightYellow", "#FACC15")
+            put("brightGreen", "#34D399")
+            put("brightYellow", "#FBBF24")
             put("brightBlue", "#60A5FA")
-            put("brightMagenta", "#C084FC")
+            put("brightMagenta", "#C4B5FD")
             put("brightCyan", "#22D3EE")
             put("brightWhite", "#FFFFFF")
         }
@@ -852,7 +852,7 @@ private fun createConfiguredXtermWebView(
         val htmlContent = try {
             context.assets.open("xterm/terminal.html").bufferedReader(Charsets.UTF_8).use { it.readText() }
         } catch (_: Exception) {
-            "<html><body style='background:#0D0E12;color:#EF4444;font-family:monospace;padding:16px'>Không nạp được xterm/terminal.html</body></html>"
+            "<html><body style='background:#0B0C0E;color:#EF4444;font-family:monospace;padding:16px'>Không nạp được xterm/terminal.html</body></html>"
         }
 
         loadDataWithBaseURL(

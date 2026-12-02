@@ -191,7 +191,7 @@ fun AgentsScreen(
                 .padding(horizontal = 20.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(Ic.BOT, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
+            IconTile(Ic.BOT, ClaudeAmber, boxSize = 36.dp, radius = ControlRadius, iconSize = 18.dp)
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Text(
@@ -210,9 +210,9 @@ fun AgentsScreen(
             }
             Row(
                 modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable(enabled = !loading, onClick = onRefresh)
+                    .height(34.dp)
+                    .surfaceCard(radius = ControlRadius, bg = CardSurface)
+                    .tactilePress(enabled = !loading, onClick = onRefresh)
                     .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -392,9 +392,9 @@ private fun AgentProviderCard(
             IconTile(
                 d = Ic.BOT,
                 color = vis.tint,
-                boxSize = 42.dp,
-                radius = 12.dp,
-                iconSize = 21.dp,
+                boxSize = 40.dp,
+                radius = CardRadius,
+                iconSize = 20.dp,
             )
             Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
@@ -409,16 +409,16 @@ private fun AgentProviderCard(
                         Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(ControlRadius))
                                 .background(CodeSurface)
-                                .border(1.dp, Hairline, RoundedCornerShape(6.dp))
+                                .border(1.dp, Hairline, RoundedCornerShape(ControlRadius))
                                 .padding(horizontal = 7.dp, vertical = 2.dp),
                         ) {
                             Text(
                                 text = "v${agent.version}",
                                 color = TextSecondary,
                                 fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
+                                style = TabularMonoStyle,
                             )
                         }
                     }
@@ -426,8 +426,9 @@ private fun AgentProviderCard(
                         Spacer(Modifier.width(8.dp))
                         Box(
                             modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
+                                .clip(RoundedCornerShape(ControlRadius))
                                 .background(vis.tint.copy(alpha = 0.16f))
+                                .border(1.dp, vis.tint.copy(alpha = 0.35f), RoundedCornerShape(ControlRadius))
                                 .padding(horizontal = 7.dp, vertical = 2.dp),
                         ) {
                             Text(
@@ -444,7 +445,7 @@ private fun AgentProviderCard(
                     text = "npm: $npmPkg · ID: ${agent.id}",
                     color = TextMuted,
                     fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
+                    style = TabularMonoStyle,
                 )
             }
 
@@ -505,11 +506,11 @@ private fun AgentProviderCard(
                 modifier = Modifier
                     .height(34.dp)
                     .surfaceCard(
-                        radius = 9.dp,
-                        bg = vis.tint.copy(alpha = 0.16f),
-                        borderColor = vis.tint.copy(alpha = 0.55f),
+                        radius = ControlRadius,
+                        bg = vis.tint.copy(alpha = 0.14f),
+                        borderColor = vis.tint.copy(alpha = 0.5f),
                     )
-                    .clickable(onClick = onOpenModelEffortPicker)
+                    .tactilePress(onClick = onOpenModelEffortPicker)
                     .padding(horizontal = 11.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -544,14 +545,14 @@ private fun AgentProviderCard(
                     val opt = agent.modelOptions.firstOrNull { it.id == modelName }
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) vis.tint.copy(alpha = 0.18f) else CodeSurface)
+                            .clip(RoundedCornerShape(ControlRadius))
+                            .background(if (isSelected) vis.tint.copy(alpha = 0.16f) else CodeSurface)
                             .border(
                                 1.dp,
-                                if (isSelected) vis.tint.copy(alpha = 0.6f) else Hairline,
-                                RoundedCornerShape(8.dp),
+                                if (isSelected) vis.tint.copy(alpha = 0.55f) else Hairline,
+                                RoundedCornerShape(ControlRadius),
                             )
-                            .clickable {
+                            .tactilePress {
                                 customModelInput = modelName
                                 val nextEffort = opt?.defaultEffort?.ifEmpty { agent.defaultEffort } ?: agent.defaultEffort
                                 onSelectModelAndEffort(modelName, nextEffort)
@@ -592,13 +593,13 @@ private fun AgentProviderCard(
                     val active = agent.defaultEffort.equals(eff, ignoreCase = true)
                     Box(
                         modifier = Modifier
-                            .height(32.dp)
+                            .height(30.dp)
                             .surfaceCard(
-                                radius = 8.dp,
-                                bg = if (active) vis.tint.copy(alpha = 0.18f) else CodeSurface,
-                                borderColor = if (active) vis.tint.copy(alpha = 0.6f) else Hairline,
+                                radius = ControlRadius,
+                                bg = if (active) vis.tint.copy(alpha = 0.16f) else CodeSurface,
+                                borderColor = if (active) vis.tint.copy(alpha = 0.55f) else Hairline,
                             )
-                            .clickable {
+                            .tactilePress {
                                 onSelectModelAndEffort(agent.defaultModel, eff)
                             }
                             .padding(horizontal = 10.dp),
@@ -624,8 +625,8 @@ private fun AgentProviderCard(
             Box(
                 modifier = Modifier
                     .weight(1f)
-                    .height(38.dp)
-                    .surfaceCard(radius = 9.dp, bg = CodeSurface)
+                    .height(36.dp)
+                    .surfaceCard(radius = ControlRadius, bg = CodeSurface)
                     .padding(horizontal = 12.dp),
                 contentAlignment = Alignment.CenterStart,
             ) {
@@ -645,6 +646,7 @@ private fun AgentProviderCard(
                         color = TextPrimary,
                         fontSize = 12.5.sp,
                         fontFamily = FontFamily.Monospace,
+                        fontFeatureSettings = "tnum",
                     ),
                     cursorBrush = SolidColor(vis.tint),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
@@ -662,11 +664,11 @@ private fun AgentProviderCard(
             val modelChanged = customModelInput.trim().isNotEmpty() && customModelInput.trim() != agent.defaultModel
             Box(
                 modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(9.dp))
+                    .height(36.dp)
+                    .clip(RoundedCornerShape(ControlRadius))
                     .background(if (modelChanged) vis.tint else ElevatedSurface)
-                    .border(1.dp, if (modelChanged) vis.tint else Hairline, RoundedCornerShape(9.dp))
-                    .clickable(enabled = customModelInput.trim().isNotEmpty()) {
+                    .border(1.dp, if (modelChanged) vis.tint else Hairline, RoundedCornerShape(ControlRadius))
+                    .tactilePress(enabled = customModelInput.trim().isNotEmpty()) {
                         onSelectModelAndEffort(customModelInput.trim(), agent.defaultEffort)
                     }
                     .padding(horizontal = 12.dp),
@@ -694,10 +696,10 @@ private fun AgentProviderCard(
             if (!agent.installed) {
                 Row(
                     modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(ControlRadius))
                         .background(ClaudeAmber)
-                        .clickable(enabled = !isBusy, onClick = onInstall)
+                        .tactilePress(enabled = !isBusy, onClick = onInstall)
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -717,9 +719,9 @@ private fun AgentProviderCard(
             } else {
                 Row(
                     modifier = Modifier
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                        .clickable(enabled = !isBusy, onClick = onUpdate)
+                        .height(36.dp)
+                        .surfaceCard(radius = ControlRadius, bg = ElevatedSurface)
+                        .tactilePress(enabled = !isBusy, onClick = onUpdate)
                         .padding(horizontal = 13.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -741,13 +743,13 @@ private fun AgentProviderCard(
             // Nút Đăng nhập (mở Job Sheet với URL + mã + ô dán mã stdin)
             Row(
                 modifier = Modifier
-                    .height(38.dp)
+                    .height(36.dp)
                     .surfaceCard(
-                        radius = 10.dp,
-                        bg = if (!agent.loggedIn && agent.installed) vis.tint.copy(alpha = 0.18f) else ElevatedSurface,
+                        radius = ControlRadius,
+                        bg = if (!agent.loggedIn && agent.installed) vis.tint.copy(alpha = 0.16f) else ElevatedSurface,
                         borderColor = if (!agent.loggedIn && agent.installed) vis.tint.copy(alpha = 0.55f) else Hairline,
                     )
-                    .clickable(enabled = !isBusy, onClick = onLogin)
+                    .tactilePress(enabled = !isBusy, onClick = onLogin)
                     .padding(horizontal = 13.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -768,9 +770,9 @@ private fun AgentProviderCard(
             if (!isPreferredDefault && agent.installed) {
                 Row(
                     modifier = Modifier
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                        .clickable(onClick = onSetPreferredAgent)
+                        .height(36.dp)
+                        .surfaceCard(radius = ControlRadius, bg = ElevatedSurface)
+                        .tactilePress(onClick = onSetPreferredAgent)
                         .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -786,10 +788,10 @@ private fun AgentProviderCard(
             if (agent.installed) {
                 Row(
                     modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .height(36.dp)
+                        .clip(RoundedCornerShape(ControlRadius))
                         .background(vis.tint)
-                        .clickable(onClick = onStartSession)
+                        .tactilePress(onClick = onStartSession)
                         .padding(horizontal = 14.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {

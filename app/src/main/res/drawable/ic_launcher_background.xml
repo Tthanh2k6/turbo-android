@@ -12,8 +12,14 @@
                 android:startY="0"
                 android:endX="108"
                 android:endY="108"
-                android:startColor="#FF1A1D24"
+                android:startColor="#FF131518"
                 android:endColor="#FF0B0C0E" />
         </aapt:attr>
     </path>
+    <!-- Subtle precision carbon workbench hairline frame -->
+    <path
+        android:fillColor="#00000000"
+        android:strokeColor="#FF252932"
+        android:strokeWidth="1.2"
+        android:pathData="M24,24 L84,24 Q88,24 88,28 L88,80 Q88,84 84,84 L24,84 Q20,84 20,80 L20,28 Q20,24 24,24 Z" />
 </vector>

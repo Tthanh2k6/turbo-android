@@ -20,9 +20,13 @@
       width: 100%;
       height: 100%;
       overflow: hidden;
-      background-color: #0D0E12;
-      color: #ECECEC;
+      background-color: #0B0C0E;
+      color: #F3F4F6;
+      color-scheme: dark;
       font-family: "JetBrains Mono", "Droid Sans Mono", "Courier New", monospace;
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum" 1;
+      -webkit-font-smoothing: antialiased;
     }
     #terminal-container {
       width: 100%;
@@ -30,25 +34,35 @@
       margin: 0;
       padding: 0;
       overflow: hidden;
+      background-color: #0B0C0E;
     }
     .xterm {
-      padding: 4px 6px;
+      padding: 6px 8px;
       height: 100%;
       width: 100%;
+      background-color: #0B0C0E;
+      font-variant-numeric: tabular-nums;
+      font-feature-settings: "tnum" 1;
     }
     .xterm-viewport {
+      background-color: #0B0C0E !important;
       scrollbar-width: thin;
-      scrollbar-color: rgba(217, 119, 87, 0.35) transparent;
+      scrollbar-color: #252932 transparent;
     }
     .xterm-viewport::-webkit-scrollbar {
-      width: 5px;
+      width: 4px;
+      height: 4px;
     }
     .xterm-viewport::-webkit-scrollbar-track {
       background: transparent;
     }
     .xterm-viewport::-webkit-scrollbar-thumb {
-      background-color: rgba(217, 119, 87, 0.35);
-      border-radius: 3px;
+      background-color: #252932;
+      border-radius: 2px;
+    }
+    .xterm-viewport::-webkit-scrollbar-thumb:hover,
+    .xterm-viewport::-webkit-scrollbar-thumb:active {
+      background-color: #3B82F6;
     }
   </style>
 </head>
@@ -63,27 +77,27 @@
 
       var container = document.getElementById("terminal-container");
       var defaultTheme = {
-        background: "#0D0E12",
-        foreground: "#ECECEC",
-        cursor: "#D97757",
-        cursorAccent: "#0D0E12",
-        selectionBackground: "rgba(217, 119, 87, 0.32)",
-        black: "#1F232A",
+        background: "#0B0C0E",
+        foreground: "#F3F4F6",
+        cursor: "#10B981",
+        cursorAccent: "#0B0C0E",
+        selectionBackground: "rgba(59, 130, 246, 0.30)",
+        black: "#131518",
         red: "#EF4444",
-        green: "#22C55E",
-        yellow: "#EAB308",
+        green: "#10B981",
+        yellow: "#F59E0B",
         blue: "#3B82F6",
-        magenta: "#A855F7",
+        magenta: "#A78BFA",
         cyan: "#06B6D4",
         white: "#E5E7EB",
         brightBlack: "#6B7280",
         brightRed: "#F87171",
-        brightGreen: "#4ADE80",
-        brightYellow: "#FACC15",
+        brightGreen: "#34D399",
+        brightYellow: "#FBBF24",
         brightBlue: "#60A5FA",
-        brightMagenta: "#C084FC",
+        brightMagenta: "#C4B5FD",
         brightCyan: "#22D3EE",
-        brightWhite: "#FFFFFF"
+        brightWhite: "#F9FAFB"
       };
 
       var term = new window.Terminal({
@@ -293,8 +307,11 @@
           }
           term.options.theme = merged;
           if (merged.background) {
+            document.documentElement.style.backgroundColor = merged.background;
             document.body.style.backgroundColor = merged.background;
             container.style.backgroundColor = merged.background;
+            var vp = container.querySelector(".xterm-viewport");
+            if (vp) vp.style.setProperty("background-color", merged.background, "important");
           }
           if (merged.foreground) {
             document.body.style.color = merged.foreground;

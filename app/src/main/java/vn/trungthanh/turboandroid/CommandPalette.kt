@@ -390,26 +390,26 @@ fun CommandPalette(
                     .widthIn(max = 640.dp)
                     .fillMaxWidth()
                     .surfaceCard(
-                        radius = 18.dp,
+                        radius = CardRadius,
                         bg = PanelBg,
-                        borderColor = ClaudeAmber.copy(alpha = 0.5f),
+                        borderColor = Hairline,
                     )
-                    .padding(16.dp),
+                    .padding(14.dp),
             ) {
                 // Ô tìm kiếm Command Palette (Ctrl+K)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(46.dp)
+                        .height(44.dp)
                         .surfaceCard(
-                            radius = 12.dp,
+                            radius = ControlRadius,
                             bg = CodeSurface,
-                            borderColor = ClaudeAmber.copy(alpha = 0.55f),
+                            borderColor = ClaudeAmber.copy(alpha = 0.5f),
                         )
-                        .padding(horizontal = 14.dp),
+                        .padding(horizontal = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LineIcon(Ic.SEARCH, ClaudeAmber, size = 18.dp, stroke = 2.1.dp)
+                    LineIcon(Ic.SEARCH, ClaudeAmber, size = 17.dp, stroke = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Box(Modifier.weight(1f)) {
                         if (query.isEmpty()) {
@@ -429,6 +429,7 @@ fun CommandPalette(
                                 color = TextPrimary,
                                 fontSize = 14.sp,
                                 fontFamily = FontFamily.Monospace,
+                                fontFeatureSettings = "tnum",
                             ),
                             cursorBrush = SolidColor(ClaudeAmber),
                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
@@ -450,9 +451,9 @@ fun CommandPalette(
                         Spacer(Modifier.width(6.dp))
                         Box(
                             modifier = Modifier
-                                .size(28.dp)
-                                .clip(CircleShape)
-                                .clickable { query = "" },
+                                .size(26.dp)
+                                .clip(RoundedCornerShape(ControlRadius))
+                                .tactilePress { query = "" },
                             contentAlignment = Alignment.Center,
                         ) {
                             LineIcon(Ic.CLOSE, TextSecondary, size = 14.dp)
@@ -461,10 +462,10 @@ fun CommandPalette(
                     Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
+                            .clip(RoundedCornerShape(ControlRadius))
                             .background(CardSurface)
-                            .border(1.dp, Hairline, RoundedCornerShape(6.dp))
-                            .clickable(onClick = onDismiss)
+                            .border(1.dp, Hairline, RoundedCornerShape(ControlRadius))
+                            .tactilePress(onClick = onDismiss)
                             .padding(horizontal = 8.dp, vertical = 4.dp),
                     ) {
                         Text(
@@ -473,6 +474,7 @@ fun CommandPalette(
                             fontSize = 10.sp,
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
+                            style = TabularMonoStyle,
                         )
                     }
                 }
@@ -498,14 +500,14 @@ fun CommandPalette(
                         val active = filterCategory == id
                         Box(
                             modifier = Modifier
-                                .height(32.dp)
+                                .height(30.dp)
                                 .surfaceCard(
-                                    radius = 8.dp,
-                                    bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                                    borderColor = if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                                    radius = ControlRadius,
+                                    bg = if (active) ElevatedSurface else CardSurface,
+                                    borderColor = if (active) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
                                 )
-                                .clickable { filterCategory = id }
-                                .padding(horizontal = 11.dp),
+                                .tactilePress { filterCategory = id }
+                                .padding(horizontal = 10.dp),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
@@ -541,23 +543,23 @@ fun CommandPalette(
                             .fillMaxWidth()
                             .heightIn(max = 380.dp),
                         contentPadding = PaddingValues(vertical = 4.dp),
-                        verticalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
                         items(allEntries, key = { it.id }) { entry ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                                    .clickable { entry.action() }
-                                    .padding(horizontal = 12.dp, vertical = 9.dp),
+                                    .heightIn(min = 46.dp)
+                                    .surfaceCard(radius = ControlRadius, bg = CardSurface)
+                                    .tactilePress { entry.action() }
+                                    .padding(horizontal = 11.dp, vertical = 8.dp),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 IconTile(
                                     d = entry.icon,
                                     color = entry.tint,
-                                    boxSize = 32.dp,
-                                    radius = 8.dp,
+                                    boxSize = 30.dp,
+                                    radius = ControlRadius,
                                     iconSize = 15.dp,
                                 )
                                 Spacer(Modifier.width(10.dp))
@@ -575,6 +577,7 @@ fun CommandPalette(
                                         color = TextSecondary,
                                         fontSize = 11.sp,
                                         fontFamily = FontFamily.Monospace,
+                                        style = TabularMonoStyle,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis,
                                     )
@@ -582,8 +585,9 @@ fun CommandPalette(
                                 Spacer(Modifier.width(8.dp))
                                 Box(
                                     modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
+                                        .clip(RoundedCornerShape(4.dp))
                                         .background(entry.tint.copy(alpha = 0.14f))
+                                        .border(1.dp, entry.tint.copy(alpha = 0.25f), RoundedCornerShape(4.dp))
                                         .padding(horizontal = 7.dp, vertical = 2.dp),
                                 ) {
                                     Text(

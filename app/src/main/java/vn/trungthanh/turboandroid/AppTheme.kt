@@ -26,6 +26,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.material3.Typography
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
@@ -53,16 +54,15 @@ data class AccentSwatch(
 
 val AccentSwatches = listOf(
     AccentSwatch("theme", "Theo theme", Color(0xFF9CA3AF)),
-    AccentSwatch("amber", "Đồng Claude", Color(0xFFE57C48)),
-    AccentSwatch("emerald", "Lục bảo Codex", Color(0xFF34D399)),
-    AccentSwatch("blue", "Lam Antigravity", Color(0xFF60A5FA)),
-    AccentSwatch("violet", "Tím khói", Color(0xFFA78BFA)),
-    AccentSwatch("rose", "Hồng ngọc", Color(0xFFF43F5E)),
-    AccentSwatch("cyan", "Xanh ngọc", Color(0xFF06B6D4)),
+    AccentSwatch("amber", "Đồng Claude", Color(0xFFF59E0B)),
+    AccentSwatch("emerald", "Lục bảo Codex", Color(0xFF10B981)),
+    AccentSwatch("blue", "Lam Cobalt", Color(0xFF3B82F6)),
+    AccentSwatch("rose", "Đỏ Crimson", Color(0xFFEF4444)),
+    AccentSwatch("cyan", "Xanh Cyan", Color(0xFF06B6D4)),
 )
 
 fun accentColorFor(accentId: String): Color {
-    return AccentSwatches.firstOrNull { it.id == accentId }?.color ?: Color(0xFFE57C48)
+    return AccentSwatches.firstOrNull { it.id == accentId }?.color ?: Color(0xFF3B82F6)
 }
 
 data class AppThemeSettings(
@@ -95,18 +95,18 @@ fun buildPalette(isDark: Boolean, accent: Color): AppPalette {
         AppPalette(
             isDark = true,
             bg = Color(0xFF0B0C0E),
-            panelBg = Color(0xFF111317),
-            cardSurface = Color(0xFF16191E),
-            elevatedSurface = Color(0xFF1D2128),
-            codeSurface = Color(0xFF0D0F12),
+            panelBg = Color(0xFF111316),
+            cardSurface = Color(0xFF131518),
+            elevatedSurface = Color(0xFF1C1F24),
+            codeSurface = Color(0xFF0B0C0E),
             hairline = Color(0xFF252932),
             accent = accent,
             textPrimary = Color(0xFFF3F4F6),
             textSecondary = Color(0xFFC8CDD6),
-            textMuted = Color(0xFF949CA9),
-            statusGreen = Color(0xFF2FD159),
-            statusAmber = Color(0xFFFFB020),
-            dangerRed = Color(0xFFFF3B30),
+            textMuted = Color(0xFF9CA3AF),
+            statusGreen = Color(0xFF10B981),
+            statusAmber = Color(0xFFF59E0B),
+            dangerRed = Color(0xFFEF4444),
         )
     } else {
         AppPalette(
@@ -121,7 +121,7 @@ fun buildPalette(isDark: Boolean, accent: Color): AppPalette {
             textPrimary = Color(0xFF11141A),
             textSecondary = Color(0xFF3A4150),
             textMuted = Color(0xFF5C6475),
-            statusGreen = Color(0xFF15993B),
+            statusGreen = Color(0xFF059669),
             statusAmber = Color(0xFFD97706),
             dangerRed = Color(0xFFDC2626),
         )
@@ -175,7 +175,7 @@ fun themeFamilyFor(id: String): ThemeFamily? = ThemeFamilies.firstOrNull { it.id
 /** Palette for the chosen family ("turbo" = original Obsidian/Daylight); accentId "theme" keeps the family's own accent. */
 fun resolvePalette(paletteId: String, isDark: Boolean, accentId: String): AppPalette {
     val family = themeFamilyFor(paletteId)
-        ?: return buildPalette(isDark = isDark, accent = if (accentId == "theme") Color(0xFFE57C48) else accentColorFor(accentId))
+        ?: return buildPalette(isDark = isDark, accent = if (accentId == "theme") Color(0xFF3B82F6) else accentColorFor(accentId))
     val base = if (isDark) family.dark else family.light
     return if (accentId == "theme") base else base.copy(accent = accentColorFor(accentId))
 }
@@ -189,7 +189,7 @@ object AppThemeState {
     private const val KEY_PALETTE_ID = "palette_id"
 
     var settings by mutableStateOf(AppThemeSettings())
-    var palette by mutableStateOf(buildPalette(isDark = true, accent = Color(0xFFE57C48)))
+    var palette by mutableStateOf(buildPalette(isDark = true, accent = Color(0xFFF59E0B)))
 
     fun load(context: Context): AppThemeSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -255,22 +255,69 @@ fun AppTheme(
     val colorScheme = if (effectiveDark) {
         darkColorScheme(
             primary = currentPalette.accent,
-            background = currentPalette.bg,
-            surface = currentPalette.cardSurface,
             onPrimary = Color(0xFF0B0C0E),
+            primaryContainer = currentPalette.elevatedSurface,
+            onPrimaryContainer = currentPalette.textPrimary,
+            secondary = CobaltAccent,
+            onSecondary = Color(0xFF0B0C0E),
+            secondaryContainer = currentPalette.elevatedSurface,
+            onSecondaryContainer = currentPalette.textPrimary,
+            tertiary = currentPalette.statusGreen,
+            onTertiary = Color(0xFF0B0C0E),
+            background = currentPalette.bg,
             onBackground = currentPalette.textPrimary,
+            surface = currentPalette.cardSurface,
             onSurface = currentPalette.textPrimary,
+            surfaceVariant = currentPalette.elevatedSurface,
+            onSurfaceVariant = currentPalette.textSecondary,
+            outline = currentPalette.hairline,
+            outlineVariant = currentPalette.hairline,
+            error = currentPalette.dangerRed,
+            onError = Color(0xFF0B0C0E),
         )
     } else {
         lightColorScheme(
             primary = currentPalette.accent,
-            background = currentPalette.bg,
-            surface = currentPalette.cardSurface,
             onPrimary = Color(0xFF0B0C0E),
+            primaryContainer = currentPalette.elevatedSurface,
+            onPrimaryContainer = currentPalette.textPrimary,
+            secondary = CobaltAccent,
+            onSecondary = Color.White,
+            secondaryContainer = currentPalette.elevatedSurface,
+            onSecondaryContainer = currentPalette.textPrimary,
+            tertiary = currentPalette.statusGreen,
+            onTertiary = Color.White,
+            background = currentPalette.bg,
             onBackground = currentPalette.textPrimary,
+            surface = currentPalette.cardSurface,
             onSurface = currentPalette.textPrimary,
+            surfaceVariant = currentPalette.elevatedSurface,
+            onSurfaceVariant = currentPalette.textSecondary,
+            outline = currentPalette.hairline,
+            outlineVariant = currentPalette.hairline,
+            error = currentPalette.dangerRed,
+            onError = Color.White,
         )
     }
+
+    val baseTypography = Typography()
+    val precisionTypography = Typography(
+        displayLarge = baseTypography.displayLarge.copy(fontFeatureSettings = "tnum"),
+        displayMedium = baseTypography.displayMedium.copy(fontFeatureSettings = "tnum"),
+        displaySmall = baseTypography.displaySmall.copy(fontFeatureSettings = "tnum"),
+        headlineLarge = baseTypography.headlineLarge.copy(fontFeatureSettings = "tnum"),
+        headlineMedium = baseTypography.headlineMedium.copy(fontFeatureSettings = "tnum"),
+        headlineSmall = baseTypography.headlineSmall.copy(fontFeatureSettings = "tnum"),
+        titleLarge = baseTypography.titleLarge.copy(fontFeatureSettings = "tnum"),
+        titleMedium = baseTypography.titleMedium.copy(fontFeatureSettings = "tnum"),
+        titleSmall = baseTypography.titleSmall.copy(fontFeatureSettings = "tnum"),
+        bodyLarge = baseTypography.bodyLarge.copy(fontFeatureSettings = "tnum"),
+        bodyMedium = baseTypography.bodyMedium.copy(fontFeatureSettings = "tnum"),
+        bodySmall = baseTypography.bodySmall.copy(fontFeatureSettings = "tnum"),
+        labelLarge = baseTypography.labelLarge.copy(fontFeatureSettings = "tnum"),
+        labelMedium = baseTypography.labelMedium.copy(fontFeatureSettings = "tnum"),
+        labelSmall = baseTypography.labelSmall.copy(fontFeatureSettings = "tnum"),
+    )
 
     val baseDensity = LocalDensity.current
     val densityMultiplier = if (settings.compactDensity) 0.90f else 1.0f
@@ -283,6 +330,7 @@ fun AppTheme(
     CompositionLocalProvider(LocalDensity provides customDensity) {
         MaterialTheme(
             colorScheme = colorScheme,
+            typography = precisionTypography,
             content = content,
         )
     }
@@ -347,19 +395,19 @@ fun AppNavigationRail(
         ) {
             Box(
                 modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(ClaudeAmber.copy(alpha = 0.16f))
-                    .border(1.dp, ClaudeAmber.copy(alpha = 0.4f), RoundedCornerShape(11.dp))
-                    .clickable { onNavigate("chat") },
+                    .size(36.dp)
+                    .clip(RoundedCornerShape(8.dp))
+                    .background(CardSurface)
+                    .border(1.dp, ClaudeAmber.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
+                    .tactilePress { onNavigate("chat") },
                 contentAlignment = Alignment.Center,
             ) {
-                LineIcon(Ic.TERMINAL, ClaudeAmber, size = 19.dp, stroke = 2.dp)
+                LineIcon(Ic.TERMINAL, ClaudeAmber, size = 18.dp, stroke = 2.dp)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .padding(3.dp)
-                        .size(7.dp)
+                        .size(6.dp)
                         .clip(CircleShape)
                         .background(if (healthOk) StatusGreen else DangerRed),
                 )
@@ -369,13 +417,13 @@ fun AppNavigationRail(
                 Box(
                     modifier = Modifier
                         .size(30.dp)
-                        .clip(RoundedCornerShape(9.dp))
+                        .clip(RoundedCornerShape(6.dp))
                         .background(CardSurface)
-                        .border(1.dp, Hairline, RoundedCornerShape(9.dp))
-                        .clickable(onClick = onOpenCommandPalette),
+                        .border(1.dp, Hairline, RoundedCornerShape(6.dp))
+                        .tactilePress(onClick = onOpenCommandPalette),
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp, stroke = 1.9.dp)
+                    LineIcon(Ic.SEARCH, TextSecondary, size = 14.dp, stroke = 1.9.dp)
                 }
             }
         }
@@ -439,21 +487,21 @@ private fun RailNavItem(
     onLongClick: (() -> Unit)? = null,
 ) {
     val tint = if (selected) ClaudeAmber else TextSecondary
-    val bg = if (selected) ClaudeAmber.copy(alpha = 0.22f) else Color.Transparent
-    val border = if (selected) ClaudeAmber.copy(alpha = 0.72f) else Color.Transparent
+    val bg = if (selected) ElevatedSurface else Color.Transparent
+    val border = if (selected) ClaudeAmber.copy(alpha = 0.55f) else Color.Transparent
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = if (compact) 48.dp else 54.dp)
-            .clip(RoundedCornerShape(11.dp))
+            .heightIn(min = if (compact) 46.dp else 52.dp)
+            .clip(RoundedCornerShape(8.dp))
             .background(bg)
-            .border(if (selected) 1.5.dp else 1.dp, border, RoundedCornerShape(11.dp))
+            .border(1.dp, border, RoundedCornerShape(8.dp))
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
-            .padding(vertical = if (compact) 6.dp else 8.dp, horizontal = 2.dp),
+            .padding(vertical = if (compact) 6.dp else 7.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
@@ -517,10 +565,10 @@ fun AppCompactNavigationBar(
         if (onOpenCommandPalette != null) {
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(6.dp))
                     .background(CardSurface)
-                    .border(1.dp, Hairline, RoundedCornerShape(10.dp))
-                    .clickable(onClick = onOpenCommandPalette)
+                    .border(1.dp, Hairline, RoundedCornerShape(6.dp))
+                    .tactilePress(onClick = onOpenCommandPalette)
                     .padding(horizontal = 9.dp, vertical = 7.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -534,15 +582,15 @@ fun AppCompactNavigationBar(
                 currentScreen == dest.id
             }
             val tint = if (selected) ClaudeAmber else TextSecondary
-            val bg = if (selected) ClaudeAmber.copy(alpha = 0.15f) else Color.Transparent
-            val border = if (selected) ClaudeAmber.copy(alpha = 0.42f) else Color.Transparent
+            val bg = if (selected) ElevatedSurface else Color.Transparent
+            val border = if (selected) ClaudeAmber.copy(alpha = 0.45f) else Color.Transparent
 
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
+                    .clip(RoundedCornerShape(6.dp))
                     .background(bg)
-                    .border(1.dp, border, RoundedCornerShape(10.dp))
-                    .clickable { onNavigate(dest.id) }
+                    .border(1.dp, border, RoundedCornerShape(6.dp))
+                    .tactilePress { onNavigate(dest.id) }
                     .padding(horizontal = 10.dp, vertical = 7.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
