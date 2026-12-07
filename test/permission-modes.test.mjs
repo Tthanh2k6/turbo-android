@@ -457,8 +457,8 @@ test('v2 settings permissionMode, approvalLevel migration and per-session permis
 
 test('native permission gates stay enabled in every mode for live daemon decisions', () => {
   for (const mode of PERMISSION_MODES) {
-    assert.equal(claudePermissionMode(mode), 'default');
-    assert.equal(agyModeForPermissionMode(mode), 'default');
+    assert.equal(claudePermissionMode(mode), mode === 'plan' ? 'plan' : 'default');
+    assert.equal(agyModeForPermissionMode(mode), mode === 'plan' ? 'plan' : 'default');
     assert.deepEqual(codexPermissionConfig(mode), { approvalPolicy: 'untrusted', sandbox: 'danger-full-access', execArgs: ['--sandbox', 'read-only'] });
     assert.deepEqual(opencodePermissionConfig(mode), { '*': 'ask', edit: 'ask', bash: 'ask' });
     assert.ok(opencodePermissionRuleset(mode).every(rule => rule.action === 'ask'));
@@ -559,9 +559,9 @@ test('permissionMode persists in session _meta and maps across Claude, Codex, Ag
   await request(`/api/sessions/${sClaude.id}/messages`, 'POST', { text: 'plan turn' });
   await tick();
   const claudeChild2 = children.at(-1);
-  assert.equal(claudeChild2, claudeChild1);
+  assert.notEqual(claudeChild2, claudeChild1);
   const pmIdx2 = claudeChild2.args.indexOf('--permission-mode');
-  assert.equal(claudeChild2.args[pmIdx2 + 1], 'default');
+  assert.equal(claudeChild2.args[pmIdx2 + 1], 'plan');
 
   // In plan mode, Claude control_request for Edit is denied by evaluatePolicy
   claudeChild2.receive({

@@ -1,9 +1,6 @@
 package vn.trungthanh.turboandroid
 
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,15 +10,12 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
-import androidx.compose.foundation.text.KeyboardActions
-import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -30,22 +24,28 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+
+/** Thông báo gắn với một chỗ trên trang (ngay dưới điều khiển vừa thao tác). */
+private data class AgentsInlineNotice(
+    val text: String,
+    val isError: Boolean,
+    val retry: (() -> Unit)? = null,
+)
+
+/** Vị trí đặt thông báo trong thẻ agent: dưới hàng model hoặc dưới hàng nút hành động. */
+private enum class AgentNoticeSlot { Model, Actions }
 
 @Composable
 fun AgentsScreen(
@@ -63,21 +63,63 @@ fun AgentsScreen(
     onOpenJob: (job: JobStatus, title: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var statusNotice by remember { mutableStateOf<String?>(null) }
-    var errorNotice by remember { mutableStateOf<String?>(null) }
+    val latestAgents by rememberUpdatedState(agents)
+    val latestDaemonSettings by rememberUpdatedState(daemonSettings)
+
     var busyAgentId by remember { mutableStateOf<String?>(null) }
     var pickerTargetAgentId by rememberSaveable { mutableStateOf<String?>(null) }
     var refreshingAgentModels by remember { mutableStateOf(false) }
 
+    // Thông báo của khối tự thu gọn (hiện ngay dưới khối đó).
+    var autoCompactNotice by remember { mutableStateOf<AgentsInlineNotice?>(null) }
+    // Thông báo của một thẻ agent (một thông báo tại một thời điểm; thao tác mới xoá thông báo cũ).
+    var cardNoticeAgentId by remember { mutableStateOf<String?>(null) }
+    var cardNoticeSlot by remember { mutableStateOf(AgentNoticeSlot.Actions) }
+    var cardNotice by remember { mutableStateOf<AgentsInlineNotice?>(null) }
+
+    // Lần tải đầu: chưa có dữ liệu thì hiện hàng "Đang tải", không hiện dữ liệu mặc định như thật.
+    var sawLoading by remember { mutableStateOf(false) }
+    var firstLoadSettled by remember { mutableStateOf(false) }
+
     LaunchedEffect(Unit) {
         onRefresh()
+    }
+    LaunchedEffect(loading) {
+        if (loading) {
+            sawLoading = true
+        } else {
+            // Chưa thấy cờ `loading` bật lần nào: chờ một nhịp rồi mới kết luận là không tải được.
+            if (!sawLoading) delay(1500)
+            firstLoadSettled = true
+        }
+    }
+
+    // Thông báo thành công tự ẩn sau 4 giây; lỗi giữ tới khi đóng hoặc thao tác tiếp.
+    LaunchedEffect(autoCompactNotice) {
+        val n = autoCompactNotice
+        if (n != null && !n.isError) {
+            delay(4000)
+            if (autoCompactNotice === n) autoCompactNotice = null
+        }
+    }
+    LaunchedEffect(cardNotice) {
+        val n = cardNotice
+        if (n != null && !n.isError) {
+            delay(4000)
+            if (cardNotice === n) cardNotice = null
+        }
+    }
+
+    fun showCardNotice(agentId: String, slot: AgentNoticeSlot, notice: AgentsInlineNotice?) {
+        cardNoticeAgentId = agentId
+        cardNoticeSlot = slot
+        cardNotice = notice
     }
 
     fun launchAgentJob(agent: AgentDetail, action: String) {
         if (busyAgentId != null) return
         busyAgentId = agent.id
-        errorNotice = null
-        statusNotice = null
+        showCardNotice(agent.id, AgentNoticeSlot.Actions, null)
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 when (action) {
@@ -95,7 +137,20 @@ fun AgentsScreen(
                 }
                 onOpenJob(job, title)
             }.onFailure { err ->
-                errorNotice = "Không khởi chạy được tác vụ (${agent.name}): ${err.message}"
+                val what = when (action) {
+                    "install" -> "cài đặt"
+                    "update" -> "cập nhật"
+                    else -> "đăng nhập"
+                }
+                showCardNotice(
+                    agent.id,
+                    AgentNoticeSlot.Actions,
+                    AgentsInlineNotice(
+                        text = "Không bắt đầu $what được: ${err.message ?: "lỗi kết nối"}",
+                        isError = true,
+                        retry = { launchAgentJob(agent, action) },
+                    ),
+                )
             }
         }
     }
@@ -104,11 +159,12 @@ fun AgentsScreen(
         val clean = newModel.trim()
         if (clean.isEmpty()) return
         val cleanEffort = newEffort.trim().lowercase()
-        val agentName = agents.firstOrNull { it.id.equals(agentId, ignoreCase = true) }?.name ?: agentId
-        errorNotice = null
-        // Cập nhật lạc quan
+        val previous = latestAgents.firstOrNull { it.id.equals(agentId, ignoreCase = true) }
+        val agentName = previous?.name ?: agentId
+        showCardNotice(agentId, AgentNoticeSlot.Model, null)
+        // Cập nhật lạc quan; lỗi thì trả lại model/mức suy nghĩ cũ của đúng agent này.
         onAgentsUpdated(
-            agents.map {
+            latestAgents.map {
                 if (it.id.equals(agentId, ignoreCase = true)) {
                     val mergedModels = if (clean in it.models) it.models else (listOf(clean) + it.models)
                     it.copy(
@@ -133,10 +189,37 @@ fun AgentsScreen(
             }
             res.onSuccess {
                 val effLabel = if (cleanEffort.isNotEmpty()) " · ${effortLabelVi(cleanEffort)}" else ""
-                statusNotice = "Đã đặt mặc định cho $agentName: $clean$effLabel"
+                showCardNotice(
+                    agentId,
+                    AgentNoticeSlot.Model,
+                    AgentsInlineNotice(text = "Đã đặt mặc định cho $agentName: $clean$effLabel", isError = false),
+                )
                 onRefresh()
             }.onFailure { err ->
-                errorNotice = "Lưu model thất bại: ${err.message}"
+                if (previous != null) {
+                    onAgentsUpdated(
+                        latestAgents.map {
+                            if (it.id.equals(agentId, ignoreCase = true)) {
+                                it.copy(
+                                    defaultModel = previous.defaultModel,
+                                    defaultEffort = previous.defaultEffort,
+                                    models = previous.models,
+                                )
+                            } else {
+                                it
+                            }
+                        },
+                    )
+                }
+                showCardNotice(
+                    agentId,
+                    AgentNoticeSlot.Model,
+                    AgentsInlineNotice(
+                        text = "Không lưu được model (${err.message ?: "lỗi kết nối"}). Đã trả lại lựa chọn cũ.",
+                        isError = true,
+                        retry = { saveDefaultModelAndEffort(agentId, clean, cleanEffort) },
+                    ),
+                )
             }
         }
     }
@@ -145,20 +228,22 @@ fun AgentsScreen(
         newGlobal: AutoCompactConfig? = null,
         newByAgent: Map<String, AutoCompactConfig?>? = null,
     ) {
+        val previous = latestDaemonSettings
         val mergedByAgent = if (newByAgent != null) {
-            val map = daemonSettings.autoCompactByAgent.toMutableMap()
+            val map = previous.autoCompactByAgent.toMutableMap()
             for ((k, v) in newByAgent) {
                 if (v == null) map.remove(k) else map[k] = v
             }
             map
         } else {
-            daemonSettings.autoCompactByAgent
+            previous.autoCompactByAgent
         }
-        val optimistic = daemonSettings.copy(
-            autoCompact = newGlobal ?: daemonSettings.autoCompact,
+        val optimistic = previous.copy(
+            autoCompact = newGlobal ?: previous.autoCompact,
             autoCompactByAgent = mergedByAgent,
         )
         onUpdateDaemonSettings?.invoke(optimistic)
+        autoCompactNotice = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.updateSettings(
@@ -170,9 +255,25 @@ fun AgentsScreen(
             }
             res.onSuccess { updated ->
                 onUpdateDaemonSettings?.invoke(updated)
-                statusNotice = "Đã lưu cấu hình tự động thu gọn ngữ cảnh"
+                autoCompactNotice = AgentsInlineNotice(text = "Đã lưu cài đặt Tự thu gọn ngữ cảnh", isError = false)
             }.onFailure { err ->
-                errorNotice = "Không lưu được cài đặt tự thu gọn: ${err.message}"
+                // Trả lại đúng phần vừa đổi (công tắc/thanh trượt bật lại vị trí cũ), giữ thay đổi khác.
+                val current = latestDaemonSettings
+                onUpdateDaemonSettings?.invoke(
+                    current.copy(
+                        autoCompact = if (newGlobal != null) previous.autoCompact else current.autoCompact,
+                        autoCompactByAgent = if (newByAgent != null) {
+                            previous.autoCompactByAgent
+                        } else {
+                            current.autoCompactByAgent
+                        },
+                    ),
+                )
+                autoCompactNotice = AgentsInlineNotice(
+                    text = "Không lưu được (${err.message ?: "lỗi kết nối"}). Đã trả lại lựa chọn cũ.",
+                    isError = true,
+                    retry = { patchAutoCompactSettings(newGlobal = newGlobal, newByAgent = newByAgent) },
+                )
             }
         }
     }
@@ -182,54 +283,19 @@ fun AgentsScreen(
             .fillMaxSize()
             .background(ObsidianBg),
     ) {
-        // Top Header Bar
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp)
-                .background(PanelBg)
-                .padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconTile(Ic.BOT, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Quản lý Agent (AI Providers)",
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Text(
-                    text = "Cài đặt CLI, đăng nhập tài khoản và cấu hình model mặc định",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable(enabled = !loading, onClick = onRefresh)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        ScreenTopBar(
+            title = "Agent",
+            modifier = Modifier.padding(horizontal = 12.dp),
+            actions = {
                 if (loading) {
-                    SpinningRing(color = ClaudeAmber, size = 14.dp)
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        SpinningRing(color = TextSecondary, size = 16.dp)
+                    }
                 } else {
-                    LineIcon(Ic.REFRESH, TextPrimary, size = 15.dp)
+                    AppIconButton(Ic.REFRESH, onClick = onRefresh, contentDescription = "Tải lại danh sách agent")
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Làm mới",
-                    color = TextPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
+            },
+        )
         HDivider()
 
         Column(
@@ -237,67 +303,89 @@ fun AgentsScreen(
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
         ) {
-            if (errorNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 820.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = DangerRed.copy(alpha = 0.12f),
-                            borderColor = DangerRed.copy(alpha = 0.45f),
-                        )
-                        .padding(14.dp),
-                ) {
-                    Text(text = errorNotice.orEmpty(), color = DangerRed, fontSize = 13.sp)
-                }
-            }
-            if (statusNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 820.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = StatusGreen.copy(alpha = 0.12f),
-                            borderColor = StatusGreen.copy(alpha = 0.4f),
-                        )
-                        .padding(14.dp),
-                ) {
-                    Text(text = statusNotice.orEmpty(), color = StatusGreen, fontSize = 13.sp)
-                }
-            }
-
-            // v6 Section 5: Auto-compact card in Settings hub > Agent
-            AutoCompactSettingsCard(
-                globalConfig = daemonSettings.autoCompact,
-                byAgentConfig = daemonSettings.autoCompactByAgent,
-                onUpdateGlobal = { cfg -> patchAutoCompactSettings(newGlobal = cfg) },
-                onUpdateByAgent = { map -> patchAutoCompactSettings(newByAgent = map) },
-                modifier = Modifier.widthIn(max = 820.dp),
-            )
-
-            val displayAgents = agents.ifEmpty { DaemonApi.defaultAgentDetails }
-            displayAgents.forEach { agent ->
-                AgentProviderCard(
-                    agent = agent,
-                    allAgents = displayAgents,
-                    isPreferredDefault = agent.id.equals(selectedDefaultAgentId, ignoreCase = true),
-                    isBusy = busyAgentId == agent.id,
-                    onInstall = { launchAgentJob(agent, "install") },
-                    onUpdate = { launchAgentJob(agent, "update") },
-                    onLogin = { launchAgentJob(agent, "login") },
-                    onSelectModelAndEffort = { model, effort ->
-                        saveDefaultModelAndEffort(agent.id, model, effort)
-                    },
-                    onOpenModelEffortPicker = {
-                        pickerTargetAgentId = agent.id
-                    },
-                    onSetPreferredAgent = { onSelectDefaultAgent(agent.id) },
-                    onStartSession = { onStartSessionWithAgent(agent.id, agent.defaultModel) },
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth(),
+            ) {
+                SectionHeader("Tự thu gọn ngữ cảnh")
+                Spacer(Modifier.height(8.dp))
+                AutoCompactSettingsCard(
+                    globalConfig = daemonSettings.autoCompact,
+                    byAgentConfig = daemonSettings.autoCompactByAgent,
+                    onUpdateGlobal = { cfg -> patchAutoCompactSettings(newGlobal = cfg) },
+                    onUpdateByAgent = { map -> patchAutoCompactSettings(newByAgent = map) },
                 )
+                autoCompactNotice?.let { n ->
+                    Spacer(Modifier.height(8.dp))
+                    AgentsNoticeView(notice = n, onDismiss = { autoCompactNotice = null })
+                }
+
+                Spacer(Modifier.height(24.dp))
+                SectionHeader("Agent")
+                Spacer(Modifier.height(8.dp))
+
+                when {
+                    agents.isNotEmpty() -> {
+                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                            agents.forEach { agent ->
+                                val noticeHere = if (cardNoticeAgentId.equals(agent.id, ignoreCase = true)) {
+                                    cardNotice
+                                } else {
+                                    null
+                                }
+                                AgentProviderCard(
+                                    agent = agent,
+                                    allAgents = agents,
+                                    isPreferredDefault = agent.id.equals(selectedDefaultAgentId, ignoreCase = true),
+                                    isBusy = busyAgentId == agent.id,
+                                    anyBusy = busyAgentId != null,
+                                    modelNotice = noticeHere.takeIf { cardNoticeSlot == AgentNoticeSlot.Model },
+                                    actionsNotice = noticeHere.takeIf { cardNoticeSlot == AgentNoticeSlot.Actions },
+                                    onDismissNotice = { cardNotice = null },
+                                    onInstall = { launchAgentJob(agent, "install") },
+                                    onUpdate = { launchAgentJob(agent, "update") },
+                                    onLogin = { launchAgentJob(agent, "login") },
+                                    onOpenModelEffortPicker = {
+                                        pickerTargetAgentId = agent.id
+                                    },
+                                    onSetPreferredAgent = { onSelectDefaultAgent(agent.id) },
+                                    onStartSession = { onStartSessionWithAgent(agent.id, agent.defaultModel) },
+                                )
+                            }
+                        }
+                    }
+                    loading || !firstLoadSettled -> {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(min = 48.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            SpinningRing(color = TextSecondary, size = 16.dp)
+                            Spacer(Modifier.width(12.dp))
+                            Text(
+                                text = "Đang tải agent…",
+                                color = TextSecondary,
+                                fontSize = TextSize.body,
+                            )
+                        }
+                    }
+                    else -> {
+                        EmptyState(
+                            title = "Không tải được danh sách agent",
+                            hint = "Kiểm tra kết nối tới daemon rồi thử lại.",
+                            icon = Ic.ALERT,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 16.dp),
+                            action = {
+                                AppButton(label = "Thử lại", onClick = onRefresh, kind = ButtonKind.Tonal)
+                            },
+                        )
+                    }
+                }
             }
         }
     }
@@ -316,10 +404,20 @@ fun AgentsScreen(
             onRefreshAgentModels = { agId ->
                 refreshingAgentModels = true
                 scope.launch {
-                    withContext(Dispatchers.IO) {
+                    val res = withContext(Dispatchers.IO) {
                         DaemonApi.refreshAgentModels(daemonUrl, daemonToken, agId)
                     }
                     refreshingAgentModels = false
+                    res.onFailure { err ->
+                        showCardNotice(
+                            agId,
+                            AgentNoticeSlot.Model,
+                            AgentsInlineNotice(
+                                text = "Không làm mới được danh sách model: ${err.message ?: "lỗi kết nối"}",
+                                isError = true,
+                            ),
+                        )
+                    }
                     onRefresh()
                 }
             },
@@ -335,474 +433,231 @@ fun AgentsScreen(
 }
 
 @Composable
+private fun AgentsNoticeView(notice: AgentsInlineNotice, onDismiss: () -> Unit) {
+    val retry = notice.retry
+    InlineNotice(
+        text = notice.text,
+        kind = if (notice.isError) NoticeKind.Error else NoticeKind.Success,
+        onDismiss = if (notice.isError) onDismiss else null,
+        onRetry = if (notice.isError) retry else null,
+    )
+}
+
+/** Gói npm để cài agent; agent không cài qua npm thì không hiện dòng này. */
+private fun agentNpmPackage(agentId: String): String? = when (agentId.lowercase()) {
+    "claude" -> "@anthropic-ai/claude-code"
+    "codex" -> "@openai/codex"
+    "opencode" -> "opencode-ai"
+    else -> null
+}
+
+@Composable
 private fun AgentProviderCard(
     agent: AgentDetail,
     allAgents: List<AgentDetail>,
     isPreferredDefault: Boolean,
     isBusy: Boolean,
+    anyBusy: Boolean,
+    modelNotice: AgentsInlineNotice?,
+    actionsNotice: AgentsInlineNotice?,
+    onDismissNotice: () -> Unit,
     onInstall: () -> Unit,
     onUpdate: () -> Unit,
     onLogin: () -> Unit,
-    onSelectModelAndEffort: (model: String, effort: String) -> Unit,
     onOpenModelEffortPicker: () -> Unit,
     onSetPreferredAgent: () -> Unit,
     onStartSession: () -> Unit,
 ) {
     val vis = agentVisualFor(agent.id)
-    var customModelInput by rememberSaveable(agent.id, agent.defaultModel) {
-        mutableStateOf(agent.defaultModel)
-    }
-    val npmPkg = when (agent.id) {
-        "claude" -> "@anthropic-ai/claude-code"
-        "codex" -> "@openai/codex"
-        "agy" -> "agy update"
-        "opencode" -> "opencode-ai"
-        else -> agent.id
-    }
+    val npmPkg = agentNpmPackage(agent.id)
+    var menuOpen by remember { mutableStateOf(false) }
 
-    val (authLabel, authColor) = when (agent.authKind) {
-        "subscription" -> "Gói đăng ký (Subscription)" to StatusGreen
-        "free" -> "Miễn phí (Free Zen)" to GeminiBlue
-        else -> "Chưa xác thực" to TextMuted
+    val planLabel = when (agent.authKind) {
+        "subscription" -> "Gói đăng ký"
+        "free" -> "Miễn phí"
+        else -> ""
     }
 
     val (loginLabel, loginColor) = when {
-        !agent.installed -> "Chưa cài CLI" to TextMuted
+        !agent.installed -> "Chưa cài" to TextMuted
         agent.loggedIn -> "Đã đăng nhập" to StatusGreen
-        agent.authKind == "free" -> "Sẵn sàng (Free)" to StatusGreen
+        agent.authKind == "free" -> "Sẵn sàng" to StatusGreen
         else -> "Chưa đăng nhập" to StatusAmber
     }
+    // Nút "Đăng nhập" chỉ đứng ngoài khi thật sự cần; các trường hợp khác nằm trong menu ⋮.
+    val needsLogin = agent.installed && !agent.loggedIn && agent.authKind != "free"
 
     Column(
         modifier = Modifier
-            .widthIn(max = 820.dp)
             .fillMaxWidth()
-            .surfaceCard(
-                radius = CardRadius,
-                bg = CardSurface,
-                borderColor = if (isPreferredDefault) vis.tint.copy(alpha = 0.55f) else Hairline,
-            )
-            .padding(18.dp),
+            .surfaceCard()
+            .padding(16.dp),
     ) {
-        // Header row
+        // Dòng đầu: chấm màu agent, tên, phiên bản, trạng thái
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(
-                d = Ic.BOT,
-                color = vis.tint,
-                boxSize = 42.dp,
-                radius = 12.dp,
-                iconSize = 21.dp,
-            )
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = agent.name,
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (agent.version.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(CodeSurface)
-                                .border(1.dp, Hairline, RoundedCornerShape(6.dp))
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = "v${agent.version}",
-                                color = TextSecondary,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                    }
-                    if (isPreferredDefault) {
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(vis.tint.copy(alpha = 0.16f))
-                                .padding(horizontal = 7.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = "Agent mặc định",
-                                color = vis.tint,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
-                Spacer(Modifier.height(2.dp))
-                Text(
-                    text = "npm: $npmPkg · ID: ${agent.id}",
-                    color = TextMuted,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-
-            // Status pills
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                Box(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(authColor.copy(alpha = 0.14f))
-                        .border(1.dp, authColor.copy(alpha = 0.35f), CircleShape)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = authLabel,
-                        color = authColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(loginColor.copy(alpha = 0.14f))
-                        .border(1.dp, loginColor.copy(alpha = 0.35f), CircleShape)
-                        .padding(horizontal = 10.dp, vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    StatusDot(loginColor, size = 6.dp)
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = loginLabel,
-                        color = loginColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-        HDivider()
-        Spacer(Modifier.height(12.dp))
-
-        // Default model & thinking effort picker (v6 Section 4)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "MODEL & MỨC SUY NGHĨ MẶC ĐỊNH",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp,
+            StatusDot(vis.tint, size = 8.dp)
+            Spacer(Modifier.width(10.dp))
+            Row(
                 modifier = Modifier.weight(1f),
-            )
-            Row(
-                modifier = Modifier
-                    .height(34.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = vis.tint.copy(alpha = 0.16f),
-                        borderColor = vis.tint.copy(alpha = 0.55f),
-                    )
-                    .clickable(onClick = onOpenModelEffortPicker)
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(vis.tint, size = 6.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = formatAgentModelEffortChipText(
-                        agentId = agent.id,
-                        modelId = agent.defaultModel,
-                        effort = agent.defaultEffort,
-                        agentDetails = allAgents,
-                    ),
-                    color = vis.tint,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-                Spacer(Modifier.width(6.dp))
-                LineIcon(Ic.CHEVRON_DOWN, vis.tint, size = 13.dp)
-            }
-        }
-        Spacer(Modifier.height(8.dp))
-
-        if (agent.models.isNotEmpty()) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                agent.models.forEach { modelName ->
-                    val isSelected = modelName == agent.defaultModel
-                    val opt = agent.modelOptions.firstOrNull { it.id == modelName }
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(if (isSelected) vis.tint.copy(alpha = 0.18f) else CodeSurface)
-                            .border(
-                                1.dp,
-                                if (isSelected) vis.tint.copy(alpha = 0.6f) else Hairline,
-                                RoundedCornerShape(8.dp),
-                            )
-                            .clickable {
-                                customModelInput = modelName
-                                val nextEffort = opt?.defaultEffort?.ifEmpty { agent.defaultEffort } ?: agent.defaultEffort
-                                onSelectModelAndEffort(modelName, nextEffort)
-                            }
-                            .padding(horizontal = 10.dp, vertical = 6.dp),
-                    ) {
-                        Text(
-                            text = opt?.label ?: modelName,
-                            color = if (isSelected) vis.tint else TextSecondary,
-                            fontSize = 12.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-
-        // Segmented effort row for the current default model if it supports efforts
-        val currentDefaultOption = agent.modelOptions.firstOrNull { it.id == agent.defaultModel }
-        val defaultSupportedEfforts = currentDefaultOption?.efforts.orEmpty()
-        if (defaultSupportedEfforts.isNotEmpty()) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
-                    text = "Mức suy nghĩ:",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    text = agent.name,
+                    color = TextPrimary,
+                    fontSize = TextSize.body,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
                 )
-                val ordered = CanonicalEffortOrder.filter { it in defaultSupportedEfforts } +
-                    defaultSupportedEfforts.filterNot { it in CanonicalEffortOrder }
-                ordered.forEach { eff ->
-                    val active = agent.defaultEffort.equals(eff, ignoreCase = true)
-                    Box(
-                        modifier = Modifier
-                            .height(32.dp)
-                            .surfaceCard(
-                                radius = 8.dp,
-                                bg = if (active) vis.tint.copy(alpha = 0.18f) else CodeSurface,
-                                borderColor = if (active) vis.tint.copy(alpha = 0.6f) else Hairline,
-                            )
-                            .clickable {
-                                onSelectModelAndEffort(agent.defaultModel, eff)
-                            }
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = effortLabelVi(eff),
-                            color = if (active) vis.tint else TextSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-            Spacer(Modifier.height(8.dp))
-        }
-
-        // Custom model field + Save button
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(38.dp)
-                    .surfaceCard(radius = 9.dp, bg = CodeSurface)
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (customModelInput.isEmpty()) {
+                if (agent.version.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "Nhập model mặc định…",
+                        text = "v${agent.version}",
                         color = TextMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontSize = TextSize.caption,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                        softWrap = false,
                     )
                 }
-                BasicTextField(
-                    value = customModelInput,
-                    onValueChange = { customModelInput = it },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(vis.tint),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                    keyboardActions = KeyboardActions(
-                        onDone = {
-                            if (customModelInput.trim().isNotEmpty()) {
-                                onSelectModelAndEffort(customModelInput.trim(), agent.defaultEffort)
-                            }
-                        },
-                    ),
-                    modifier = Modifier.fillMaxWidth(),
-                )
             }
             Spacer(Modifier.width(8.dp))
-            val modelChanged = customModelInput.trim().isNotEmpty() && customModelInput.trim() != agent.defaultModel
-            Box(
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (modelChanged) vis.tint else ElevatedSurface)
-                    .border(1.dp, if (modelChanged) vis.tint else Hairline, RoundedCornerShape(9.dp))
-                    .clickable(enabled = customModelInput.trim().isNotEmpty()) {
-                        onSelectModelAndEffort(customModelInput.trim(), agent.defaultEffort)
-                    }
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Lưu model",
-                    color = if (modelChanged) Color(0xFF0B0C0E) else TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-
-        Spacer(Modifier.height(14.dp))
-
-        // Action Buttons: Cài / Cập nhật / Đăng nhập / Đặt mặc định / Mở phiên
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (!agent.installed) {
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ClaudeAmber)
-                        .clickable(enabled = !isBusy, onClick = onInstall)
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (isBusy) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 14.dp)
-                    } else {
-                        LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 15.dp, stroke = 2.1.dp)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Cài đặt",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            } else {
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                        .clickable(enabled = !isBusy, onClick = onUpdate)
-                        .padding(horizontal = 13.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (isBusy) {
-                        SpinningRing(color = ClaudeAmber, size = 14.dp)
-                    } else {
-                        LineIcon(Ic.REFRESH, TextPrimary, size = 14.dp)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Cập nhật",
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-
-            // Nút Đăng nhập (mở Job Sheet với URL + mã + ô dán mã stdin)
             Row(
-                modifier = Modifier
-                    .height(38.dp)
-                    .surfaceCard(
-                        radius = 10.dp,
-                        bg = if (!agent.loggedIn && agent.installed) vis.tint.copy(alpha = 0.18f) else ElevatedSurface,
-                        borderColor = if (!agent.loggedIn && agent.installed) vis.tint.copy(alpha = 0.55f) else Hairline,
-                    )
-                    .clickable(enabled = !isBusy, onClick = onLogin)
-                    .padding(horizontal = 13.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LineIcon(
-                    d = Ic.KEY,
-                    color = if (!agent.loggedIn && agent.installed) vis.tint else TextPrimary,
-                    size = 15.dp,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (agent.loggedIn) "Đăng nhập lại" else "Đăng nhập",
-                    color = if (!agent.loggedIn && agent.installed) vis.tint else TextPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
+                if (isPreferredDefault) Badge("Mặc định")
+                if (planLabel.isNotEmpty()) Badge(planLabel)
+                Badge(loginLabel, color = loginColor)
             }
+        }
+        if (npmPkg != null) {
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "npm: $npmPkg",
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                fontFamily = MonoFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.padding(start = 18.dp),
+            )
+        }
 
-            if (!isPreferredDefault && agent.installed) {
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                        .clickable(onClick = onSetPreferredAgent)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Chọn làm mặc định",
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium,
+        Spacer(Modifier.height(12.dp))
+        HDivider()
+        Spacer(Modifier.height(6.dp))
+
+        // Model và mức suy nghĩ mặc định: một nút chọn duy nhất. Bảng chọn đã có mức suy nghĩ,
+        // làm mới danh sách và ô gõ ID model tuỳ chỉnh (gõ vào ô tìm kiếm).
+        SettingRow(title = "Model mặc định") {
+            PickerButton(
+                label = formatAgentModelEffortChipText(
+                    agentId = agent.id,
+                    modelId = agent.defaultModel,
+                    effort = agent.defaultEffort,
+                    agentDetails = allAgents,
+                ).removePrefix("${vis.shortBadge} · "),
+                onClick = onOpenModelEffortPicker,
+                maxWidth = 240.dp,
+            )
+        }
+        if (modelNotice != null) {
+            Spacer(Modifier.height(4.dp))
+            AgentsNoticeView(notice = modelNotice, onDismiss = onDismissNotice)
+        }
+
+        Spacer(Modifier.height(12.dp))
+
+        // Hành động: một nút chính + nút phụ cần thiết; việc ít dùng nằm trong menu ⋮
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Row(
+                modifier = Modifier
+                    .weight(1f)
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                if (agent.installed) {
+                    AppButton(
+                        label = "Mở phiên mới",
+                        onClick = onStartSession,
+                        kind = ButtonKind.Tonal,
+                    )
+                } else {
+                    AppButton(
+                        label = "Cài đặt",
+                        onClick = onInstall,
+                        kind = ButtonKind.Primary,
+                        loading = isBusy,
+                        enabled = !anyBusy || isBusy,
+                    )
+                }
+
+                if (needsLogin) {
+                    AppButton(
+                        label = "Đăng nhập",
+                        onClick = onLogin,
+                        kind = ButtonKind.Tonal,
+                        enabled = !anyBusy,
+                    )
+                }
+
+                if (!isPreferredDefault && agent.installed) {
+                    AppButton(
+                        label = "Chọn làm mặc định",
+                        onClick = onSetPreferredAgent,
+                        kind = ButtonKind.Ghost,
                     )
                 }
             }
 
             if (agent.installed) {
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(vis.tint)
-                        .clickable(onClick = onStartSession)
-                        .padding(horizontal = 14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.CHAT, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Mở phiên mới",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
+                Spacer(Modifier.width(8.dp))
+                if (isBusy) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        SpinningRing(color = TextSecondary, size = 16.dp)
+                    }
+                } else {
+                    Box {
+                        AppIconButton(
+                            Ic.MORE_VERT,
+                            onClick = { menuOpen = true },
+                            enabled = !anyBusy,
+                            contentDescription = "Thêm thao tác cho ${agent.name}",
+                        )
+                        AppMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+                            MenuRow(
+                                label = "Cập nhật",
+                                onClick = {
+                                    menuOpen = false
+                                    onUpdate()
+                                },
+                            )
+                            if (!needsLogin) {
+                                MenuRow(
+                                    label = if (agent.loggedIn) "Đăng nhập lại" else "Đăng nhập",
+                                    onClick = {
+                                        menuOpen = false
+                                        onLogin()
+                                    },
+                                )
+                            }
+                        }
+                    }
                 }
             }
+        }
+        if (actionsNotice != null) {
+            Spacer(Modifier.height(8.dp))
+            AgentsNoticeView(notice = actionsNotice, onDismiss = onDismissNotice)
         }
     }
 }

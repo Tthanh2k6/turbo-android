@@ -5,6 +5,7 @@ import path from 'node:path';
 import readline from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { TOOL_DEFINITIONS } from '../daemon/android-tools.mjs';
+import { BROWSER_TOOL_DEFINITIONS } from '../daemon/browser-tools.mjs';
 
 export { TOOL_DEFINITIONS };
 
@@ -155,12 +156,20 @@ export async function handleMcpJsonRpc(msg, options = {}) {
     }
 
     case 'tools/list': {
+      // Browser tools are listed only while the user has them switched on.
+      let tools = TOOL_DEFINITIONS;
+      try {
+        const reply = await callTool('__tools', {}, { timeoutMs: 5000 });
+        if (!reply?.isError && JSON.parse(reply.content[0].text).browser === true) {
+          tools = [...TOOL_DEFINITIONS, ...BROWSER_TOOL_DEFINITIONS];
+        }
+      } catch {
+        // Daemon unreachable or older: Android tools only.
+      }
       return {
         jsonrpc: '2.0',
         id,
-        result: {
-          tools: TOOL_DEFINITIONS
-        }
+        result: { tools }
       };
     }
 

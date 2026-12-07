@@ -7,9 +7,10 @@ import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -27,35 +28,36 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -69,6 +71,34 @@ data class ParsedDiffLine(
     val kind: String, // "meta" | "hunk" | "add" | "del" | "ctx"
     val oldLineNum: Int?,
     val newLineNum: Int?,
+)
+
+/** Nháp commit dài hơn mức này chỉ ghi phần đầu vào Bundle; bản đủ giữ trong bộ nhớ tiến trình. */
+private const val COMMIT_MESSAGE_SAVE_LIMIT = 8_000
+
+/**
+ * Nháp commit vượt `COMMIT_MESSAGE_SAVE_LIMIT`: bản đủ sống qua đổi màn và xoay máy (không sống
+ * qua khi hệ thống giết tiến trình; lúc đó còn phần đầu đã ghi). Khoá là thư mục dự án.
+ */
+private object GitCommitDraftOverflow {
+    val byProject = HashMap<String, String>()
+}
+
+private fun commitMessageSaver(projectKey: String): Saver<MutableState<String>, String> = Saver(
+    save = { state ->
+        val text = state.value
+        if (text.length > COMMIT_MESSAGE_SAVE_LIMIT) {
+            GitCommitDraftOverflow.byProject[projectKey] = text
+            text.take(COMMIT_MESSAGE_SAVE_LIMIT)
+        } else {
+            GitCommitDraftOverflow.byProject.remove(projectKey)
+            text
+        }
+    },
+    restore = { saved ->
+        val full = GitCommitDraftOverflow.byProject.remove(projectKey)?.takeIf { it.startsWith(saved) }
+        mutableStateOf(full ?: saved)
+    },
 )
 
 @Composable
@@ -94,26 +124,16 @@ fun GitScreen(
 
     var subTab by rememberSaveable { mutableStateOf("changes") } // "changes" | "log" | "branches" | "prs"
     var prRefreshCounter by remember { mutableStateOf(0) }
-    var gitStatus by remember {
-        mutableStateOf(
-            GitStatusResponse(
-                branch = "main",
-                upstream = "",
-                ahead = 0,
-                behind = 0,
-                staged = emptyList(),
-                unstaged = emptyList(),
-                untracked = emptyList(),
-                conflicts = emptyList(),
-                isRepo = true,
-            ),
-        )
-    }
+    // null = chưa đọc được trạng thái (đang tải hoặc lỗi); không bao giờ hiện dữ liệu giả
+    var gitStatus by remember { mutableStateOf<GitStatusResponse?>(null) }
+    var statusFailed by remember { mutableStateOf(false) }
     var loadingStatus by remember { mutableStateOf(false) }
     var busyGitAction by remember { mutableStateOf(false) }
     var generatingCommitMsg by remember { mutableStateOf(false) }
 
-    var commitMessage by rememberSaveable { mutableStateOf("") }
+    // Nháp commit: rememberSaveable + SaveableStateHolder của MainActivity giữ chữ khi đổi màn.
+    // Bundle chỉ nhận tối đa COMMIT_MESSAGE_SAVE_LIMIT ký tự, phần dài hơn giữ trong bộ nhớ.
+    var commitMessage by rememberSaveable(saver = commitMessageSaver(projectRoot)) { mutableStateOf("") }
 
     // Diff viewer state
     var selectedDiffTitle by rememberSaveable { mutableStateOf("") }
@@ -126,14 +146,19 @@ fun GitScreen(
     // Log & Branches state
     var commitLog by remember { mutableStateOf<List<GitCommitEntry>>(emptyList()) }
     var loadingLog by remember { mutableStateOf(false) }
+    var logError by remember { mutableStateOf<String?>(null) }
     var branchesResp by remember {
         mutableStateOf(GitBranchesResponse(current = "", branches = emptyList()))
     }
     var loadingBranches by remember { mutableStateOf(false) }
+    var branchesError by remember { mutableStateOf<String?>(null) }
 
     // UI dialogs & notices
-    var statusNotice by remember { mutableStateOf<String?>(null) }
+    val statusNoticeState = remember { TimedNotice() }
+    var statusNotice by statusNoticeState
     var errorNotice by remember { mutableStateOf<String?>(null) }
+    // Việc làm lại được của lỗi đang hiện (null: không có nút "Thử lại")
+    var errorRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showSyncMenu by rememberSaveable { mutableStateOf(false) }
     var showCreateBranchDialog by rememberSaveable { mutableStateOf(false) }
     var showProjectSwitcher by rememberSaveable { mutableStateOf(false) }
@@ -142,6 +167,19 @@ fun GitScreen(
     var showLeftOnCompact by rememberSaveable { mutableStateOf(true) }
 
     val collapsedSections = remember { mutableStateMapOf<String, Boolean>() }
+
+    // Thông báo thành công tự tắt sau 4s để không đọng lại thành tin cũ (khoá theo lần gán, không theo chữ)
+    LaunchedEffect(statusNoticeState.nonce) {
+        if (statusNotice != null) {
+            delay(4_000L)
+            statusNotice = null
+        }
+    }
+
+    fun showError(message: String, retry: (() -> Unit)? = null) {
+        errorNotice = message
+        errorRetry = retry
+    }
 
     fun loadFileDiff(filePath: String, staged: Boolean) {
         selectedCommitEntry = null
@@ -159,7 +197,7 @@ fun GitScreen(
                 diffText = text
             }.onFailure { err ->
                 diffText = ""
-                errorNotice = "Không tải được diff cho $filePath: ${err.message}"
+                showError("Không tải được diff cho $filePath: ${err.message}") { loadFileDiff(filePath, staged) }
             }
         }
     }
@@ -179,7 +217,7 @@ fun GitScreen(
                 diffText = text
             }.onFailure { err ->
                 diffText = ""
-                errorNotice = "Không tải được chi tiết commit ${commit.shortHash}: ${err.message}"
+                showError("Không tải được chi tiết commit ${commit.shortHash}: ${err.message}") { loadCommitDiff(commit) }
             }
         }
     }
@@ -194,6 +232,7 @@ fun GitScreen(
             loadingStatus = false
             res.onSuccess { st ->
                 gitStatus = st
+                statusFailed = false
                 if (autoSelectFirstDiff && selectedDiffFilePath == null && selectedCommitEntry == null) {
                     val firstStaged = st.staged.firstOrNull()
                     val firstUnstaged = st.unstaged.firstOrNull() ?: st.conflicts.firstOrNull()
@@ -204,8 +243,9 @@ fun GitScreen(
                     }
                 }
             }.onFailure { err ->
-                gitStatus = gitStatus.copy(isRepo = false)
-                errorNotice = "Thư mục \"$activeRepoPath\" chưa phải kho Git hoặc lỗi: ${err.message}"
+                // Giữ dữ liệu cũ nếu đã có (lỗi tạm thời); chưa có thì khung trái hiện lỗi + Thử lại
+                statusFailed = true
+                showError("Thư mục \"$activeRepoPath\" chưa phải kho Git hoặc lỗi: ${err.message}") { loadGitStatus(autoSelectFirstDiff) }
             }
         }
     }
@@ -219,11 +259,13 @@ fun GitScreen(
             loadingLog = false
             res.onSuccess { list ->
                 commitLog = list
+                logError = null
                 if (selectedCommitEntry == null && subTab == "log" && list.isNotEmpty()) {
                     loadCommitDiff(list.first())
                 }
             }.onFailure { err ->
-                errorNotice = "Không tải được lịch sử commit: ${err.message}"
+                // Lỗi hiện ngay trong khung Lịch sử (kèm Thử lại), không lẫn với "chưa có commit"
+                logError = err.message ?: "lỗi không rõ"
             }
         }
     }
@@ -237,8 +279,9 @@ fun GitScreen(
             loadingBranches = false
             res.onSuccess { br ->
                 branchesResp = br
+                branchesError = null
             }.onFailure { err ->
-                errorNotice = "Không tải được danh sách nhánh: ${err.message}"
+                branchesError = err.message ?: "lỗi không rõ"
             }
         }
     }
@@ -261,6 +304,11 @@ fun GitScreen(
             list.any { it.path == projectRoot } -> projectRoot
             list.isNotEmpty() -> list.first().path
             else -> projectRoot
+        }
+        if (bestRepo != activeRepoPath) {
+            // Kho khác: bỏ trạng thái của kho cũ, hiện "đang tải" thay vì số liệu không còn đúng
+            gitStatus = null
+            statusFailed = false
         }
         activeRepoPath = bestRepo
         selectedDiffFilePath = null
@@ -287,7 +335,7 @@ fun GitScreen(
                     loadFileDiff(selectedDiffFilePath!!, staged = true)
                 }
             }.onFailure { err ->
-                errorNotice = "Stage thất bại: ${err.message}"
+                showError("Stage thất bại: ${err.message}") { performStage(paths) }
             }
         }
     }
@@ -308,7 +356,7 @@ fun GitScreen(
                     loadFileDiff(selectedDiffFilePath!!, staged = false)
                 }
             }.onFailure { err ->
-                errorNotice = "Unstage thất bại: ${err.message}"
+                showError("Bỏ stage thất bại: ${err.message}") { performUnstage(paths) }
             }
         }
     }
@@ -324,14 +372,14 @@ fun GitScreen(
             }
             busyGitAction = false
             res.onSuccess {
-                statusNotice = "Đã hoàn tác thay đổi ${paths.size} tệp"
+                statusNotice = "Đã bỏ thay đổi ${paths.size} tệp"
                 if (selectedDiffFilePath in paths) {
                     selectedDiffFilePath = null
                     diffText = ""
                 }
                 loadGitStatus(autoSelectFirstDiff = true)
             }.onFailure { err ->
-                errorNotice = "Hoàn tác thất bại: ${err.message}"
+                showError("Bỏ thay đổi thất bại: ${err.message}")
             }
         }
     }
@@ -348,13 +396,13 @@ fun GitScreen(
             busyGitAction = false
             res.onSuccess {
                 commitMessage = ""
-                statusNotice = "Đã commit thành công: ${msg.lines().first().take(48)}"
+                statusNotice = "Đã commit: ${msg.lines().first().take(48)}"
                 selectedDiffFilePath = null
                 diffText = ""
                 loadGitStatus()
                 loadGitLog()
             }.onFailure { err ->
-                errorNotice = "Commit thất bại: ${err.message}"
+                showError("Commit thất bại: ${err.message}") { performCommit() }
             }
         }
     }
@@ -375,7 +423,7 @@ fun GitScreen(
                 loadGitBranches()
                 loadGitLog()
             }.onFailure { err ->
-                errorNotice = "Checkout nhánh \"$clean\" thất bại: ${err.message}"
+                showError("Checkout nhánh \"$clean\" thất bại: ${err.message}") { performCheckout(clean, createNew) }
             }
         }
     }
@@ -407,7 +455,7 @@ fun GitScreen(
                     refreshAllGitData()
                 }
             }.onFailure { err ->
-                errorNotice = "Git $action thất bại: ${err.message}"
+                showError("Git $action thất bại: ${err.message}") { runRemoteSync(action) }
             }
         }
     }
@@ -415,17 +463,30 @@ fun GitScreen(
     // "Viết message bằng agent": gửi staged diff cho agent mặc định trong một phiên ẩn rồi điền vào ô commit
     fun generateCommitMessageWithAgent() {
         if (generatingCommitMsg) return
-        val targetFiles = gitStatus.staged.ifEmpty { gitStatus.unstaged }
+        val st = gitStatus ?: return
+        val targetFiles = st.staged.ifEmpty { st.unstaged }
         if (targetFiles.isEmpty()) {
-            errorNotice = "Chưa có thay đổi nào để tạo nội dung commit"
+            showError("Chưa có thay đổi nào để tạo nội dung commit")
             return
         }
         generatingCommitMsg = true
         errorNotice = null
-        statusNotice = "Đang nhờ ${agentVisualFor(selectedAgentId).displayName} soạn commit message…"
+        statusNotice = null
+        // Nội dung lúc bắt đầu: nếu người dùng gõ thêm trong lúc chờ thì không ghi đè
+        val draftAtStart = commitMessage
+
+        fun applySuggestion(text: String, notice: String) {
+            generatingCommitMsg = false
+            if (commitMessage != draftAtStart) {
+                statusNotice = "Giữ nội dung bạn đã gõ, không điền gợi ý"
+            } else {
+                commitMessage = text
+                statusNotice = notice
+            }
+        }
 
         scope.launch {
-            val isStaged = gitStatus.staged.isNotEmpty()
+            val isStaged = st.staged.isNotEmpty()
             val rawDiff = withContext(Dispatchers.IO) {
                 DaemonApi.fetchGitDiff(daemonUrl, daemonToken, repo = activeRepoPath, path = "", staged = isStaged)
                     .getOrNull().orEmpty()
@@ -443,9 +504,7 @@ fun GitScreen(
             }
 
             if (createdId == null) {
-                commitMessage = fallbackMsg
-                generatingCommitMsg = false
-                statusNotice = "Đã điền gợi ý commit từ danh sách tệp thay đổi"
+                applySuggestion(fallbackMsg, "Không mở được phiên agent, đã điền gợi ý từ danh sách tệp")
                 return@launch
             }
 
@@ -513,10 +572,19 @@ fun GitScreen(
                 ?.trim('"', '\'', '`', ' ')
                 .orEmpty()
 
-            commitMessage = reply.ifEmpty { fallbackMsg }
-            generatingCommitMsg = false
-            statusNotice = "Đã tạo gợi ý commit message"
+            if (reply.isEmpty()) {
+                applySuggestion(fallbackMsg, "Agent không trả lời, đã điền gợi ý từ danh sách tệp")
+            } else {
+                applySuggestion(reply, "Đã điền nội dung commit do agent viết")
+            }
         }
+    }
+
+    fun selectSubTab(tab: String) {
+        subTab = tab
+        showLeftOnCompact = true
+        if (tab == "log" && commitLog.isEmpty()) loadGitLog()
+        if (tab == "branches" && branchesResp.branches.isEmpty()) loadGitBranches()
     }
 
     BoxWithConstraints(
@@ -530,13 +598,15 @@ fun GitScreen(
         Column(Modifier.fillMaxSize()) {
             // Top bar Git
             GitTopBar(
+                projectRoot = projectRoot,
                 activeRepoPath = activeRepoPath,
                 discoveredRepos = discoveredRepos,
                 gitStatus = gitStatus,
-                subTab = subTab,
-                showLeftPane = effectiveShowLeft,
                 busy = busyGitAction || loadingStatus,
-                statusNotice = statusNotice,
+                syncBarOpen = showSyncMenu,
+                localBranches = branchesResp.branches.filter { !it.isRemote },
+                onCheckoutBranch = { name -> performCheckout(name, createNew = false) },
+                leftPaneVisible = effectiveShowLeft,
                 onToggleLeftPane = {
                     if (isWide && onToggleSidePanel != null) {
                         onToggleSidePanel()
@@ -553,15 +623,14 @@ fun GitScreen(
                 },
                 onClickProjectOrRepo = { showProjectSwitcher = true },
                 onSelectRepoPath = { repoPath ->
+                    if (repoPath != activeRepoPath) {
+                        gitStatus = null
+                        statusFailed = false
+                    }
                     activeRepoPath = repoPath
                     refreshAllGitData()
                 },
-                onSelectSubTab = { tab ->
-                    subTab = tab
-                    showLeftOnCompact = true
-                    if (tab == "log" && commitLog.isEmpty()) loadGitLog()
-                    if (tab == "branches" && branchesResp.branches.isEmpty()) loadGitBranches()
-                },
+                onOpenBranchesTab = { selectSubTab("branches") },
                 onOpenSyncMenu = { showSyncMenu = !showSyncMenu },
                 onRefresh = { refreshAllGitData() },
                 onOpenCommandPalette = onOpenCommandPalette,
@@ -570,58 +639,34 @@ fun GitScreen(
 
             // Thanh đồng bộ Fetch / Pull / Push mở rộng khi bấm Đồng bộ
             if (showSyncMenu) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(ElevatedSurface)
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Text(
-                        text = buildString {
-                            append("Nhánh: ${gitStatus.branch}")
-                            if (gitStatus.upstream.isNotEmpty()) append(" → ${gitStatus.upstream}")
-                            append(" (↑${gitStatus.ahead} ↓${gitStatus.behind})")
-                        },
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
-                        modifier = Modifier.weight(1f),
-                    )
-                    GitSyncActionChip("Fetch", Ic.REFRESH, TextPrimary) { runRemoteSync("fetch") }
-                    GitSyncActionChip("Pull (↓${gitStatus.behind})", Ic.ARROW_DOWN, GeminiBlue) { runRemoteSync("pull") }
-                    GitSyncActionChip("Push (↑${gitStatus.ahead})", Ic.ARROW_UP, ClaudeAmber) { runRemoteSync("push") }
-                }
+                GitSyncBar(gitStatus = gitStatus, onSync = { action -> runRemoteSync(action) })
                 HDivider()
             }
 
+            // 4 tab ở hàng riêng: không bị cuộn khuất khi có nhiều kho hoặc màn dọc
+            GitTabRow(
+                subTab = subTab,
+                totalChanges = gitStatus?.let {
+                    it.staged.size + it.unstaged.size + it.untracked.size + it.conflicts.size
+                },
+                statusNotice = statusNotice,
+                onSelectSubTab = { tab -> selectSubTab(tab) },
+            )
+            HDivider()
+
             if (errorNotice != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(DangerRed.copy(alpha = 0.14f))
-                        .padding(horizontal = 16.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 15.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = errorNotice.orEmpty(),
-                        color = DangerRed,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "Đóng",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable { errorNotice = null },
-                    )
-                }
-                HDivider()
+                InlineNotice(
+                    text = errorNotice.orEmpty(),
+                    kind = NoticeKind.Error,
+                    onDismiss = { errorNotice = null },
+                    onRetry = errorRetry?.let { retry ->
+                        {
+                            errorNotice = null
+                            retry()
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
             }
 
             if (subTab == "prs") {
@@ -630,7 +675,7 @@ fun GitScreen(
                     daemonToken = daemonToken,
                     projectRoot = projectRoot,
                     activeRepoPath = activeRepoPath,
-                    currentBranch = gitStatus.branch,
+                    currentBranch = gitStatus?.branch.orEmpty(),
                     commitLog = commitLog,
                     branches = branchesResp.branches,
                     isWide = isWide,
@@ -645,7 +690,7 @@ fun GitScreen(
                         loadGitLog()
                     },
                     onStatusNotice = { msg -> statusNotice = msg },
-                    onErrorNotice = { err -> errorNotice = err },
+                    onErrorNotice = { err -> showError(err) },
                     modifier = Modifier.weight(1f).fillMaxWidth(),
                 )
             } else {
@@ -672,18 +717,24 @@ fun GitScreen(
                                     "log" -> GitLogListPane(
                                         commits = commitLog,
                                         loading = loadingLog,
+                                        error = logError,
+                                        onRetry = { loadGitLog() },
                                         selectedHash = selectedCommitEntry?.hash,
                                         onSelectCommit = { commit -> loadCommitDiff(commit) },
                                     )
                                     "branches" -> GitBranchesPane(
                                         branchesResp = branchesResp,
                                         loading = loadingBranches,
+                                        error = branchesError,
+                                        onRetry = { loadGitBranches() },
                                         busy = busyGitAction,
                                         onCheckout = { br -> performCheckout(br.name, createNew = false) },
                                         onOpenCreateBranch = { showCreateBranchDialog = true },
                                     )
                                     else -> GitChangesLeftPane(
                                         gitStatus = gitStatus,
+                                        statusFailed = statusFailed,
+                                        onRetryStatus = { loadGitStatus(autoSelectFirstDiff = true) },
                                         commitMessage = commitMessage,
                                         onCommitMessageChange = { commitMessage = it },
                                         busy = busyGitAction,
@@ -709,9 +760,9 @@ fun GitScreen(
                     if (isWide || !effectiveShowLeft) {
                         GitDiffViewerPane(
                             repoPath = activeRepoPath,
-                            title = selectedDiffTitle,
                             selectedFilePath = selectedDiffFilePath,
                             selectedIsStaged = selectedDiffIsStaged,
+                            selectedIsUntracked = gitStatus?.untracked?.any { it.path == selectedDiffFilePath } == true,
                             selectedCommit = selectedCommitEntry,
                             diffText = diffText,
                             loading = loadingDiff,
@@ -732,12 +783,10 @@ fun GitScreen(
 
     if (confirmDiscardPaths != null) {
         val paths = confirmDiscardPaths!!
-        val label = if (paths.size == 1) "\"${paths.first()}\"" else "${paths.size} tệp đã chọn"
-        ConfirmActionDialog(
-            title = "Hoàn tác thay đổi trong Git?",
-            message = "Các sửa đổi chưa commit trong $label sẽ bị xoá và quay về trạng thái HEAD gần nhất. Thao tác này không thể khôi phục.",
-            confirmLabel = "Hoàn tác (Discard)",
-            isDanger = true,
+        val untrackedSet = gitStatus?.untracked?.map { it.path }?.toSet().orEmpty()
+        DiscardChangesDialog(
+            paths = paths,
+            untrackedCount = paths.count { it in untrackedSet },
             onConfirm = { performDiscardConfirmed(paths) },
             onDismiss = { confirmDiscardPaths = null },
         )
@@ -745,8 +794,10 @@ fun GitScreen(
 
     if (showCreateBranchDialog) {
         TextPromptDialog(
-            title = "Tạo và chuyển sang nhánh mới",
-            subtitle = "Từ nhánh hiện tại: ${gitStatus.branch}",
+            title = "Tạo nhánh",
+            subtitle = gitStatus?.branch?.takeIf { it.isNotEmpty() }
+                ?.let { "Tách từ nhánh $it và chuyển sang nhánh mới." }
+                ?: "Tách từ HEAD hiện tại và chuyển sang nhánh mới.",
             initialValue = "",
             placeholder = "feat/ten-nhanh-moi",
             confirmLabel = "Tạo nhánh",
@@ -780,7 +831,7 @@ fun GitScreen(
             daemonUrl = daemonUrl,
             daemonToken = daemonToken,
             initialPath = projectRoot,
-            title = "Chọn thư mục kho Git / Dự án",
+            title = "Chọn thư mục dự án",
             confirmLabel = "Mở thư mục",
             onSelectPath = { chosen ->
                 showFolderPicker = false
@@ -791,267 +842,359 @@ fun GitScreen(
     }
 }
 
+// Mũi tên lên/xuống (đồng bộ hai chiều): khác hình với nút làm mới
+private const val IC_SYNC = "M7 20V4M3 8l4-4 4 4M17 4v16M13 16l4 4 4-4"
+
 @Composable
 private fun GitTopBar(
+    projectRoot: String,
     activeRepoPath: String,
     discoveredRepos: List<GitRepoItem>,
-    gitStatus: GitStatusResponse,
-    subTab: String,
-    showLeftPane: Boolean,
+    gitStatus: GitStatusResponse?,
     busy: Boolean,
-    statusNotice: String?,
+    syncBarOpen: Boolean,
+    localBranches: List<GitBranchItem>,
+    onCheckoutBranch: (String) -> Unit,
+    leftPaneVisible: Boolean,
     onToggleLeftPane: () -> Unit,
     onClickProjectOrRepo: () -> Unit,
     onSelectRepoPath: (String) -> Unit,
-    onSelectSubTab: (String) -> Unit,
+    onOpenBranchesTab: () -> Unit,
     onOpenSyncMenu: () -> Unit,
     onRefresh: () -> Unit,
     onOpenCommandPalette: () -> Unit,
 ) {
     val repoName = activeRepoPath.trimEnd('/').substringAfterLast('/').ifEmpty { activeRepoPath }
-    val totalChanges = gitStatus.staged.size + gitStatus.unstaged.size + gitStatus.untracked.size + gitStatus.conflicts.size
+    val projectName = projectRoot.trimEnd('/').substringAfterLast('/').ifEmpty { projectRoot }
+    val hasSeveralRepos = discoveredRepos.size > 1
+    var branchMenuOpen by remember { mutableStateOf(false) }
 
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
-            .background(PanelBg)
-            .padding(horizontal = 14.dp),
+            .background(ObsidianBg)
+            .padding(horizontal = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        HeaderSidebarToggleButton(
-            isPanelVisible = showLeftPane,
-            onToggle = onToggleLeftPane,
+        AppIconButton(
+            Ic.SIDEBAR,
+            onClick = onToggleLeftPane,
+            tint = if (leftPaneVisible) TextPrimary else TextSecondary,
+            contentDescription = if (leftPaneVisible) "Ẩn danh sách" else "Hiện danh sách",
         )
-        Spacer(Modifier.width(8.dp))
+        Spacer(Modifier.width(4.dp))
 
-        // Repo / Project Picker Chip
+        // Nhiều kho con thì nút chọn mang tên dự án, kho đang xem nằm ở dải chip bên cạnh
+        PickerButton(
+            label = if (hasSeveralRepos) projectName else repoName,
+            onClick = onClickProjectOrRepo,
+            icon = Ic.FOLDER,
+            maxWidth = 210.dp,
+        )
+
+        // Kho con và nhánh cuộn chung một dải để các nút bên phải luôn còn chỗ
         Row(
             modifier = Modifier
-                .height(36.dp)
-                .widthIn(max = 210.dp)
-                .surfaceCard(radius = 10.dp, bg = CardSurface)
-                .clickable(onClick = onClickProjectOrRepo)
-                .padding(horizontal = 11.dp),
+                .weight(1f)
+                .horizontalScroll(rememberScrollState()),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            LineIcon(Ic.FOLDER, ClaudeAmber, size = 14.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = repoName,
-                color = TextPrimary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
-            )
-            Spacer(Modifier.width(4.dp))
-            LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 12.dp)
-        }
-
-        if (discoveredRepos.size > 1) {
-            Spacer(Modifier.width(6.dp))
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
+            if (hasSeveralRepos) {
+                Spacer(Modifier.width(8.dp))
                 discoveredRepos.forEach { r ->
-                    val active = r.path == activeRepoPath
-                    Box(
-                        modifier = Modifier
-                            .height(32.dp)
-                            .surfaceCard(
-                                radius = 8.dp,
-                                bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CodeSurface,
-                                borderColor = if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                            )
-                            .clickable { onSelectRepoPath(r.path) }
-                            .padding(horizontal = 9.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = r.name,
-                            color = if (active) ClaudeAmber else TextSecondary,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.width(8.dp))
-
-        // Branch + Ahead/Behind Chip
-        Row(
-            modifier = Modifier
-                .height(36.dp)
-                .surfaceCard(
-                    radius = 10.dp,
-                    bg = ClaudeAmber.copy(alpha = 0.14f),
-                    borderColor = ClaudeAmber.copy(alpha = 0.45f),
-                )
-                .clickable { onSelectSubTab("branches") }
-                .padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.GIT_BRANCH, ClaudeAmber, size = 14.dp)
-            Spacer(Modifier.width(5.dp))
-            Text(
-                text = gitStatus.branch.ifEmpty { "HEAD" },
-                color = TextPrimary,
-                fontSize = 12.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-            )
-            if (gitStatus.ahead > 0 || gitStatus.behind > 0 || gitStatus.upstream.isNotEmpty()) {
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "↑${gitStatus.ahead} ↓${gitStatus.behind}",
-                    color = ClaudeAmber,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                )
-            }
-        }
-
-        Spacer(Modifier.width(10.dp))
-
-        // 4 Sub-tabs: Thay đổi | Lịch sử | Nhánh | Pull request
-        Row(
-            modifier = Modifier.horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
-        ) {
-            val tabs = listOf(
-                "changes" to "Thay đổi ($totalChanges)",
-                "log" to "Lịch sử",
-                "branches" to "Nhánh",
-                "prs" to "Pull request",
-            )
-            tabs.forEach { (id, label) ->
-                val selected = subTab == id
-                Box(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .surfaceCard(
-                            radius = 9.dp,
-                            bg = if (selected) ElevatedSurface else CardSurface,
-                            borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                        )
-                        .clickable { onSelectSubTab(id) }
-                        .padding(horizontal = 11.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = label,
-                        color = if (selected) ClaudeAmber else TextSecondary,
-                        fontSize = 12.sp,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
+                    ChoiceChip(
+                        label = r.name,
+                        selected = r.path == activeRepoPath,
+                        onClick = { onSelectRepoPath(r.path) },
+                        mono = true,
                     )
                 }
             }
-        }
 
-        Spacer(Modifier.weight(1f))
-
-        if (statusNotice != null) {
-            Text(
-                text = statusNotice,
-                color = StatusGreen,
-                fontSize = 11.5.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.widthIn(max = 220.dp),
-            )
+            Spacer(Modifier.width(8.dp))
+            // Nút nhánh mở menu chọn nhánh cục bộ (đúng như mũi tên của nó hứa)
+            Box {
+                PickerButton(
+                    label = gitStatus?.branch?.ifEmpty { "HEAD" } ?: "…",
+                    onClick = { branchMenuOpen = true },
+                    icon = Ic.GIT_BRANCH,
+                    mono = true,
+                    maxWidth = 220.dp,
+                    enabled = gitStatus != null,
+                )
+                AppMenu(expanded = branchMenuOpen, onDismiss = { branchMenuOpen = false }) {
+                    val current = gitStatus?.branch.orEmpty()
+                    localBranches.take(12).forEach { br ->
+                        val isCurrent = br.current || br.name == current
+                        MenuRow(
+                            label = br.name,
+                            onClick = {
+                                branchMenuOpen = false
+                                if (!isCurrent && !busy) onCheckoutBranch(br.name)
+                            },
+                            icon = if (isCurrent) Ic.CHECK else Ic.GIT_BRANCH,
+                            hint = if (isCurrent) "hiện tại" else "",
+                        )
+                    }
+                    if (localBranches.isNotEmpty()) HDivider(Modifier.padding(vertical = 4.dp))
+                    MenuRow(
+                        label = "Tất cả nhánh…",
+                        onClick = {
+                            branchMenuOpen = false
+                            onOpenBranchesTab()
+                        },
+                        icon = Ic.CHEVRON_RIGHT,
+                    )
+                }
+            }
+            if (gitStatus != null && (gitStatus.ahead > 0 || gitStatus.behind > 0 || gitStatus.upstream.isNotEmpty())) {
+                Spacer(Modifier.width(2.dp))
+                Text(
+                    text = "↑${gitStatus.ahead} ↓${gitStatus.behind}",
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+            }
             Spacer(Modifier.width(8.dp))
         }
 
-        // Nút Đồng bộ (Fetch / Pull / Push)
-        Row(
-            modifier = Modifier
-                .height(36.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onOpenSyncMenu)
-                .padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (busy) {
-                SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
-            } else {
-                LineIcon(Ic.REFRESH, ClaudeAmber, size = 14.dp)
+        if (busy) {
+            Box(
+                modifier = Modifier
+                    .size(44.dp)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .clickable(onClick = onRefresh),
+                contentAlignment = Alignment.Center,
+            ) {
+                SpinningRing(color = TextMuted, size = 16.dp, stroke = 1.8.dp)
             }
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Đồng bộ ▾",
-                color = TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
+        } else {
+            AppIconButton(Ic.REFRESH, onClick = onRefresh, contentDescription = "Tải lại")
+        }
+        AppIconButton(Ic.SEARCH, onClick = onOpenCommandPalette, contentDescription = "Tìm lệnh")
+        Spacer(Modifier.width(4.dp))
+
+        // Đồng bộ mở/đóng dải Fetch / Pull / Push: nền xám khi dải đang mở
+        AppButton(
+            label = "Đồng bộ",
+            onClick = onOpenSyncMenu,
+            icon = if (syncBarOpen) Ic.CHEVRON_DOWN else IC_SYNC,
+            kind = if (syncBarOpen) ButtonKind.Tonal else ButtonKind.Ghost,
+        )
+    }
+}
+
+// Hàng tab: Thay đổi | Lịch sử | Nhánh | Pull request; thông báo thành công ở cuối hàng
+@Composable
+private fun GitTabRow(
+    subTab: String,
+    totalChanges: Int?,
+    statusNotice: String?,
+    onSelectSubTab: (String) -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(48.dp)
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        val tabs = listOf(
+            "changes" to if (totalChanges != null && totalChanges > 0) "Thay đổi ($totalChanges)" else "Thay đổi",
+            "log" to "Lịch sử",
+            "branches" to "Nhánh",
+            "prs" to "Pull request",
+        )
+        tabs.forEach { (id, label) ->
+            ChoiceChip(
+                label = label,
+                selected = subTab == id,
+                onClick = { onSelectSubTab(id) },
             )
         }
-
-        Spacer(Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onRefresh),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.REFRESH, TextSecondary, size = 15.dp)
-        }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onOpenCommandPalette),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp)
+        Spacer(Modifier.weight(1f))
+        if (statusNotice != null) {
+            Row(
+                modifier = Modifier
+                    .widthIn(max = 420.dp)
+                    .semantics { liveRegion = LiveRegionMode.Polite },
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LineIcon(Ic.CHECK, StatusGreen, size = 16.dp, stroke = 1.8.dp)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = statusNotice,
+                    color = TextSecondary,
+                    fontSize = TextSize.body,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 }
 
+// Dải Fetch / Pull / Push; việc đang cần làm (kéo về khi bị tụt, đẩy lên khi đi trước) mới có nền
 @Composable
-private fun GitSyncActionChip(
-    label: String,
-    icon: String,
-    tint: Color,
-    onClick: () -> Unit,
+private fun GitSyncBar(
+    gitStatus: GitStatusResponse?,
+    onSync: (String) -> Unit,
 ) {
+    val behind = gitStatus?.behind ?: 0
+    val ahead = gitStatus?.ahead ?: 0
+    val needsPull = behind > 0
+    val needsPush = !needsPull && ahead > 0
+
     Row(
         modifier = Modifier
-            .height(30.dp)
-            .surfaceCard(
-                radius = 8.dp,
-                bg = tint.copy(alpha = 0.14f),
-                borderColor = tint.copy(alpha = 0.45f),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+            .fillMaxWidth()
+            .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        Text(
+            text = when {
+                gitStatus == null -> "…"
+                gitStatus.upstream.isNotEmpty() -> "${gitStatus.branch} → ${gitStatus.upstream}"
+                else -> gitStatus.branch
+            },
+            color = TextSecondary,
+            fontSize = TextSize.caption,
+            fontFamily = MonoFont,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        AppButton(
+            label = "Fetch",
+            onClick = { onSync("fetch") },
+            kind = ButtonKind.Ghost,
+            icon = Ic.REFRESH,
+            compact = true,
+        )
+        AppButton(
+            label = if (behind > 0) "Pull ($behind)" else "Pull",
+            onClick = { onSync("pull") },
+            kind = if (needsPull) ButtonKind.Tonal else ButtonKind.Ghost,
+            icon = Ic.ARROW_DOWN,
+            compact = true,
+        )
+        AppButton(
+            label = if (ahead > 0) "Push ($ahead)" else "Push",
+            onClick = { onSync("push") },
+            kind = if (needsPush) ButtonKind.Tonal else ButtonKind.Ghost,
+            icon = Ic.ARROW_UP,
+            compact = true,
+        )
+    }
+}
+
+@Composable
+private fun GitLoadingRow(text: String) {
+    Row(
+        modifier = Modifier.padding(horizontal = 10.dp, vertical = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LineIcon(icon, tint, size = 13.dp)
-        Spacer(Modifier.width(5.dp))
+        SpinningRing(color = TextMuted, size = 14.dp, stroke = 1.8.dp)
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = TextMuted, fontSize = TextSize.body)
+    }
+}
+
+// Xác nhận bỏ thay đổi: nói rõ khi tệp chưa theo dõi sẽ bị xoá khỏi đĩa
+@Composable
+private fun DiscardChangesDialog(
+    paths: List<String>,
+    untrackedCount: Int,
+    onConfirm: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val trackedCount = paths.size - untrackedCount
+    val single = paths.size == 1
+    val name = paths.firstOrNull()?.substringAfterLast('/').orEmpty()
+    val title = when {
+        untrackedCount == paths.size -> if (single) "Xoá tệp $name?" else "Xoá $untrackedCount tệp chưa theo dõi?"
+        else -> if (single) "Bỏ thay đổi trong $name?" else "Bỏ thay đổi ${paths.size} tệp?"
+    }
+    val lines = buildList {
+        if (trackedCount > 0) {
+            add(
+                if (single) "Sửa đổi chưa commit trong tệp này sẽ mất."
+                else "Sửa đổi chưa commit trong $trackedCount tệp sẽ mất.",
+            )
+        }
+        if (untrackedCount > 0) {
+            add(
+                if (single) "Tệp chưa theo dõi này sẽ bị xoá khỏi đĩa."
+                else "$untrackedCount tệp chưa theo dõi sẽ bị xoá khỏi đĩa.",
+            )
+        }
+        add("Không hoàn tác được.")
+    }
+    AppDialog(
+        title = title,
+        onDismiss = onDismiss,
+        actions = {
+            AppButton("Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(
+                label = if (untrackedCount == paths.size) "Xoá tệp" else "Bỏ thay đổi",
+                onClick = onConfirm,
+                kind = ButtonKind.Danger,
+            )
+        },
+    ) {
         Text(
-            text = label,
-            color = tint,
-            fontSize = 11.5.sp,
-            fontWeight = FontWeight.Bold,
-            style = TextStyle(fontFeatureSettings = "tnum"),
+            text = lines.joinToString(" "),
+            color = TextSecondary,
+            fontSize = TextSize.body,
+            lineHeight = 21.sp,
         )
+        if (!single) {
+            Spacer(Modifier.height(12.dp))
+            paths.take(6).forEach { p ->
+                Text(
+                    text = p,
+                    color = TextPrimary,
+                    fontSize = TextSize.caption,
+                    lineHeight = 18.sp,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (paths.size > 6) {
+                Text(
+                    text = "và ${paths.size - 6} tệp khác",
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 18.sp,
+                )
+            }
+        } else {
+            Spacer(Modifier.height(8.dp))
+            Text(
+                text = paths.first(),
+                color = TextPrimary,
+                fontSize = TextSize.caption,
+                lineHeight = 18.sp,
+                fontFamily = MonoFont,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
 @Composable
 private fun GitChangesLeftPane(
-    gitStatus: GitStatusResponse,
+    gitStatus: GitStatusResponse?,
+    statusFailed: Boolean,
+    onRetryStatus: () -> Unit,
     commitMessage: String,
     onCommitMessageChange: (String) -> Unit,
     busy: Boolean,
@@ -1070,105 +1213,83 @@ private fun GitChangesLeftPane(
         modifier = Modifier
             .fillMaxSize()
             .background(PanelBg)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(12.dp),
     ) {
         // Ô nhập Commit Message + nút Viết bằng Agent + nút Commit
-        Box(
+        AppTextField(
+            value = commitMessage,
+            onValueChange = onCommitMessageChange,
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 64.dp, max = 110.dp)
-                .surfaceCard(
-                    radius = 10.dp,
-                    bg = CodeSurface,
-                    borderColor = if (commitMessage.isNotEmpty()) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                )
-                .padding(horizontal = 11.dp, vertical = 9.dp),
-        ) {
-            if (commitMessage.isEmpty()) {
-                Text(
-                    text = "Nhập nội dung commit (trên nhánh ${gitStatus.branch})…",
-                    color = TextMuted,
-                    fontSize = 12.5.sp,
-                )
-            }
-            BasicTextField(
-                value = commitMessage,
-                onValueChange = onCommitMessageChange,
-                textStyle = TextStyle(
-                    color = TextPrimary,
-                    fontSize = 12.5.sp,
-                    lineHeight = 18.sp,
-                    fontFamily = FontFamily.Monospace,
-                ),
-                cursorBrush = SolidColor(ClaudeAmber),
-                modifier = Modifier.fillMaxWidth(),
-            )
-        }
+                .heightIn(max = 112.dp),
+            placeholder = "Nội dung commit",
+            singleLine = false,
+            minHeight = 64.dp,
+        )
 
-        Spacer(Modifier.height(7.dp))
+        Spacer(Modifier.height(8.dp))
 
+        val commitStagedCount = gitStatus?.staged?.size ?: 0
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             // Nút "Viết message bằng agent"
-            Row(
-                modifier = Modifier
-                    .height(34.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(enabled = !generatingCommitMsg) { onGenerateCommitMessage() }
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (generatingCommitMsg) {
-                    SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
-                } else {
-                    LineIcon(Ic.SPARKLES, ClaudeAmber, size = 14.dp)
-                }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (generatingCommitMsg) "Đang viết…" else "Viết bằng Agent",
-                    color = ClaudeAmber,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            AppButton(
+                label = if (generatingCommitMsg) "Đang viết…" else "Viết bằng Agent",
+                onClick = onGenerateCommitMessage,
+                kind = ButtonKind.Ghost,
+                icon = Ic.SPARKLES,
+                loading = generatingCommitMsg,
+                enabled = gitStatus != null,
+            )
 
-            // Nút Commit
-            val canCommit = commitMessage.trim().isNotEmpty() && gitStatus.staged.isNotEmpty() && !busy
-            Row(
-                modifier = Modifier
-                    .weight(1f)
-                    .height(34.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (canCommit) ClaudeAmber else CardSurface)
-                    .border(1.dp, if (canCommit) ClaudeAmber else Hairline, RoundedCornerShape(9.dp))
-                    .clickable(enabled = canCommit) { onCommit() }
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                LineIcon(
-                    d = Ic.CHECK,
-                    color = if (canCommit) Color(0xFF0B0C0E) else TextMuted,
-                    size = 14.dp,
-                    stroke = 2.2.dp,
-                )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Commit (${gitStatus.staged.size})",
-                    color = if (canCommit) Color(0xFF0B0C0E) else TextMuted,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                )
-            }
+            // Nút Commit: nhãn ngắn để không bị cắt; lý do khoá nằm ở dòng gợi ý bên dưới
+            AppButton(
+                label = if (commitStagedCount > 0) "Commit $commitStagedCount tệp" else "Commit",
+                onClick = onCommit,
+                modifier = Modifier.weight(1f),
+                kind = ButtonKind.Primary,
+                enabled = commitMessage.trim().isNotEmpty() && commitStagedCount > 0 && !busy,
+            )
         }
 
-        Spacer(Modifier.height(10.dp))
-        HDivider()
-        Spacer(Modifier.height(6.dp))
+        val commitBlockedReason = when {
+            gitStatus == null -> null
+            commitStagedCount == 0 -> "Chưa stage tệp nào"
+            commitMessage.isBlank() -> "Nhập nội dung để commit"
+            else -> null
+        }
+        if (commitBlockedReason != null) {
+            Text(
+                text = commitBlockedReason,
+                style = AppTextStyle,
+                fontSize = TextSize.caption,
+                lineHeight = 16.sp,
+                color = TextMuted,
+                modifier = Modifier.padding(top = 4.dp),
+            )
+        }
+
+        Spacer(Modifier.height(8.dp))
+
+        if (gitStatus == null) {
+            if (statusFailed) {
+                EmptyState(
+                    title = "Không đọc được trạng thái Git",
+                    hint = "Thư mục chưa phải kho Git hoặc daemon lỗi.",
+                    icon = Ic.INFO,
+                    modifier = Modifier
+                        .weight(1f)
+                        .fillMaxWidth(),
+                    action = { AppButton("Thử lại", onClick = onRetryStatus, icon = Ic.REFRESH) },
+                )
+            } else {
+                GitLoadingRow("Đang đọc trạng thái…")
+            }
+            return@Column
+        }
 
         val allEmpty = gitStatus.conflicts.isEmpty() &&
             gitStatus.staged.isEmpty() &&
@@ -1176,35 +1297,20 @@ private fun GitChangesLeftPane(
             gitStatus.untracked.isEmpty()
 
         if (allEmpty) {
-            Box(
+            EmptyState(
+                title = "Không có thay đổi",
+                icon = Ic.CHECK,
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    LineIcon(Ic.CHECK, StatusGreen, size = 24.dp, stroke = 2.2.dp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = "Cây làm việc sạch (Working tree clean)",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Không có tệp thay đổi nào chưa commit",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                    )
-                }
-            }
+            )
         } else {
             LazyColumn(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth(),
-                contentPadding = PaddingValues(bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
                 // 1. Xung đột (Conflicts)
                 if (gitStatus.conflicts.isNotEmpty()) {
@@ -1212,8 +1318,8 @@ private fun GitChangesLeftPane(
                     val collapsed = collapsedSections[secKey] == true
                     item(key = "header-conflicts") {
                         GitSectionHeader(
-                            title = "XUNG ĐỘT (${gitStatus.conflicts.size})",
-                            accentColor = DangerRed,
+                            title = "Xung đột",
+                            count = gitStatus.conflicts.size,
                             collapsed = collapsed,
                             onToggle = { collapsedSections[secKey] = !collapsed },
                             onStageAll = { onStageFiles(gitStatus.conflicts.map { it.path }) },
@@ -1239,8 +1345,8 @@ private fun GitChangesLeftPane(
                 val stagedCollapsed = collapsedSections["staged"] == true
                 item(key = "header-staged") {
                     GitSectionHeader(
-                        title = "ĐÃ STAGE (${gitStatus.staged.size})",
-                        accentColor = StatusGreen,
+                        title = "Đã stage",
+                        count = gitStatus.staged.size,
                         collapsed = stagedCollapsed,
                         onToggle = { collapsedSections["staged"] = !stagedCollapsed },
                         onStageAll = null,
@@ -1269,8 +1375,8 @@ private fun GitChangesLeftPane(
                 val unstagedCollapsed = collapsedSections["unstaged"] == true
                 item(key = "header-unstaged") {
                     GitSectionHeader(
-                        title = "THAY ĐỔI (${gitStatus.unstaged.size})",
-                        accentColor = StatusAmber,
+                        title = "Thay đổi",
+                        count = gitStatus.unstaged.size,
                         collapsed = unstagedCollapsed,
                         onToggle = { collapsedSections["unstaged"] = !unstagedCollapsed },
                         onStageAll = if (gitStatus.unstaged.isNotEmpty()) {
@@ -1303,8 +1409,8 @@ private fun GitChangesLeftPane(
                 val untrackedCollapsed = collapsedSections["untracked"] == true
                 item(key = "header-untracked") {
                     GitSectionHeader(
-                        title = "CHƯA THEO DÕI (${gitStatus.untracked.size})",
-                        accentColor = GeminiBlue,
+                        title = "Chưa theo dõi",
+                        count = gitStatus.untracked.size,
                         collapsed = untrackedCollapsed,
                         onToggle = { collapsedSections["untracked"] = !untrackedCollapsed },
                         onStageAll = if (gitStatus.untracked.isNotEmpty()) {
@@ -1318,11 +1424,13 @@ private fun GitChangesLeftPane(
                         } else {
                             null
                         },
+                        untracked = true,
                     )
                 }
                 if (!untrackedCollapsed) {
                     items(gitStatus.untracked, key = { "untracked-${it.path}" }) { item ->
                         GitChangeFileRow(
+                            untracked = true,
                             item = item,
                             isSelected = selectedFilePath == item.path && !selectedIsStaged,
                             onClick = { onSelectFile(item, false) },
@@ -1340,20 +1448,22 @@ private fun GitChangesLeftPane(
 @Composable
 private fun GitSectionHeader(
     title: String,
-    accentColor: Color,
+    count: Int,
     collapsed: Boolean,
     onToggle: () -> Unit,
     onStageAll: (() -> Unit)?,
     onUnstageAll: (() -> Unit)?,
     onDiscardAll: (() -> Unit)?,
+    untracked: Boolean = false,
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = 6.dp, bottom = 2.dp)
-            .clip(RoundedCornerShape(7.dp))
+            .padding(top = 8.dp)
+            .clip(RoundedCornerShape(Radius.sm))
             .clickable(onClick = onToggle)
-            .padding(horizontal = 6.dp, vertical = 5.dp),
+            .padding(start = 10.dp, end = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LineIcon(
@@ -1361,31 +1471,72 @@ private fun GitSectionHeader(
             color = TextMuted,
             size = 12.dp,
         )
-        Spacer(Modifier.width(5.dp))
-        Text(
-            text = title,
-            color = accentColor,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.5.sp,
-            style = TextStyle(fontFeatureSettings = "tnum"),
+        Spacer(Modifier.width(6.dp))
+        SectionHeader(
+            text = "$title ($count)",
             modifier = Modifier.weight(1f),
-        )
-
-        if (onDiscardAll != null) {
-            GitInlineIconBtn(icon = Ic.UNDO, tint = DangerRed, onClick = onDiscardAll)
-            Spacer(Modifier.width(4.dp))
-        }
-        if (onUnstageAll != null) {
-            GitInlineIconBtn(icon = Ic.MINUS, tint = StatusAmber, onClick = onUnstageAll)
-            Spacer(Modifier.width(4.dp))
-        }
-        if (onStageAll != null) {
-            GitInlineIconBtn(icon = Ic.PLUS, tint = StatusGreen, onClick = onStageAll)
+        ) {
+            // Bỏ thay đổi cả nhóm nằm trong menu ⋮, không đứng sát nút stage
+            if (onDiscardAll != null) {
+                Box {
+                    AppIconButton(
+                        Ic.MORE_VERT,
+                        onClick = { menuOpen = true },
+                        size = 40.dp,
+                        iconSize = 18.dp,
+                        contentDescription = "Thao tác khác cho nhóm $title",
+                    )
+                    AppMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+                        MenuRow(
+                            label = if (untracked) "Xoá $count tệp khỏi đĩa…" else "Bỏ thay đổi $count tệp…",
+                            onClick = {
+                                menuOpen = false
+                                onDiscardAll()
+                            },
+                            icon = if (untracked) Ic.TRASH else Ic.UNDO,
+                            tint = DangerRed,
+                        )
+                    }
+                }
+                Spacer(Modifier.width(8.dp))
+            }
+            if (onUnstageAll != null) {
+                AppIconButton(
+                    Ic.MINUS,
+                    onClick = onUnstageAll,
+                    size = 40.dp,
+                    iconSize = 18.dp,
+                    contentDescription = "Bỏ stage tất cả",
+                )
+            }
+            if (onStageAll != null) {
+                AppIconButton(
+                    Ic.PLUS,
+                    onClick = onStageAll,
+                    size = 40.dp,
+                    iconSize = 18.dp,
+                    contentDescription = "Stage tất cả",
+                )
+            }
         }
     }
 }
 
+// Chữ cái trạng thái (M/A/D/U…) kèm màu token cho huy hiệu của một tệp thay đổi
+private fun gitStatusBadgeFor(rawStatus: String): Pair<String, Color> {
+    val letter = gitBadgeVisualFor(rawStatus)?.first ?: "M"
+    val color = when (letter) {
+        "M" -> StatusAmber
+        "A" -> StatusGreen
+        "D", "C" -> DangerRed
+        else -> TextSecondary
+    }
+    return letter to color
+}
+
+// Hàng tệp: chỉ có nút stage/bỏ stage (40dp). Bỏ thay đổi ở nút trên đầu khung diff,
+// hoặc nhấn giữ hàng để mở menu; luôn qua hộp xác nhận.
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun GitChangeFileRow(
     item: GitFileChange,
@@ -1394,95 +1545,103 @@ private fun GitChangeFileRow(
     onStage: (() -> Unit)?,
     onUnstage: (() -> Unit)?,
     onDiscard: (() -> Unit)?,
+    untracked: Boolean = false,
 ) {
     val fileName = item.path.substringAfterLast('/')
     val dirPrefix = item.path.substringBeforeLast('/', "")
-    val badge = gitBadgeVisualFor(item.status) ?: ("M" to StatusAmber)
+    val badge = gitStatusBadgeFor(item.status)
+    var menuOpen by remember { mutableStateOf(false) }
 
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(8.dp))
-            .background(if (isSelected) ElevatedSurface else Color.Transparent)
-            .border(
-                1.dp,
-                if (isSelected) ClaudeAmber.copy(alpha = 0.45f) else Color.Transparent,
-                RoundedCornerShape(8.dp),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp, vertical = 6.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Box(
+    Box {
+        Row(
             modifier = Modifier
-                .clip(RoundedCornerShape(5.dp))
-                .background(badge.second.copy(alpha = 0.16f))
-                .padding(horizontal = 5.dp, vertical = 1.dp),
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clip(RoundedCornerShape(Radius.md))
+                .background(if (isSelected) ElevatedSurface else Color.Transparent)
+                .combinedClickable(
+                    onClick = onClick,
+                    onLongClick = { menuOpen = true },
+                    onLongClickLabel = "Thao tác khác",
+                )
+                .padding(start = 10.dp, end = 2.dp, top = 2.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = badge.first,
-                color = badge.second,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-            )
-        }
+            Badge(text = badge.first, color = badge.second, mono = true)
 
-        Spacer(Modifier.width(7.dp))
+            Spacer(Modifier.width(10.dp))
 
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = fileName,
-                color = if (isSelected) TextPrimary else TextSecondary,
-                fontSize = 12.5.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            if (dirPrefix.isNotEmpty()) {
+            Column(Modifier.weight(1f)) {
                 Text(
-                    text = dirPrefix,
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
+                    text = fileName,
+                    color = TextPrimary,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    fontFamily = MonoFont,
+                    fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
+                if (dirPrefix.isNotEmpty()) {
+                    Text(
+                        text = dirPrefix,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
+
+            if (onUnstage != null) {
+                AppIconButton(
+                    Ic.MINUS,
+                    onClick = onUnstage,
+                    size = 40.dp,
+                    iconSize = 18.dp,
+                    contentDescription = "Bỏ stage $fileName",
+                )
+            }
+            if (onStage != null) {
+                AppIconButton(
+                    Ic.PLUS,
+                    onClick = onStage,
+                    size = 40.dp,
+                    iconSize = 18.dp,
+                    contentDescription = "Stage $fileName",
+                )
             }
         }
-
-        if (onDiscard != null) {
-            Spacer(Modifier.width(4.dp))
-            GitInlineIconBtn(icon = Ic.UNDO, tint = DangerRed, onClick = onDiscard)
+        AppMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+            MenuRow(
+                label = "Xem diff",
+                onClick = {
+                    menuOpen = false
+                    onClick()
+                },
+                icon = Ic.EYE,
+            )
+            if (onStage != null) {
+                MenuRow(label = "Stage", onClick = { menuOpen = false; onStage() }, icon = Ic.PLUS)
+            }
+            if (onUnstage != null) {
+                MenuRow(label = "Bỏ stage", onClick = { menuOpen = false; onUnstage() }, icon = Ic.MINUS)
+            }
+            if (onDiscard != null) {
+                HDivider(Modifier.padding(vertical = 4.dp))
+                MenuRow(
+                    label = if (untracked) "Xoá tệp khỏi đĩa…" else "Bỏ thay đổi…",
+                    onClick = {
+                        menuOpen = false
+                        onDiscard()
+                    },
+                    icon = if (untracked) Ic.TRASH else Ic.UNDO,
+                    tint = DangerRed,
+                )
+            }
         }
-        if (onUnstage != null) {
-            Spacer(Modifier.width(4.dp))
-            GitInlineIconBtn(icon = Ic.MINUS, tint = StatusAmber, onClick = onUnstage)
-        }
-        if (onStage != null) {
-            Spacer(Modifier.width(4.dp))
-            GitInlineIconBtn(icon = Ic.PLUS, tint = StatusGreen, onClick = onStage)
-        }
-    }
-}
-
-@Composable
-private fun GitInlineIconBtn(
-    icon: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .size(24.dp)
-            .clip(RoundedCornerShape(6.dp))
-            .background(CardSurface)
-            .border(1.dp, Hairline, RoundedCornerShape(6.dp))
-            .clickable(onClick = onClick),
-        contentAlignment = Alignment.Center,
-    ) {
-        LineIcon(icon, tint, size = 13.dp, stroke = 2.1.dp)
     }
 }
 
@@ -1490,6 +1649,8 @@ private fun GitInlineIconBtn(
 private fun GitLogListPane(
     commits: List<GitCommitEntry>,
     loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
     selectedHash: String?,
     onSelectCommit: (GitCommitEntry) -> Unit,
 ) {
@@ -1497,103 +1658,49 @@ private fun GitLogListPane(
         modifier = Modifier
             .fillMaxSize()
             .background(PanelBg)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp),
     ) {
-        Text(
-            text = "LỊCH SỬ COMMIT (${commits.size})",
-            color = TextMuted,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.5.sp,
-            modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp),
-        )
-        Spacer(Modifier.height(6.dp))
-
         if (loading && commits.isEmpty()) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                SpinningRing(color = ClaudeAmber, size = 15.dp)
-                Spacer(Modifier.width(8.dp))
-                Text("Đang tải lịch sử Git…", color = TextSecondary, fontSize = 12.sp)
-            }
+            GitLoadingRow("Đang tải lịch sử…")
+        } else if (error != null && commits.isEmpty()) {
+            EmptyState(
+                title = "Không tải được lịch sử",
+                hint = error,
+                icon = Ic.INFO,
+                modifier = Modifier.fillMaxSize(),
+                action = { AppButton("Thử lại", onClick = onRetry, icon = Ic.REFRESH) },
+            )
         } else if (commits.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text("Chưa có commit nào trong kho", color = TextMuted, fontSize = 12.5.sp)
-            }
+            EmptyState(
+                title = "Chưa có commit nào",
+                icon = Ic.GIT_COMMIT,
+                modifier = Modifier.fillMaxSize(),
+            )
         } else {
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                contentPadding = PaddingValues(top = 4.dp, bottom = 16.dp),
             ) {
-                items(commits, key = { it.hash }) { commit ->
-                    val selected = commit.hash == selectedHash
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 10.dp,
-                                bg = if (selected) ElevatedSurface else CardSurface,
-                                borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                            )
-                            .clickable { onSelectCommit(commit) }
-                            .padding(horizontal = 11.dp, vertical = 9.dp),
-                    ) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(5.dp))
-                                    .background(ClaudeAmber.copy(alpha = 0.16f))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
-                                Text(
-                                    text = commit.shortHash,
-                                    color = ClaudeAmber,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                            if (commit.refs.isNotEmpty()) {
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = commit.refs,
-                                    color = StatusGreen,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                            } else {
-                                Spacer(Modifier.weight(1f))
-                            }
-                            Text(
-                                text = formatRelativeAge(commit.date).ifEmpty { commit.date.take(10) },
-                                color = TextMuted,
-                                fontSize = 10.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        Spacer(Modifier.height(5.dp))
-                        Text(
-                            text = commit.subject,
-                            color = TextPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                if (error != null) {
+                    item(key = "log-error") {
+                        InlineNotice(
+                            text = "Không tải lại được lịch sử, đang hiện bản cũ",
+                            kind = NoticeKind.Error,
+                            modifier = Modifier.padding(top = 4.dp),
+                            onRetry = onRetry,
                         )
-                        if (commit.author.isNotEmpty()) {
-                            Spacer(Modifier.height(2.dp))
-                            Text(
-                                text = commit.author,
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                maxLines = 1,
-                            )
-                        }
                     }
+                }
+                item(key = "log-header") {
+                    SectionHeader("Commit gần đây", modifier = Modifier.padding(horizontal = 10.dp))
+                }
+                items(commits, key = { it.hash }) { commit ->
+                    GitCommitRow(
+                        commit = commit,
+                        selected = commit.hash == selectedHash,
+                        onClick = { onSelectCommit(commit) },
+                    )
                 }
             }
         }
@@ -1601,9 +1708,75 @@ private fun GitLogListPane(
 }
 
 @Composable
+private fun GitCommitRow(
+    commit: GitCommitEntry,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    val age = formatRelativeAge(commit.date).ifEmpty { commit.date.take(10) }
+    val byline = listOf(commit.author, age).filter { it.isNotEmpty() }.joinToString(" · ")
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.Top,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = commit.subject,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+            )
+            if (byline.isNotEmpty()) {
+                Text(
+                    text = byline,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (commit.refs.isNotEmpty()) {
+                Text(
+                    text = commit.refs,
+                    color = TextSecondary,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = commit.shortHash,
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            lineHeight = 20.sp,
+            fontFamily = MonoFont,
+            maxLines = 1,
+            softWrap = false,
+        )
+    }
+}
+
+@Composable
 private fun GitBranchesPane(
     branchesResp: GitBranchesResponse,
     loading: Boolean,
+    error: String?,
+    onRetry: () -> Unit,
     busy: Boolean,
     onCheckout: (GitBranchItem) -> Unit,
     onOpenCreateBranch: () -> Unit,
@@ -1615,68 +1788,56 @@ private fun GitBranchesPane(
         modifier = Modifier
             .fillMaxSize()
             .background(PanelBg)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(horizontal = 12.dp),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(ClaudeAmber)
-                .clickable(enabled = !busy, onClick = onOpenCreateBranch)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+        Spacer(Modifier.height(4.dp))
+        SectionHeader(
+            text = "Nhánh cục bộ (${localBranches.size})",
+            modifier = Modifier.padding(start = 10.dp),
         ) {
-            LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.2.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "+ Tạo nhánh mới",
-                color = Color(0xFF0B0C0E),
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
+            AppButton(
+                label = "Tạo nhánh",
+                onClick = onOpenCreateBranch,
+                kind = ButtonKind.Ghost,
+                icon = Ic.PLUS,
+                enabled = !busy,
+                compact = true,
             )
         }
 
-        Spacer(Modifier.height(10.dp))
-
         if (loading && branchesResp.branches.isEmpty()) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                SpinningRing(color = ClaudeAmber, size = 15.dp)
-                Spacer(Modifier.width(8.dp))
-                Text("Đang tải danh sách nhánh…", color = TextSecondary, fontSize = 12.sp)
-            }
+            GitLoadingRow("Đang tải danh sách nhánh…")
+        } else if (error != null && branchesResp.branches.isEmpty()) {
+            EmptyState(
+                title = "Không tải được danh sách nhánh",
+                hint = error,
+                icon = Ic.INFO,
+                modifier = Modifier.fillMaxSize(),
+                action = { AppButton("Thử lại", onClick = onRetry, icon = Ic.REFRESH) },
+            )
         } else {
+            if (error != null) {
+                InlineNotice(
+                    text = "Không tải lại được danh sách nhánh, đang hiện bản cũ",
+                    kind = NoticeKind.Error,
+                    modifier = Modifier.padding(vertical = 4.dp),
+                    onRetry = onRetry,
+                )
+            }
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(5.dp),
-                contentPadding = PaddingValues(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
             ) {
-                item(key = "local-branches-header") {
-                    Text(
-                        text = "NHÁNH CỤC BỘ (${localBranches.size})",
-                        color = ClaudeAmber,
-                        fontSize = 10.5.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp,
-                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
-                    )
-                }
-
                 items(localBranches, key = { "local-${it.name}" }) { br ->
                     GitBranchRow(branch = br, busy = busy, onCheckout = { onCheckout(br) })
                 }
 
                 if (remoteBranches.isNotEmpty()) {
                     item(key = "remote-branches-header") {
-                        Spacer(Modifier.height(6.dp))
-                        Text(
-                            text = "NHÁNH TỪ XA (${remoteBranches.size})",
-                            color = TextMuted,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp,
-                            modifier = Modifier.padding(horizontal = 4.dp, vertical = 3.dp),
+                        SectionHeader(
+                            text = "Nhánh từ xa (${remoteBranches.size})",
+                            modifier = Modifier.padding(start = 10.dp, top = 16.dp),
                         )
                     }
                     items(remoteBranches, key = { "remote-${it.name}" }) { br ->
@@ -1694,77 +1855,37 @@ private fun GitBranchRow(
     busy: Boolean,
     onCheckout: () -> Unit,
 ) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(
-                radius = 10.dp,
-                bg = if (branch.current) ClaudeAmber.copy(alpha = 0.14f) else CardSurface,
-                borderColor = if (branch.current) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-            )
-            .clickable(enabled = !branch.current && !busy, onClick = onCheckout)
-            .padding(horizontal = 11.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(
-            d = Ic.GIT_BRANCH,
-            color = if (branch.current) ClaudeAmber else TextSecondary,
-            size = 15.dp,
-        )
-        Spacer(Modifier.width(8.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = branch.name,
-                color = TextPrimary,
-                fontSize = 13.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = if (branch.current) FontWeight.Bold else FontWeight.Medium,
-            )
-            if (branch.upstream.isNotEmpty() || branch.lastCommit.isNotEmpty()) {
-                Text(
-                    text = listOfNotNull(
-                        branch.upstream.takeIf { it.isNotEmpty() },
-                        branch.lastCommit.takeIf { it.isNotEmpty() },
-                    ).joinToString(" · "),
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
+    // Chạm cả hàng không checkout; chỉ nút "Chuyển" mới đổi nhánh
+    ListRow(
+        title = branch.name,
+        subtitle = listOfNotNull(
+            branch.upstream.takeIf { it.isNotEmpty() },
+            branch.lastCommit.takeIf { it.isNotEmpty() },
+        ).joinToString(" · "),
+        icon = Ic.GIT_BRANCH,
+        mono = true,
+        trailing = {
+            if (branch.current) {
+                Badge("hiện tại")
+            } else {
+                AppButton(
+                    label = "Chuyển",
+                    onClick = onCheckout,
+                    kind = ButtonKind.Ghost,
+                    enabled = !busy,
+                    compact = true,
                 )
             }
-        }
-        if (branch.current) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(StatusGreen.copy(alpha = 0.16f))
-                    .padding(horizontal = 7.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = "Hiện tại",
-                    color = StatusGreen,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        } else {
-            Text(
-                text = "Chuyển",
-                color = ClaudeAmber,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.Bold,
-            )
-        }
-    }
+        },
+    )
 }
 
 @Composable
 private fun GitDiffViewerPane(
     repoPath: String,
-    title: String,
     selectedFilePath: String?,
     selectedIsStaged: Boolean,
+    selectedIsUntracked: Boolean,
     selectedCommit: GitCommitEntry?,
     diffText: String,
     loading: Boolean,
@@ -1780,34 +1901,11 @@ private fun GitDiffViewerPane(
 
     Column(modifier = modifier.background(ObsidianBg)) {
         if (selectedFilePath == null && selectedCommit == null) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 440.dp)
-                        .surfaceCard(bg = CardSurface)
-                        .padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    IconTile(Ic.GIT_BRANCH, ClaudeAmber, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "Chọn một tệp thay đổi hoặc một commit để xem Diff",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Trình xem Unified Diff hiển thị dòng thêm (+) màu xanh, dòng xoá (−) màu đỏ, đánh số dòng cũ/mới và hỗ trợ cuộn ngang cho dòng dài.",
-                        color = TextSecondary,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp,
-                    )
-                }
-            }
+            EmptyState(
+                title = "Chọn một tệp hoặc commit để xem diff",
+                icon = Ic.GIT_BRANCH,
+                modifier = Modifier.fillMaxSize(),
+            )
             return
         }
 
@@ -1815,78 +1913,127 @@ private fun GitDiffViewerPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(CardSurface)
-                .padding(horizontal = 14.dp, vertical = 8.dp),
+                .heightIn(min = 52.dp)
+                .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Column(Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    color = TextPrimary,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
                 if (selectedCommit != null) {
+                    val age = formatRelativeAge(selectedCommit.date).ifEmpty { selectedCommit.date.take(10) }
+                    val byline = listOf(selectedCommit.author, age).filter { it.isNotEmpty() }.joinToString(" · ")
                     Text(
-                        text = "${selectedCommit.author} · ${selectedCommit.date} · ${selectedCommit.hash.take(12)}",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
+                        text = selectedCommit.subject,
+                        color = TextPrimary,
+                        fontSize = TextSize.body,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (byline.isNotEmpty()) {
+                            Text(
+                                text = byline,
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                                lineHeight = 16.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                        }
+                        Text(
+                            text = selectedCommit.shortHash,
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            fontFamily = MonoFont,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
+                    }
+                } else if (selectedFilePath != null) {
+                    Text(
+                        text = selectedFilePath,
+                        color = TextPrimary,
+                        fontSize = TextSize.body,
+                        lineHeight = 20.sp,
+                        fontFamily = MonoFont,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Text(
+                        text = if (selectedIsStaged) "Đã stage" else "Chưa stage",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
                     )
                 }
             }
 
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(12.dp))
 
-            // Thống kê +X / -Y
-            Row(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(CodeSurface)
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+            // Thống kê +X / −Y (ẩn khi đang tải để không hiện số của diff trước)
+            if (!loading) {
                 Text(
                     text = "+$addedCount",
                     color = StatusGreen,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    fontSize = TextSize.caption,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    softWrap = false,
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "-$removedCount",
+                    text = "−$removedCount",
                     color = DangerRed,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    fontSize = TextSize.caption,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    softWrap = false,
                 )
             }
 
             if (selectedFilePath != null) {
                 Spacer(Modifier.width(8.dp))
-                if (selectedIsStaged) {
-                    GitDiffHeaderButton("Bỏ stage", Ic.MINUS, StatusAmber) {
-                        onUnstageSingle(selectedFilePath)
-                    }
-                } else {
-                    GitDiffHeaderButton("Stage", Ic.PLUS, StatusGreen) {
-                        onStageSingle(selectedFilePath)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    GitDiffHeaderButton("Hoàn tác", Ic.UNDO, DangerRed) {
-                        onDiscardSingle(selectedFilePath)
-                    }
+                // Bỏ thay đổi đứng đầu, cách nút Stage bằng nút mở tệp và vạch ngăn
+                if (!selectedIsStaged) {
+                    AppIconButton(
+                        icon = if (selectedIsUntracked) Ic.TRASH else Ic.UNDO,
+                        onClick = { onDiscardSingle(selectedFilePath) },
+                        tint = DangerRed,
+                        size = 40.dp,
+                        iconSize = 18.dp,
+                        contentDescription = if (selectedIsUntracked) "Xoá tệp khỏi đĩa" else "Bỏ thay đổi",
+                    )
+                    Spacer(Modifier.width(8.dp))
                 }
-                Spacer(Modifier.width(6.dp))
-                GitDiffHeaderButton("Mở tệp", Ic.FILE, ClaudeAmber) {
-                    onOpenInExplorer(selectedFilePath)
+                AppIconButton(
+                    Ic.FILE,
+                    onClick = { onOpenInExplorer(selectedFilePath) },
+                    size = 40.dp,
+                    iconSize = 18.dp,
+                    contentDescription = "Mở trong Tệp",
+                )
+                Spacer(Modifier.width(8.dp))
+                VDivider(Modifier.height(24.dp))
+                Spacer(Modifier.width(12.dp))
+                if (selectedIsStaged) {
+                    AppButton(
+                        label = "Bỏ stage",
+                        onClick = { onUnstageSingle(selectedFilePath) },
+                        icon = Ic.MINUS,
+                        compact = true,
+                    )
+                } else {
+                    AppButton(
+                        label = "Stage",
+                        onClick = { onStageSingle(selectedFilePath) },
+                        icon = Ic.PLUS,
+                        compact = true,
+                    )
                 }
             }
         }
@@ -1894,22 +2041,20 @@ private fun GitDiffViewerPane(
 
         if (loading) {
             Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SpinningRing(color = ClaudeAmber, size = 18.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text("Đang tải unified diff…", color = TextSecondary, fontSize = 13.sp)
-                }
+                GitLoadingRow("Đang tải diff…")
             }
         } else if (parsedLines.isEmpty()) {
-            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                Text(
-                    text = "Không có khác biệt văn bản (tệp mới trống, tệp nhị phân hoặc chưa sửa nội dung)",
-                    color = TextMuted,
-                    fontSize = 13.sp,
-                )
-            }
+            EmptyState(
+                title = "Không có khác biệt dạng văn bản",
+                hint = "Tệp trống, tệp nhị phân hoặc chưa sửa nội dung.",
+                modifier = Modifier.fillMaxSize(),
+            )
         } else {
             val hScroll = rememberScrollState()
+            val bodyMinWidth = rememberDiffMaxLineWidth(
+                remember(parsedLines) { parsedLines.map { it.raw } },
+                TextStyle(fontFamily = MonoFont, fontSize = TextSize.body),
+            )
             LazyColumn(
                 modifier = Modifier
                     .fillMaxSize()
@@ -1920,59 +2065,53 @@ private fun GitDiffViewerPane(
                     val rowBg = when (dLine.kind) {
                         "add" -> StatusGreen.copy(alpha = 0.14f)
                         "del" -> DangerRed.copy(alpha = 0.14f)
-                        "hunk" -> GeminiBlue.copy(alpha = 0.14f)
-                        "meta" -> PanelBg
                         else -> Color.Transparent
                     }
                     val textColor = when (dLine.kind) {
-                        "add" -> StatusGreen
-                        "del" -> DangerRed
-                        "hunk" -> GeminiBlue
-                        "meta" -> TextMuted
+                        "hunk", "meta" -> TextMuted
                         else -> TextPrimary
                     }
 
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
+                            .padding(top = if (dLine.kind == "hunk") 8.dp else 0.dp)
                             .background(rowBg)
-                            .padding(vertical = 1.5.dp),
+                            .padding(vertical = 1.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         // Cột số dòng Cũ & Mới
                         Text(
-                            text = dLine.oldLineNum?.toString().orEmpty().padStart(4, ' '),
+                            text = dLine.oldLineNum?.toString().orEmpty(),
                             color = TextMuted,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier.width(38.dp).padding(end = 4.dp),
+                            fontSize = TextSize.caption,
+                            fontFamily = MonoFont,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.width(44.dp),
                         )
                         Text(
-                            text = dLine.newLineNum?.toString().orEmpty().padStart(4, ' '),
+                            text = dLine.newLineNum?.toString().orEmpty(),
                             color = TextMuted,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier.width(38.dp).padding(end = 6.dp),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .width(1.dp)
-                                .height(18.dp)
-                                .background(Hairline),
+                            fontSize = TextSize.caption,
+                            fontFamily = MonoFont,
+                            textAlign = TextAlign.End,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.width(44.dp),
                         )
                         Text(
                             text = dLine.raw,
                             color = textColor,
-                            fontSize = 12.5.sp,
-                            lineHeight = 18.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = if (dLine.kind == "hunk") FontWeight.Bold else FontWeight.Normal,
+                            fontSize = TextSize.body,
+                            lineHeight = 19.sp,
+                            fontFamily = MonoFont,
                             modifier = Modifier
                                 .weight(1f)
                                 .horizontalScroll(hScroll)
-                                .padding(horizontal = 10.dp),
+                                .padding(horizontal = 12.dp)
+                                .widthIn(min = bodyMinWidth),
                         )
                     }
                 }
@@ -1981,33 +2120,20 @@ private fun GitDiffViewerPane(
     }
 }
 
-@Composable
-private fun GitDiffHeaderButton(
-    label: String,
-    icon: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .height(28.dp)
-            .surfaceCard(
-                radius = 7.dp,
-                bg = tint.copy(alpha = 0.14f),
-                borderColor = tint.copy(alpha = 0.4f),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(icon, tint, size = 12.dp)
-        Spacer(Modifier.width(4.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-        )
+/**
+ * Thông báo tự tắt sau vài giây. Mỗi lần gán (kể cả cùng một câu) tăng [nonce], nên hẹn giờ khoá theo
+ * [nonce] chạy lại từ đầu thay vì để bộ đếm của lần trước tắt sớm thông báo mới.
+ */
+internal class TimedNotice {
+    var text by mutableStateOf<String?>(null)
+        private set
+    var nonce by androidx.compose.runtime.mutableIntStateOf(0)
+        private set
+
+    operator fun getValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>): String? = text
+    operator fun setValue(thisRef: Any?, property: kotlin.reflect.KProperty<*>, value: String?) {
+        text = value
+        nonce++
     }
 }
 

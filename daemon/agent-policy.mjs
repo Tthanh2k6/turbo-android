@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { THANH_HOME } from './adapters/base.mjs';
 import { isHardDeniedCommand, isHardDeniedPackage } from './android-tools.mjs';
-import { isDenyZonePackage } from './deny-zones.mjs';
+import { isDenyZonePackage, isDenyZoneUrl } from './deny-zones.mjs';
 
 export const PERMISSION_MODES = ['manual', 'accept-edits', 'plan', 'auto', 'bypass'];
 export const DEFAULT_PERMISSION_MODE = 'auto';
@@ -41,7 +41,7 @@ export const READ_LIKE_CLAUDE_TOOLS = new Set([
   ...AUTO_ALLOW_CLAUDE_TOOLS,
   'Task',
   'TodoRead', 'ToolSearch', 'Skill', 'TaskOutput', 'BashOutput',
-  'KillShell', 'KillBash', 'Monitor', 'ExitPlanMode', 'AskUserQuestion',
+  'KillShell', 'KillBash', 'Monitor',
   'ListMcpResourcesTool', 'ReadMcpResourceTool'
 ]);
 
@@ -65,6 +65,10 @@ export const AUTO_ALLOW_ANDROID_TOOLS = new Set([
   'open_settings',
   'wait'
 ]);
+
+// Browser tools ride on the Android MCP server (mcp__android__browser_*).
+export const READ_ONLY_BROWSER_TOOLS = new Set(['browser_tabs', 'browser_read', 'browser_scroll']);
+export const ACTION_BROWSER_TOOLS = new Set(['browser_open', 'browser_click', 'browser_type']);
 
 export const READ_ONLY_BASH_PREFIXES = [
   'git status',
@@ -146,6 +150,20 @@ export function summarizeToolUse(tool, input = {}) {
         );
       case 'ui_tree':
         return 'Đọc cây giao diện màn hình';
+      case 'browser_tabs':
+        return 'Xem danh sách tab trình duyệt';
+      case 'browser_open':
+        return oneLine(args.action ? `Trình duyệt: ${args.action}` : `Mở trang ${args.url ?? ''}${args.newTab ? ' (tab mới)' : ''}`);
+      case 'browser_read':
+        return 'Đọc trang web đang mở';
+      case 'browser_click':
+        return oneLine(`Bấm trên trang web: ${args.text ?? args.selector ?? (args.ref ? `phần tử [${args.ref}]` : '')}`);
+      case 'browser_type':
+        return oneLine(`Nhập vào trang web: ${args.text ?? ''}${args.submit ? ' (rồi gửi)' : ''}`);
+      case 'browser_scroll':
+        return oneLine(`Cuộn trang web ${args.direction ?? 'down'}`);
+      case 'browser_eval':
+        return oneLine(`Chạy mã trong trang web: ${args.expression ?? ''}`);
       case 'screenshot':
         return 'Chụp ảnh màn hình';
       case 'type_text':
@@ -199,6 +217,10 @@ export function summarizeToolUse(tool, input = {}) {
       return oneLine(`Tìm kiếm web: ${args.query ?? ''}`);
     case 'TodoWrite':
       return 'Cập nhật danh sách công việc';
+    case 'AskUserQuestion':
+      return 'Hỏi người dùng';
+    case 'ExitPlanMode':
+      return 'Đề xuất kế hoạch';
     default:
       return oneLine(`Gọi công cụ ${rawName}`);
   }
@@ -1426,6 +1448,9 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
   }
 
   const androidName = shortAndroid || rawName;
+  if (androidName.startsWith('browser_') && typeof args.url === 'string' && isDenyZoneUrl(args.url)) {
+    return { decision: 'deny', by: 'policy', reason: 'Bị chặn mở trang ngân hàng/thanh toán (vùng cấm)', summary };
+  }
   if (androidName === 'type_text' && (args.password === true || args.isPassword === true)) {
     return {
       decision: 'deny',
@@ -1494,6 +1519,11 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
     }
   }
 
+  // Interactive tools always require user input/decision regardless of permission mode.
+  if (rawName === 'AskUserQuestion' || rawName === 'ExitPlanMode') {
+    return { decision: 'ask', risk: 'medium', summary };
+  }
+
   // Bypass never asks; all immutable hard-deny checks above still apply.
   if (mode === 'bypass') return { decision: 'allow', by: 'policy', summary };
 
@@ -1535,6 +1565,23 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
       by: 'policy',
       summary
     };
+  }
+
+  if (androidName === 'browser_eval') {
+    // Arbitrary page script can read anything the browser is logged in to.
+    if (mode === 'plan') {
+      return { decision: 'deny', by: 'policy', reason: 'Chế độ lập kế hoạch (plan) không cho phép chạy mã trong trang web', summary };
+    }
+    if (mode === 'bypass') return { decision: 'allow', by: 'policy', summary };
+    return { decision: 'ask', risk: 'high', summary };
+  }
+  if (READ_ONLY_BROWSER_TOOLS.has(androidName) || ACTION_BROWSER_TOOLS.has(androidName)) {
+    if (READ_ONLY_BROWSER_TOOLS.has(androidName)) return { decision: 'allow', by: 'policy', summary };
+    if (mode === 'plan') {
+      return { decision: 'deny', by: 'policy', reason: 'Chế độ lập kế hoạch (plan) không cho phép thao tác trình duyệt', summary };
+    }
+    if (mode === 'manual') return { decision: 'ask', risk: 'medium', summary };
+    return { decision: 'allow', by: 'policy', summary };
   }
 
   if (AUTO_ALLOW_ANDROID_TOOLS.has(androidName)) {

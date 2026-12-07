@@ -176,6 +176,93 @@ export async function operation(request) {
 
 export const v4Operation = operation;
 
+function kindForLegacyCommand(cmd) {
+  if (cmd.builtin || cmd.source === 'builtin') return 'app';
+  if (cmd.source === 'project') return 'project';
+  if (cmd.source === 'user') return 'user';
+  return 'agent';
+}
+
+export function mergeSessionCommands(baseCommands = [], session = null, agentId = '') {
+  const byName = new Map();
+  for (const cmd of Array.isArray(baseCommands) ? baseCommands : []) {
+    if (!cmd || typeof cmd !== 'object' || !cmd.name) continue;
+    const key = String(cmd.name).toLowerCase();
+    byName.set(key, {
+      ...cmd,
+      kind: cmd.kind || kindForLegacyCommand(cmd)
+    });
+  }
+
+  const effectiveAgent = (agentId || session?.agent || '').trim().toLowerCase();
+  const addItem = (nameRaw, { description = '', kind = 'agent', source = effectiveAgent, terminalOnly = false } = {}) => {
+    const name = String(nameRaw || '').replace(/^\/+/, '').trim();
+    if (!name || /[\0\r\n]/.test(name)) return;
+    const key = name.toLowerCase();
+    if (byName.has(key)) return;
+    const entry = {
+      name,
+      description: String(description || ''),
+      builtin: false,
+      kind,
+      source: source || effectiveAgent
+    };
+    if (terminalOnly) entry.terminalOnly = true;
+    byName.set(key, entry);
+  };
+
+  let agents;
+
+  if (session?.claudeInit && typeof session.claudeInit === 'object') {
+    const terminalSet = new Set(
+      (Array.isArray(session.claudeInit.terminalSlashCommands) ? session.claudeInit.terminalSlashCommands : [])
+        .map((c) => String(c || '').replace(/^\/+/, '').trim().toLowerCase())
+        .filter(Boolean)
+    );
+    // Process skills first so entries present in both skills and slash_commands keep kind='skill'.
+    for (const sk of Array.isArray(session.claudeInit.skills) ? session.claudeInit.skills : []) {
+      const name = typeof sk === 'string' ? sk : sk?.name;
+      const description = typeof sk === 'object' && sk ? sk.description : '';
+      const key = String(name || '').replace(/^\/+/, '').trim().toLowerCase();
+      addItem(name, { description, kind: 'skill', source: effectiveAgent || 'claude', terminalOnly: terminalSet.has(key) });
+    }
+    for (const sc of Array.isArray(session.claudeInit.slashCommands) ? session.claudeInit.slashCommands : []) {
+      const name = typeof sc === 'string' ? sc : sc?.name;
+      const description = typeof sc === 'object' && sc ? sc.description : '';
+      const key = String(name || '').replace(/^\/+/, '').trim().toLowerCase();
+      addItem(name, { description, kind: 'agent', source: effectiveAgent || 'claude', terminalOnly: terminalSet.has(key) });
+    }
+    if (Array.isArray(session.claudeInit.agents) && session.claudeInit.agents.length > 0) {
+      agents = [...session.claudeInit.agents];
+    }
+  }
+
+  if (Array.isArray(session?.availableCommands)) {
+    for (const item of session.availableCommands) {
+      const name = typeof item === 'string' ? item : (item?.name || item?.command || item?.id || '');
+      const description = typeof item === 'object' && item ? (item.description || '') : '';
+      const rawKind = typeof item === 'object' && item ? String(item.kind || item.type || '').toLowerCase() : '';
+      const kind = rawKind === 'skill' ? 'skill' : 'agent';
+      addItem(name, { description, kind, source: effectiveAgent || 'agy' });
+    }
+  }
+
+  if (Array.isArray(session?.opencodeCommands)) {
+    for (const item of session.opencodeCommands) {
+      const name = typeof item === 'string' ? item : (item?.name || item?.command || '');
+      const description = typeof item === 'object' && item ? (item.description || '') : '';
+      const ocSource = typeof item === 'object' && item ? String(item.source || '').toLowerCase() : '';
+      const kind = ocSource === 'skill' ? 'skill' : 'agent';
+      addItem(name, { description, kind, source: effectiveAgent || 'opencode' });
+    }
+  }
+
+  return {
+    commands: [...byName.values()],
+    ...(agents ? { agents } : {})
+  };
+}
+
 function normalizePrChecks(raw) {
   if (Array.isArray(raw?.checks)) return raw.checks;
   if (Array.isArray(raw?.statusCheckRollup)) return raw.statusCheckRollup;
@@ -184,7 +271,7 @@ function normalizePrChecks(raw) {
   return [];
 }
 
-export function createV4({ options = {}, v2, sessions, readBody, sendJson }) {
+export function createV4({ options = {}, v2, sessions, readBody, sendJson, getAdapter }) {
   const home = options.home || THANH_HOME;
   const pending = new Set();
   const subscribers = new Set();
@@ -392,18 +479,32 @@ export function createV4({ options = {}, v2, sessions, readBody, sendJson }) {
 
     if (route === '/api/commands') {
       if (method !== 'GET') return false;
-      const agent = (query.agent || v2.settings.defaultAgent || 'claude').trim().toLowerCase();
+      const sessionId = typeof query.session === 'string' ? query.session.trim() : '';
+      let session = null;
+      if (sessionId) {
+        session = sessions.get(sessionId);
+        if (!session || session.deleted) throw fail('Session not found', 404);
+      }
+      const agent = (query.agent || session?.agent || v2.settings.defaultAgent || 'claude').trim().toLowerCase();
       if (!COMMAND_AGENTS.includes(agent)) throw fail('Unsupported agent');
       const explicitCwd = Boolean((query.cwd !== undefined && query.cwd !== '') || (query.root !== undefined && query.root !== ''));
-      const scoped = scope(query, 'cwd');
-      return reply(await call({
+      const scoped = (!explicitCwd && session?.cwd)
+        ? { root: session.cwd, cwd: '' }
+        : scope(query, 'cwd');
+      const base = await call({
         kind: 'commands',
         agent,
         home,
         root: scoped.root,
         cwd: scoped.cwd,
         explicitCwd
-      }));
+      });
+      if (!session) return reply(base);
+      const adapter = getAdapter?.(session.agent);
+      if (adapter?.fetchCommands && !Array.isArray(session.opencodeCommands)) {
+        await adapter.fetchCommands(session);
+      }
+      return reply(mergeSessionCommands(base.commands, session, session.agent));
     }
 
     if (route === '/api/events') {

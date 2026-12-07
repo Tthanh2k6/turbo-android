@@ -14,10 +14,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -26,14 +26,13 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -49,10 +48,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
@@ -66,6 +64,10 @@ import kotlinx.coroutines.withContext
 import java.io.ByteArrayInputStream
 import java.net.HttpURLConnection
 import java.net.URL
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import kotlin.math.roundToInt
 
 data class DetectedPreviewTarget(
     val port: Int,
@@ -149,9 +151,15 @@ fun PreviewScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var lastErrorMsg by remember { mutableStateOf<String?>(null) }
-    var autoReloadBanner by remember { mutableStateOf<String?>(null) }
+    // Giờ tự tải lại gần nhất (HH:mm), hiện ở dòng phụ của thanh trên thay cho dải thông báo.
+    var autoReloadedAt by rememberSaveable { mutableStateOf<String?>(null) }
+    // Đã có cổng để mở (người dùng chọn, được chuyển tới, hoặc quét thấy cổng đang lắng nghe).
+    // Chưa có thì không dựng WebView (tránh trang lỗi Chromium khi chưa có dev server nào).
+    var targetChosen by rememberSaveable { mutableStateOf(false) }
+    var portsScanned by remember { mutableStateOf(false) }
 
-    var lastHandledReloadTick by rememberSaveable { mutableIntStateOf(fileChangeReloadTick) }
+    // remember thường: bộ đếm của Activity không được lưu, nên khôi phục giá trị cũ sẽ chặn lần tải lại kế tiếp.
+    var lastHandledReloadTick by remember { mutableIntStateOf(fileChangeReloadTick) }
 
     fun normalizePath(raw: String): String {
         val trimmed = raw.trim()
@@ -176,8 +184,9 @@ fun PreviewScreen(
         activePath = cleanPath
         portInput = cleanPort.toString()
         pathInput = cleanPath
+        targetChosen = true
         if (cleanPort in BlockedPreviewPorts) {
-            lastErrorMsg = "Cổng :$cleanPort thuộc hệ thống daemon/CDP (8765, 9222, 9224) nên bị chặn bởi quy tắc bảo mật."
+            lastErrorMsg = "Cổng :$cleanPort dành cho hệ thống nên không xem trước được. Chọn cổng khác."
             webViewInstance?.stopLoading()
             return
         }
@@ -203,10 +212,15 @@ fun PreviewScreen(
                 DaemonApi.fetchListeningPorts(daemonUrl, daemonToken)
             }.filterNot { it.port in BlockedPreviewPorts }
             loadingPorts = false
+            portsScanned = true
             listeningPorts = list
-            if (autoPickIfCurrentClosed && list.isNotEmpty() && list.none { it.port == activePort }) {
-                val firstPort = list.first().port
-                navigateWebView(port = firstPort, path = "/")
+            if (autoPickIfCurrentClosed && list.isNotEmpty()) {
+                if (list.none { it.port == activePort }) {
+                    navigateWebView(port = list.first().port, path = "/")
+                } else if (!targetChosen) {
+                    // Cổng đang nhớ vẫn mở: dựng WebView, factory sẽ tải activePort/activePath.
+                    targetChosen = true
+                }
             }
         }
     }
@@ -235,9 +249,10 @@ fun PreviewScreen(
     LaunchedEffect(fileChangeReloadTick) {
         if (fileChangeReloadTick > lastHandledReloadTick) {
             lastHandledReloadTick = fileChangeReloadTick
-            if (autoReloadOnFileChange) {
-                webViewInstance?.reload()
-                autoReloadBanner = "Đã tự động tải lại sau khi Agent sửa tệp trong dự án"
+            val wv = webViewInstance
+            if (autoReloadOnFileChange && wv != null) {
+                wv.reload()
+                autoReloadedAt = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date())
             }
         }
     }
@@ -252,7 +267,7 @@ fun PreviewScreen(
             }
             context.startActivity(intent)
         } catch (_: Exception) {
-            lastErrorMsg = "Không mở được trình duyệt ngoài cho $extUrl"
+            lastErrorMsg = "Không mở được $extUrl trong trình duyệt."
         }
     }
 
@@ -272,643 +287,511 @@ fun PreviewScreen(
             .fillMaxSize()
             .background(ObsidianBg),
     ) {
-        // Hàng 1: Tiêu đề Xem trước + Các cổng đang mở (GET /api/ports) + Auto-reload toggle
+        // Hàng 1: tiêu đề + các cổng đang mở (GET /api/ports) + công tắc tự tải lại
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(56.dp)
-                .background(PanelBg)
-                .padding(horizontal = 14.dp),
+                .height(60.dp)
+                .padding(horizontal = 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(Ic.EYE, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(10.dp))
-            Column {
+            Column(Modifier.widthIn(max = 260.dp)) {
                 Text(
-                    text = "Xem trước Web",
+                    text = "Xem trước",
                     color = TextPrimary,
-                    fontSize = 15.5.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = TextSize.title,
+                    lineHeight = 23.sp,
+                    fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                 )
+                // Chưa có tiêu đề trang thì hiện địa chỉ đang mở; kèm giờ tự tải lại gần nhất
+                val pageLabel = when {
+                    !targetChosen -> "Chưa mở trang nào"
+                    pageTitle.isNotBlank() -> pageTitle
+                    else -> "localhost:$activePort$activePath"
+                }
+                val reloadedAt = autoReloadedAt
                 Text(
-                    text = pageTitle.ifBlank {
-                        if (useDaemonProxy) "/api/preview/$activePort$activePath"
-                        else "http://127.0.0.1:$activePort$activePath"
-                    },
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
+                    text = if (reloadedAt != null && targetChosen) "$pageLabel · tự tải lại $reloadedAt" else pageLabel,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    fontFamily = if (targetChosen && pageTitle.isBlank()) MonoFont else AppFont,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.width(190.dp),
                 )
             }
 
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(16.dp))
 
-            // Dải chip các cổng TCP của user thanh đang lắng nghe
+            // Các cổng TCP của user thanh đang lắng nghe
             Row(
                 modifier = Modifier
                     .weight(1f)
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 if (listeningPorts.isEmpty()) {
-                    Text(
-                        text = if (loadingPorts) "Đang quét cổng…" else "Chưa phát hiện cổng mở · Nhập cổng bên dưới",
-                        color = TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    // Chưa mở trang nào thì khung chính đã nói chuyện này (trạng thái trống)
+                    if (targetChosen) {
+                        Text(
+                            text = if (loadingPorts) "Đang quét cổng…" else "Chưa thấy cổng nào đang mở",
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            maxLines = 1,
+                        )
+                    }
                 } else {
                     listeningPorts.forEach { pItem ->
-                        val selected = pItem.port == activePort
-                        Row(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .surfaceCard(
-                                    radius = 9.dp,
-                                    bg = if (selected) CodexGreen.copy(alpha = 0.16f) else CardSurface,
-                                    borderColor = if (selected) CodexGreen.copy(alpha = 0.55f) else Hairline,
-                                )
-                                .clickable {
-                                    navigateWebView(port = pItem.port, path = "/")
-                                }
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatusDot(if (selected) CodexGreen else TextMuted, size = 6.dp)
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = ":${pItem.port}",
-                                color = if (selected) CodexGreen else TextPrimary,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                style = TextStyle(fontFeatureSettings = "tnum"),
-                            )
-                            if (pItem.process.isNotBlank()) {
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = pItem.process.take(12),
-                                    color = TextSecondary,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                        }
+                        val process = pItem.process.trim().take(12)
+                        ChoiceChip(
+                            label = if (process.isEmpty()) ":${pItem.port}" else ":${pItem.port} · $process",
+                            selected = targetChosen && pItem.port == activePort,
+                            onClick = { navigateWebView(port = pItem.port, path = "/") },
+                            mono = true,
+                        )
                     }
                 }
             }
 
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(12.dp))
 
-            // Công tắc Tự tải lại khi Agent sửa tệp
+            // Công tắc tự tải lại khi agent sửa tệp: chạm cả chữ lẫn công tắc
             Row(
                 modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = if (autoReloadOnFileChange) ClaudeAmber.copy(alpha = 0.15f) else CardSurface,
-                        borderColor = if (autoReloadOnFileChange) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .toggleable(
+                        value = autoReloadOnFileChange,
+                        role = Role.Switch,
+                        onValueChange = { autoReloadOnFileChange = it },
                     )
-                    .clickable { autoReloadOnFileChange = !autoReloadOnFileChange }
-                    .padding(horizontal = 11.dp),
+                    .padding(start = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                StatusDot(
-                    color = if (autoReloadOnFileChange) StatusGreen else TextMuted,
-                    size = 6.dp,
-                )
-                Spacer(Modifier.width(6.dp))
                 Text(
                     text = "Tự tải lại khi sửa tệp",
-                    color = if (autoReloadOnFileChange) TextPrimary else TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
+                    color = TextSecondary,
+                    fontSize = TextSize.body,
+                    maxLines = 1,
+                )
+                Spacer(Modifier.width(4.dp))
+                AppSwitch(
+                    checked = autoReloadOnFileChange,
+                    onCheckedChange = { autoReloadOnFileChange = it },
+                    modifier = Modifier.clearAndSetSemantics { },
                 )
             }
 
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(onClick = onOpenCommandPalette),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp)
-            }
+            Spacer(Modifier.width(4.dp))
+            AppIconButton(icon = Ic.SEARCH, onClick = onOpenCommandPalette, contentDescription = "Bảng lệnh")
         }
         HDivider()
 
-        // Hàng 2: Thanh địa chỉ (Back, Forward, Cổng :Port, Đường dẫn /Path, Tải lại, Mở trình duyệt) + Khung nhìn (390 | 820 | Full)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardSurface)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            // Back
-            Box(
-                modifier = Modifier
-                    .size(34.dp)
-                    .surfaceCard(radius = 8.dp, bg = CodeSurface)
-                    .clickable(enabled = canGoBack) { webViewInstance?.goBack() },
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(
-                    d = Ic.BACK,
-                    color = if (canGoBack) TextPrimary else TextMuted.copy(alpha = 0.4f),
-                    size = 15.dp,
-                )
+        // Hàng 2: thanh địa chỉ (lùi, tới, cổng, đường dẫn, tải lại) + khung nhìn + cách kết nối + mở trình duyệt.
+        // Đủ rộng thì ô đường dẫn giãn hết chỗ trống; hẹp thì cả hàng cuộn ngang.
+        val addressScroll = rememberScrollState()
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val roomy = maxWidth >= 860.dp
+            val goToInput = {
+                val p = portInput.toIntOrNull() ?: activePort
+                navigateWebView(port = p, path = pathInput)
             }
-
-            // Ô nhập Cổng (Port)
             Row(
                 modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = CodeSurface,
-                        borderColor = ClaudeAmber.copy(alpha = 0.45f),
-                    )
-                    .padding(horizontal = 10.dp),
+                    .fillMaxWidth()
+                    .let { if (roomy) it else it.horizontalScroll(addressScroll) }
+                    .padding(horizontal = 12.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "Cổng :",
-                    color = TextMuted,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
+                AppIconButton(
+                    icon = Ic.BACK,
+                    onClick = { webViewInstance?.goBack() },
+                    enabled = targetChosen && canGoBack,
+                    contentDescription = "Trang trước",
                 )
-                BasicTextField(
+                AppIconButton(
+                    icon = Ic.SEND,
+                    onClick = { webViewInstance?.goForward() },
+                    enabled = targetChosen && canGoForward,
+                    contentDescription = "Trang sau",
+                )
+
+                // Ô nhập cổng
+                AppTextField(
                     value = portInput,
                     onValueChange = { raw ->
                         portInput = raw.filter { it.isDigit() }.take(5)
                     },
-                    singleLine = true,
+                    modifier = Modifier.width(104.dp),
+                    placeholder = "Cổng",
+                    mono = true,
+                    icon = Ic.PLUG,
                     keyboardOptions = KeyboardOptions(
                         keyboardType = KeyboardType.Number,
                         imeAction = ImeAction.Go,
                     ),
-                    keyboardActions = KeyboardActions(
-                        onGo = {
-                            val p = portInput.toIntOrNull() ?: activePort
-                            navigateWebView(port = p, path = pathInput)
-                        },
-                    ),
-                    textStyle = TextStyle(
-                        color = ClaudeAmber,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        fontFeatureSettings = "tnum",
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    modifier = Modifier.width(54.dp),
+                    keyboardActions = KeyboardActions(onGo = { goToInput() }),
                 )
-            }
 
-            // Ô nhập Đường dẫn (Path)
-            Row(
-                modifier = Modifier
-                    .width(240.dp)
-                    .height(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CodeSurface)
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                BasicTextField(
+                // Ô nhập đường dẫn
+                AppTextField(
                     value = pathInput,
                     onValueChange = { pathInput = it },
-                    singleLine = true,
+                    modifier = if (roomy) Modifier.weight(1f) else Modifier.width(240.dp),
+                    placeholder = "/",
+                    mono = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                    keyboardActions = KeyboardActions(
-                        onGo = {
-                            val p = portInput.toIntOrNull() ?: activePort
-                            navigateWebView(port = p, path = pathInput)
-                        },
-                    ),
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    modifier = Modifier.weight(1f),
+                    keyboardActions = KeyboardActions(onGo = { goToInput() }),
+                    trailing = {
+                        AppIconButton(
+                            icon = Ic.CHEVRON_RIGHT,
+                            onClick = { goToInput() },
+                            iconSize = 16.dp,
+                            contentDescription = "Mở địa chỉ",
+                        )
+                    },
                 )
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(ClaudeAmber)
-                        .clickable {
-                            val p = portInput.toIntOrNull() ?: activePort
-                            navigateWebView(port = p, path = pathInput)
-                        }
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    Text(
-                        text = "Đi",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
 
-            // Nút Tải lại (Reload)
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = ElevatedSurface)
-                    .clickable {
-                        autoReloadBanner = null
-                        refreshListeningPorts(autoPickIfCurrentClosed = false)
-                        val p = portInput.toIntOrNull() ?: activePort
-                        if (p != activePort || normalizePath(pathInput) != activePath) {
-                            navigateWebView(port = p, path = pathInput)
+                // Tải lại (chưa mở trang nào thì chỉ quét lại cổng)
+                AppIconButton(
+                    icon = Ic.REFRESH,
+                    onClick = {
+                        if (!targetChosen) {
+                            refreshListeningPorts(autoPickIfCurrentClosed = true)
                         } else {
-                            webViewInstance?.reload()
+                            refreshListeningPorts(autoPickIfCurrentClosed = false)
+                            val p = portInput.toIntOrNull() ?: activePort
+                            if (p != activePort || normalizePath(pathInput) != activePath) {
+                                navigateWebView(port = p, path = pathInput)
+                            } else {
+                                webViewInstance?.reload()
+                            }
                         }
-                    }
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (pageLoading) {
-                    SpinningRing(color = ClaudeAmber, size = 14.dp, stroke = 1.8.dp)
-                } else {
-                    LineIcon(Ic.REFRESH, ClaudeAmber, size = 14.dp)
-                }
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Tải lại",
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    },
+                    contentDescription = if (targetChosen) "Tải lại" else "Quét lại cổng",
                 )
-            }
 
-            // Bộ chọn kích thước khung nhìn (Phone 390 | Tablet 820 | Full)
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CodeSurface)
-                    .padding(horizontal = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+                Spacer(Modifier.width(4.dp))
+                VDivider(Modifier.height(24.dp))
+                Spacer(Modifier.width(4.dp))
+
+                // Chiều rộng khung nhìn; số dp thật hiện ở đầu khung
                 listOf(
-                    "phone" to "Điện thoại 390",
-                    "tablet" to "Tablet 820",
+                    "phone" to "Điện thoại",
+                    "tablet" to "Tablet",
                     "full" to "Toàn màn",
                 ).forEach { (id, label) ->
-                    val active = widthPreset == id
-                    Box(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (active) ClaudeAmber else Color.Transparent)
-                            .clickable { widthPreset = id }
-                            .padding(horizontal = 9.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) Color(0xFF0B0C0E) else TextSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                        )
-                    }
+                    ChoiceChip(
+                        label = label,
+                        selected = widthPreset == id,
+                        onClick = { widthPreset = id },
+                    )
                 }
-            }
 
-            // Chuyển đổi Proxy Daemon (/api/preview/:port) vs Trực tiếp (127.0.0.1)
-            Box(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = if (useDaemonProxy) CodeSurface else ElevatedSurface,
-                    )
-                    .clickable {
-                        val nextProxy = !useDaemonProxy
-                        useDaemonProxy = nextProxy
-                        navigateWebView(port = activePort, path = activePath, viaProxy = nextProxy)
-                    }
-                    .padding(horizontal = 10.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = if (useDaemonProxy) "Proxy /api/preview" else "Trực tiếp 127.0.0.1",
-                    color = if (useDaemonProxy) CodexGreen else GeminiBlue,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+                Spacer(Modifier.width(4.dp))
+                VDivider(Modifier.height(24.dp))
+                Spacer(Modifier.width(4.dp))
 
-            // Mở trong trình duyệt ngoài
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = ClaudeAmber.copy(alpha = 0.15f),
-                        borderColor = ClaudeAmber.copy(alpha = 0.45f),
+                // Cách kết nối: proxy của daemon (/api/preview/:port) hay nối thẳng 127.0.0.1
+                listOf(true to "Qua daemon", false to "Trực tiếp").forEach { (viaProxy, label) ->
+                    ChoiceChip(
+                        label = label,
+                        selected = useDaemonProxy == viaProxy,
+                        onClick = {
+                            if (useDaemonProxy != viaProxy) {
+                                useDaemonProxy = viaProxy
+                                if (targetChosen) {
+                                    navigateWebView(port = activePort, path = activePath, viaProxy = viaProxy)
+                                }
+                            }
+                        },
                     )
-                    .clickable { openExternalBrowser() }
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.EXTERNAL_LINK, ClaudeAmber, size = 14.dp)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Mở trình duyệt",
-                    color = ClaudeAmber,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
+                }
+
+                // Mở trong trình duyệt ngoài
+                AppIconButton(
+                    icon = Ic.EXTERNAL_LINK,
+                    onClick = { openExternalBrowser() },
+                    contentDescription = "Mở trong trình duyệt",
                 )
             }
         }
         HDivider()
 
-        // Thanh tiến trình tải trang mỏng
-        if (pageLoading && loadProgress in 1..99) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(2.dp)
-                    .background(Hairline),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxHeight()
-                        .fillMaxWidth((loadProgress / 100f).coerceIn(0.05f, 1f))
-                        .background(ClaudeAmber),
-                )
+        val errorText = lastErrorMsg
+        if (errorText != null) {
+            // Chỉ gợi ý đổi cách kết nối khi việc đó có thể giúp (cổng hệ thống thì không)
+            val portBlocked = activePort in BlockedPreviewPorts
+            val switchLabel = when {
+                portBlocked -> null
+                useDaemonProxy -> "Thử trực tiếp"
+                else -> "Qua daemon"
             }
+            InlineNotice(
+                text = errorText,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                kind = NoticeKind.Error,
+                onDismiss = { lastErrorMsg = null },
+                action = if (switchLabel == null) null else {
+                    {
+                        AppButton(
+                            label = switchLabel,
+                            onClick = {
+                                val nextProxy = !useDaemonProxy
+                                useDaemonProxy = nextProxy
+                                lastErrorMsg = null
+                                navigateWebView(port = activePort, path = activePath, viaProxy = nextProxy)
+                            },
+                            kind = ButtonKind.Ghost,
+                            compact = true,
+                        )
+                    }
+                },
+            )
         }
 
-        if (autoReloadBanner != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(StatusGreen.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 6.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(StatusGreen, size = 6.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = autoReloadBanner.orEmpty(),
-                    color = StatusGreen,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "Đóng",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { autoReloadBanner = null },
-                )
-            }
-            HDivider()
-        }
-
-        if (lastErrorMsg != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(DangerRed.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 15.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = lastErrorMsg.orEmpty(),
-                    color = DangerRed,
-                    fontSize = 12.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "Thử trực tiếp 127.0.0.1",
-                    color = ClaudeAmber,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable {
-                        useDaemonProxy = false
-                        lastErrorMsg = null
-                        navigateWebView(port = activePort, path = activePath, viaProxy = false)
-                    },
-                )
-                Spacer(Modifier.width(10.dp))
-                Text(
-                    text = "Đóng",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { lastErrorMsg = null },
-                )
-            }
-            HDivider()
-        }
-
-        // Khung chứa WebView theo preset chiều rộng (390dp | 820dp | Full)
-        Box(
+        // Khung chứa WebView theo preset chiều rộng (390dp | 820dp | Full), không rộng hơn chỗ thật có
+        BoxWithConstraints(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .background(CodeSurface)
-                .padding(
-                    horizontal = if (widthPreset == "full") 0.dp else 12.dp,
-                    vertical = if (widthPreset == "full") 0.dp else 10.dp,
-                ),
+                .padding(if (widthPreset == "full" || !targetChosen) 0.dp else 12.dp),
             contentAlignment = Alignment.TopCenter,
         ) {
-            val frameModifier = when (widthPreset) {
-                "phone" -> Modifier
-                    .width(390.dp)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(14.dp))
-                    .border(1.5.dp, ClaudeAmber.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                "tablet" -> Modifier
-                    .width(820.dp)
-                    .fillMaxHeight()
-                    .clip(RoundedCornerShape(14.dp))
-                    .border(1.5.dp, GeminiBlue.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
-                else -> Modifier.fillMaxSize()
-            }
-
-            Column(modifier = frameModifier.background(Color.White)) {
-                if (widthPreset != "full") {
+            if (!targetChosen) {
+                if (!portsScanned || loadingPorts) {
                     Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(PanelBg)
-                            .padding(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier.align(Alignment.Center),
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(width = 36.dp, height = 4.dp)
-                                .clip(CircleShape)
-                                .background(Hairline),
-                        )
-                        Spacer(Modifier.width(8.dp))
+                        SpinningRing(size = 14.dp, stroke = 1.8.dp)
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            text = if (widthPreset == "phone") "Khung Điện thoại · 390 dp" else "Khung Máy tính bảng · 820 dp",
-                            color = TextMuted,
-                            fontSize = 10.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
+                            text = "Đang tìm dev server…",
+                            color = TextSecondary,
+                            fontSize = TextSize.body,
                         )
                     }
+                } else {
+                    EmptyState(
+                        title = "Chưa có dev server nào đang chạy",
+                        modifier = Modifier.align(Alignment.Center),
+                        hint = "Chạy npm run dev trong Terminal, hoặc nhập cổng ở thanh địa chỉ",
+                        icon = Ic.GLOBE,
+                        action = {
+                            AppButton(
+                                label = "Quét lại",
+                                onClick = { refreshListeningPorts(autoPickIfCurrentClosed = true) },
+                                icon = Ic.REFRESH,
+                                loading = loadingPorts,
+                            )
+                        },
+                    )
+                }
+            } else {
+                val presetWidth = when (widthPreset) {
+                    "phone" -> 390.dp
+                    "tablet" -> 820.dp
+                    else -> null
+                }
+                val frameWidth = presetWidth?.let { minOf(it, maxWidth) }
+                val frameShape = RoundedCornerShape(Radius.lg)
+                val frameModifier = if (frameWidth == null) {
+                    Modifier.fillMaxSize()
+                } else {
+                    Modifier
+                        .width(frameWidth)
+                        .fillMaxHeight()
+                        .clip(frameShape)
+                        .border(1.dp, Hairline, frameShape)
                 }
 
-                AndroidView(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    factory = { ctx ->
-                        WebView(ctx).apply {
-                            layoutParams = ViewGroup.LayoutParams(
-                                ViewGroup.LayoutParams.MATCH_PARENT,
-                                ViewGroup.LayoutParams.MATCH_PARENT,
+                Column(modifier = frameModifier.background(Color.White)) {
+                    if (frameWidth != null && presetWidth != null) {
+                        val realDp = frameWidth.value.roundToInt()
+                        val presetName = if (widthPreset == "phone") "Điện thoại" else "Tablet"
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(PanelBg)
+                                .padding(horizontal = 12.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.Center,
+                        ) {
+                            Text(
+                                text = if (frameWidth < presetWidth) {
+                                    "$presetName · $realDp dp (hẹp hơn ${presetWidth.value.roundToInt()})"
+                                } else {
+                                    "$presetName · $realDp dp"
+                                },
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                             )
-                            settings.apply {
-                                javaScriptEnabled = true
-                                domStorageEnabled = true
-                                databaseEnabled = true
-                                loadsImagesAutomatically = true
-                                useWideViewPort = true
-                                loadWithOverviewMode = true
-                                builtInZoomControls = true
-                                displayZoomControls = false
-                                mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
-                                cacheMode = WebSettings.LOAD_DEFAULT
-                            }
-                            webChromeClient = object : WebChromeClient() {
-                                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                    loadProgress = newProgress
-                                }
+                        }
+                    }
 
-                                override fun onReceivedTitle(view: WebView?, title: String?) {
-                                    pageTitle = title.orEmpty()
-                                }
-                            }
-                            webViewClient = object : WebViewClient() {
-                                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                    pageLoading = true
-                                    canGoBack = view?.canGoBack() == true
-                                    canGoForward = view?.canGoForward() == true
-                                }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                    ) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                WebView(ctx).apply {
+                                    layoutParams = ViewGroup.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                    )
+                                    settings.apply {
+                                        javaScriptEnabled = true
+                                        domStorageEnabled = true
+                                        databaseEnabled = true
+                                        loadsImagesAutomatically = true
+                                        useWideViewPort = true
+                                        loadWithOverviewMode = true
+                                        builtInZoomControls = true
+                                        displayZoomControls = false
+                                        mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                                        cacheMode = WebSettings.LOAD_DEFAULT
+                                    }
+                                    webChromeClient = object : WebChromeClient() {
+                                        override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                                            loadProgress = newProgress
+                                        }
 
-                                override fun onPageFinished(view: WebView?, url: String?) {
-                                    pageLoading = false
-                                    canGoBack = view?.canGoBack() == true
-                                    canGoForward = view?.canGoForward() == true
-                                }
-
-                                override fun onReceivedError(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                    error: WebResourceError?,
-                                ) {
-                                    if (request?.isForMainFrame == true) {
-                                        pageLoading = false
-                                        val desc = error?.description?.toString().orEmpty()
-                                        if (desc.isNotBlank()) {
-                                            lastErrorMsg = "Không tải được trang (:$activePort$activePath): $desc"
+                                        override fun onReceivedTitle(view: WebView?, title: String?) {
+                                            pageTitle = title.orEmpty()
                                         }
                                     }
-                                }
-
-                                override fun shouldInterceptRequest(
-                                    view: WebView?,
-                                    request: WebResourceRequest?,
-                                ): WebResourceResponse? {
-                                    val req = request ?: return null
-                                    if (!req.method.equals("GET", ignoreCase = true)) return null
-                                    val cleanBase = daemonUrl.trim().trimEnd('/')
-                                    val reqUrl = req.url?.toString().orEmpty()
-                                    if (!reqUrl.startsWith(cleanBase) || daemonToken.isBlank()) return null
-
-                                    // Nếu tài nguyên con gọi đường dẫn tuyệt đối gốc (vd: /src/main.tsx của Vite),
-                                    // ánh xạ về /api/preview/:activePort/... kèm Bearer token của daemon.
-                                    val suffix = reqUrl.removePrefix(cleanBase)
-                                    val effectiveUrl = when {
-                                        suffix.startsWith("/api/preview/") -> reqUrl
-                                        !suffix.startsWith("/api/") -> "$cleanBase/api/preview/$activePort${if (suffix.startsWith("/")) suffix else "/$suffix"}"
-                                        else -> return null
-                                    }
-
-                                    var conn: HttpURLConnection? = null
-                                    return try {
-                                        conn = (URL(effectiveUrl).openConnection() as HttpURLConnection).apply {
-                                            requestMethod = "GET"
-                                            connectTimeout = 6000
-                                            readTimeout = 15000
-                                            setRequestProperty("Authorization", "Bearer ${daemonToken.trim()}")
-                                            req.requestHeaders["Accept"]?.let { setRequestProperty("Accept", it) }
-                                            req.requestHeaders["User-Agent"]?.let { setRequestProperty("User-Agent", it) }
+                                    webViewClient = object : WebViewClient() {
+                                        override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                            pageLoading = true
+                                            canGoBack = view?.canGoBack() == true
+                                            canGoForward = view?.canGoForward() == true
                                         }
-                                        val status = conn.responseCode
-                                        val rawContentType = conn.contentType ?: "text/html; charset=utf-8"
-                                        val mime = rawContentType.substringBefore(';').trim().ifEmpty { "text/plain" }
-                                        val charset = rawContentType.substringAfter("charset=", "utf-8").substringBefore(';').trim().ifEmpty { "utf-8" }
-                                        val stream = try {
-                                            if (status in 200..299) conn.inputStream else conn.errorStream
-                                        } catch (_: Exception) {
-                                            conn.errorStream
+
+                                        override fun onPageFinished(view: WebView?, url: String?) {
+                                            pageLoading = false
+                                            canGoBack = view?.canGoBack() == true
+                                            canGoForward = view?.canGoForward() == true
                                         }
-                                        val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
-                                        val respHeaders = mutableMapOf<String, String>()
-                                        conn.headerFields?.forEach { (k, v) ->
-                                            if (k != null && !v.isNullOrEmpty()) {
-                                                respHeaders[k] = v.joinToString(", ")
+
+                                        override fun onReceivedError(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                            error: WebResourceError?,
+                                        ) {
+                                            if (request?.isForMainFrame == true) {
+                                                pageLoading = false
+                                                val desc = error?.description?.toString().orEmpty()
+                                                if (desc.isNotBlank()) {
+                                                    lastErrorMsg = "Không tải được trang (:$activePort$activePath): $desc"
+                                                }
                                             }
                                         }
-                                        val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: if (status in 200..299) "OK" else "Error"
-                                        WebResourceResponse(
-                                            mime,
-                                            charset,
-                                            status,
-                                            reason,
-                                            respHeaders,
-                                            ByteArrayInputStream(bytes),
-                                        )
-                                    } catch (_: Exception) {
-                                        null
-                                    } finally {
-                                        try {
-                                            conn?.disconnect()
-                                        } catch (_: Exception) {
+
+                                        override fun shouldInterceptRequest(
+                                            view: WebView?,
+                                            request: WebResourceRequest?,
+                                        ): WebResourceResponse? {
+                                            val req = request ?: return null
+                                            if (!req.method.equals("GET", ignoreCase = true)) return null
+                                            val cleanBase = daemonUrl.trim().trimEnd('/')
+                                            val reqUrl = req.url?.toString().orEmpty()
+                                            if (!reqUrl.startsWith(cleanBase) || daemonToken.isBlank()) return null
+
+                                            // Nếu tài nguyên con gọi đường dẫn tuyệt đối gốc (vd: /src/main.tsx của Vite),
+                                            // ánh xạ về /api/preview/:activePort/... kèm Bearer token của daemon.
+                                            val suffix = reqUrl.removePrefix(cleanBase)
+                                            val effectiveUrl = when {
+                                                suffix.startsWith("/api/preview/") -> reqUrl
+                                                !suffix.startsWith("/api/") -> "$cleanBase/api/preview/$activePort${if (suffix.startsWith("/")) suffix else "/$suffix"}"
+                                                else -> return null
+                                            }
+
+                                            var conn: HttpURLConnection? = null
+                                            return try {
+                                                conn = (URL(effectiveUrl).openConnection() as HttpURLConnection).apply {
+                                                    requestMethod = "GET"
+                                                    connectTimeout = 6000
+                                                    readTimeout = 15000
+                                                    setRequestProperty("Authorization", "Bearer ${daemonToken.trim()}")
+                                                    req.requestHeaders["Accept"]?.let { setRequestProperty("Accept", it) }
+                                                    req.requestHeaders["User-Agent"]?.let { setRequestProperty("User-Agent", it) }
+                                                }
+                                                val status = conn.responseCode
+                                                val rawContentType = conn.contentType ?: "text/html; charset=utf-8"
+                                                val mime = rawContentType.substringBefore(';').trim().ifEmpty { "text/plain" }
+                                                val charset = rawContentType.substringAfter("charset=", "utf-8").substringBefore(';').trim().ifEmpty { "utf-8" }
+                                                val stream = try {
+                                                    if (status in 200..299) conn.inputStream else conn.errorStream
+                                                } catch (_: Exception) {
+                                                    conn.errorStream
+                                                }
+                                                val bytes = stream?.use { it.readBytes() } ?: ByteArray(0)
+                                                val respHeaders = mutableMapOf<String, String>()
+                                                conn.headerFields?.forEach { (k, v) ->
+                                                    if (k != null && !v.isNullOrEmpty()) {
+                                                        respHeaders[k] = v.joinToString(", ")
+                                                    }
+                                                }
+                                                val reason = conn.responseMessage?.takeIf { it.isNotBlank() } ?: if (status in 200..299) "OK" else "Error"
+                                                WebResourceResponse(
+                                                    mime,
+                                                    charset,
+                                                    status,
+                                                    reason,
+                                                    respHeaders,
+                                                    ByteArrayInputStream(bytes),
+                                                )
+                                            } catch (_: Exception) {
+                                                null
+                                            } finally {
+                                                try {
+                                                    conn?.disconnect()
+                                                } catch (_: Exception) {
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    webViewInstance = this
+                                    // Cổng hệ thống: navigateWebView đã báo lỗi, không tải
+                                    if (activePort !in BlockedPreviewPorts) {
+                                        val initUrl = buildTargetUrl(activePort, activePath, useDaemonProxy)
+                                        if (useDaemonProxy && daemonToken.isNotBlank()) {
+                                            loadUrl(initUrl, mapOf("Authorization" to "Bearer ${daemonToken.trim()}"))
+                                        } else {
+                                            loadUrl(initUrl)
                                         }
                                     }
                                 }
-                            }
-
-                            webViewInstance = this
-                            val initUrl = buildTargetUrl(activePort, activePath, useDaemonProxy)
-                            if (useDaemonProxy && daemonToken.isNotBlank()) {
-                                loadUrl(initUrl, mapOf("Authorization" to "Bearer ${daemonToken.trim()}"))
-                            } else {
-                                loadUrl(initUrl)
+                            },
+                        )
+                        // Thanh tiến trình tải trang: nằm đè lên đầu khung, không đẩy trang xuống
+                        if (pageLoading && loadProgress in 1..99) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .fillMaxWidth()
+                                    .height(2.dp)
+                                    .background(Hairline),
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxHeight()
+                                        .fillMaxWidth((loadProgress / 100f).coerceIn(0.05f, 1f))
+                                        .background(ClaudeAmber),
+                                )
                             }
                         }
-                    },
-                )
+                    }
+                }
             }
         }
     }

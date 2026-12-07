@@ -9,9 +9,21 @@ import android.os.ParcelFileDescriptor
 import android.util.LruCache
 import android.util.Xml
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.positionChanged
+import androidx.compose.ui.layout.onSizeChanged
+import kotlinx.coroutines.delay
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTransformGestures
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -35,7 +47,6 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -55,7 +66,6 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
@@ -66,13 +76,13 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withStyle
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
@@ -108,6 +118,9 @@ fun isSpreadsheetExtension(ext: String): Boolean {
 
 private const val MAX_SHEET_ROWS = 5000
 private const val MAX_SHEET_COLS = 100
+
+/** Giới hạn dung lượng tệp mà daemon trả về cho trình xem. */
+private const val MAX_VIEWER_FETCH_BYTES = 32L * 1024L * 1024L
 
 // ───────────────────────────── Kiểm tra FileProvider & Mở ứng dụng ngoài ─────────────────────────────
 
@@ -173,6 +186,85 @@ private fun openBytesWithExternalApp(
 
 // ───────────────────────────── Header chung cho mọi Trình xem tài liệu ─────────────────────────────
 
+/** Tên loại tệp hiện ở dòng phụ của thanh công cụ, cạnh dung lượng. */
+private fun documentKindLabel(ext: String, fallback: String = "Tệp"): String {
+    return when (ext.trim().lowercase()) {
+        "pdf" -> "PDF"
+        "docx" -> "Word"
+        "odt" -> "ODT"
+        "xlsx" -> "Excel"
+        "ods" -> "ODS"
+        "csv" -> "CSV"
+        "tsv" -> "TSV"
+        "pptx" -> "PowerPoint"
+        "png" -> "PNG"
+        "jpg", "jpeg" -> "JPEG"
+        "webp" -> "WebP"
+        "gif" -> "GIF"
+        "bmp" -> "BMP"
+        "svg" -> "SVG"
+        "ico" -> "ICO"
+        "heic", "heif" -> "HEIC"
+        else -> fallback
+    }
+}
+
+/** Chi tiết lỗi gốc để nối vào câu báo lỗi; rỗng nếu ngoại lệ không kèm thông điệp. */
+private fun errorDetail(err: Throwable): String {
+    val msg = err.message?.trim().orEmpty()
+    return if (msg.isEmpty()) "" else " ($msg)"
+}
+
+/** Chú thích mờ trên thanh công cụ của trình xem: trang X/Y, kích thước, số dòng. */
+@Composable
+private fun ViewerCaption(text: String) {
+    Text(
+        text = text,
+        color = TextMuted,
+        fontSize = TextSize.caption,
+        style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+        maxLines = 1,
+    )
+}
+
+/**
+ * Mở tệp bằng ứng dụng khác. `null` khi app không khai báo FileProvider hoặc chưa có dữ liệu:
+ * khi đó không gợi ý "mở bằng ứng dụng khác" ở bất kỳ đâu (DV-1).
+ */
+private class ExternalOpenAction(val open: () -> Unit)
+
+@Composable
+private fun rememberExternalOpenAction(
+    fileName: String,
+    extension: String,
+    rawBytes: ByteArray?,
+    onError: (String) -> Unit,
+): ExternalOpenAction? {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    val providerAuthority = remember(context) { findDeclaredFileProviderAuthority(context) }
+    if (providerAuthority == null || rawBytes == null || rawBytes.isEmpty()) return null
+    return ExternalOpenAction {
+        scope.launch {
+            val res = withContext(Dispatchers.IO) {
+                openBytesWithExternalApp(
+                    context = context,
+                    authority = providerAuthority,
+                    fileName = fileName,
+                    ext = extension,
+                    bytes = rawBytes,
+                )
+            }
+            res.onFailure { err ->
+                onError("Không mở được bằng ứng dụng khác${errorDetail(err)}.")
+            }
+        }
+    }
+}
+
+/** Câu gợi ý nối vào lỗi chỉ khi thật sự mở được bằng ứng dụng khác. */
+private const val EXTERNAL_OPEN_HINT = "Thử mở bằng ứng dụng khác."
+
 @Composable
 fun DocumentViewerHeaderBar(
     fileName: String,
@@ -182,113 +274,57 @@ fun DocumentViewerHeaderBar(
     extension: String,
     extraControls: @Composable () -> Unit = {},
 ) {
-    val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val providerAuthority = remember(context) { findDeclaredFileProviderAuthority(context) }
     var externalOpenError by remember { mutableStateOf<String?>(null) }
+    val externalOpen = rememberExternalOpenAction(fileName, extension, rawBytes) { externalOpenError = it }
+    val sizeLabel = formatByteSize(fileSize.takeIf { it > 0L } ?: (rawBytes?.size?.toLong() ?: 0L))
 
-    Column(Modifier.fillMaxWidth().background(PanelBg)) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
-                .padding(horizontal = 14.dp, vertical = 6.dp),
+                .heightIn(min = 52.dp)
+                .padding(start = 16.dp, end = 12.dp, top = 6.dp, bottom = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(ClaudeAmber.copy(alpha = 0.16f))
-                    .border(1.dp, ClaudeAmber.copy(alpha = 0.45f), RoundedCornerShape(6.dp))
-                    .padding(horizontal = 8.dp, vertical = 3.dp),
-            ) {
-                Text(
-                    text = badgeLabel,
-                    color = ClaudeAmber,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-            Spacer(Modifier.width(10.dp))
             Column(Modifier.weight(1f)) {
                 Text(
                     text = fileName,
                     color = TextPrimary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 Text(
-                    text = formatByteSize(fileSize.takeIf { it > 0L } ?: (rawBytes?.size?.toLong() ?: 0L)),
+                    text = if (badgeLabel.isBlank()) sizeLabel else "$badgeLabel · $sizeLabel",
                     color = TextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+                    maxLines = 1,
                 )
             }
+            Spacer(Modifier.width(8.dp))
 
             extraControls()
 
-            if (providerAuthority != null && rawBytes != null && rawBytes.isNotEmpty()) {
-                Spacer(Modifier.width(8.dp))
-                Row(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .surfaceCard(radius = 9.dp, bg = CardSurface)
-                        .clickable {
-                            scope.launch {
-                                val res = withContext(Dispatchers.IO) {
-                                    openBytesWithExternalApp(
-                                        context = context,
-                                        authority = providerAuthority,
-                                        fileName = fileName,
-                                        ext = extension,
-                                        bytes = rawBytes,
-                                    )
-                                }
-                                res.onFailure { err ->
-                                    externalOpenError = "Không mở được ứng dụng ngoài: ${err.message}"
-                                }
-                            }
-                        }
-                        .padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.EXTERNAL_LINK, ClaudeAmber, size = 14.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Mở bằng ứng dụng khác",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
+            if (externalOpen != null) {
+                Spacer(Modifier.width(4.dp))
+                AppIconButton(
+                    icon = Ic.EXTERNAL_LINK,
+                    onClick = externalOpen.open,
+                    contentDescription = "Mở bằng ứng dụng khác",
+                )
             }
         }
-        if (externalOpenError != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(DangerRed.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = externalOpenError.orEmpty(),
-                    color = DangerRed,
-                    fontSize = 11.5.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "Đóng",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { externalOpenError = null },
-                )
-            }
+        externalOpenError?.let { msg ->
+            InlineNotice(
+                text = msg,
+                kind = NoticeKind.Error,
+                onDismiss = { externalOpenError = null },
+                modifier = Modifier.padding(start = 16.dp, end = 12.dp, bottom = 8.dp),
+            )
         }
         HDivider()
     }
@@ -304,6 +340,12 @@ fun DocumentViewerPane(
     tab: OpenEditorTab,
     onReload: () -> Unit,
     onSwitchToTextEditor: (() -> Unit)? = null,
+    /**
+     * Nút của màn chứa (ví dụ "Hỏi agent"), đặt cuối thanh công cụ của trình xem, trước nút
+     * "Mở bằng ứng dụng khác". Khác `null` nghĩa là màn chứa đã bỏ thanh tiêu đề riêng, nên
+     * trạng thái đang tải / lỗi cũng hiện thanh công cụ (tên, loại, dung lượng) để nút không mất.
+     */
+    extraControls: (@Composable () -> Unit)? = null,
 ) {
     val ext = tab.extension.lowercase()
     var rawBytes by remember(tab.path, tab.mtime) { mutableStateOf<ByteArray?>(null) }
@@ -326,28 +368,54 @@ fun DocumentViewerPane(
         } else if ((ext == "csv" || ext == "tsv" || ext == "svg") && tab.currentText.isNotEmpty()) {
             rawBytes = tab.currentText.toByteArray(Charsets.UTF_8)
         } else if (!tab.isImage || tab.imageBitmap == null) {
-            loadError = "Không tải được dữ liệu tệp (${tab.name}). Kiểm tra kết nối hoặc giới hạn 32 MB."
+            // Một nguyên nhân rõ ràng: vượt giới hạn dung lượng, hoặc mất kết nối
+            loadError = if (tab.size > MAX_VIEWER_FETCH_BYTES) {
+                "Tệp nặng ${formatByteSize(tab.size)}, vượt giới hạn 32 MB của trình xem."
+            } else {
+                "Kiểm tra kết nối tới daemon rồi tải lại."
+            }
+        }
+    }
+
+    // Thanh công cụ tối thiểu cho trạng thái đang tải / lỗi khi màn chứa không có tiêu đề riêng
+    val stateHeader: @Composable () -> Unit = {
+        if (extraControls != null) {
+            DocumentViewerHeaderBar(
+                fileName = tab.name,
+                fileSize = tab.size,
+                badgeLabel = documentKindLabel(ext, fallback = if (tab.isImage) "Ảnh" else "Tệp"),
+                rawBytes = null,
+                extension = ext,
+                extraControls = extraControls,
+            )
         }
     }
 
     when {
         loadingBytes && rawBytes == null && tab.imageBitmap == null -> {
-            DocumentLoadingState(fileName = tab.name)
+            Column(Modifier.fillMaxSize().background(ObsidianBg)) {
+                stateHeader()
+                DocumentLoadingState(fileName = tab.name)
+            }
         }
         loadError != null && rawBytes == null && tab.imageBitmap == null -> {
-            DocumentErrorState(
-                fileName = tab.name,
-                message = loadError.orEmpty(),
-                onRetry = {
-                    reloadNonce++
-                    onReload()
-                },
-            )
+            Column(Modifier.fillMaxSize().background(ObsidianBg)) {
+                stateHeader()
+                DocumentErrorState(
+                    title = "Không tải được ${tab.name}",
+                    hint = loadError.orEmpty(),
+                    onRetry = {
+                        reloadNonce++
+                        onReload()
+                    },
+                )
+            }
         }
         ext in SupportedImageViewerExtensions -> {
             RichImageViewer(
                 tab = tab,
                 rawBytes = rawBytes,
+                headerActions = extraControls,
             )
         }
         ext == "pdf" -> {
@@ -358,9 +426,13 @@ fun DocumentViewerPane(
                     fileSize = tab.size.takeIf { it > 0L } ?: bytes.size.toLong(),
                     rawBytes = bytes,
                     onRetry = { reloadNonce++ },
+                    headerActions = extraControls,
                 )
             } else {
-                DocumentLoadingState(fileName = tab.name)
+                Column(Modifier.fillMaxSize().background(ObsidianBg)) {
+                    stateHeader()
+                    DocumentLoadingState(fileName = tab.name)
+                }
             }
         }
         ext == "docx" || ext == "odt" -> {
@@ -372,9 +444,13 @@ fun DocumentViewerPane(
                     extension = ext,
                     rawBytes = bytes,
                     onRetry = { reloadNonce++ },
+                    headerActions = extraControls,
                 )
             } else {
-                DocumentLoadingState(fileName = tab.name)
+                Column(Modifier.fillMaxSize().background(ObsidianBg)) {
+                    stateHeader()
+                    DocumentLoadingState(fileName = tab.name)
+                }
             }
         }
         ext in setOf("xlsx", "ods", "csv", "tsv") -> {
@@ -386,6 +462,7 @@ fun DocumentViewerPane(
                 rawBytes = bytes,
                 onSwitchToTextEditor = onSwitchToTextEditor,
                 onRetry = { reloadNonce++ },
+                headerActions = extraControls,
             )
         }
         ext == "pptx" -> {
@@ -396,110 +473,101 @@ fun DocumentViewerPane(
                     fileSize = tab.size.takeIf { it > 0L } ?: bytes.size.toLong(),
                     rawBytes = bytes,
                     onRetry = { reloadNonce++ },
+                    headerActions = extraControls,
                 )
             } else {
-                DocumentLoadingState(fileName = tab.name)
+                Column(Modifier.fillMaxSize().background(ObsidianBg)) {
+                    stateHeader()
+                    DocumentLoadingState(fileName = tab.name)
+                }
             }
         }
         else -> {
-            DocumentErrorState(
-                fileName = tab.name,
-                message = "Định dạng .$ext chưa được hỗ trợ xem trực tiếp.",
-                onRetry = onReload,
-            )
-        }
-    }
-}
-
-@Composable
-private fun DocumentLoadingState(fileName: String, detail: String = "Đang phân tích nội dung…") {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(CodeSurface)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 380.dp)
-                .surfaceCard(bg = CardSurface)
-                .padding(22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            SpinningRing(color = ClaudeAmber, size = 24.dp, stroke = 2.4.dp)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Đang mở $fileName",
-                color = TextPrimary,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-            Spacer(Modifier.height(4.dp))
-            Text(
-                text = detail,
-                color = TextSecondary,
-                fontSize = 12.5.sp,
-            )
-        }
-    }
-}
-
-@Composable
-private fun DocumentErrorState(
-    fileName: String,
-    message: String,
-    onRetry: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(CodeSurface)
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 440.dp)
-                .surfaceCard(bg = CardSurface, borderColor = DangerRed.copy(alpha = 0.45f))
-                .padding(22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            IconTile(Ic.SHIELD_ALERT, DangerRed, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Không đọc được $fileName",
-                color = TextPrimary,
-                fontSize = 15.5.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = message,
-                color = TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            Spacer(Modifier.height(16.dp))
-            Box(
-                modifier = Modifier
-                    .height(44.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(ClaudeAmber)
-                    .clickable(onClick = onRetry)
-                    .padding(horizontal = 18.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Thử tải lại",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 13.5.sp,
-                    fontWeight = FontWeight.Bold,
+            Column(Modifier.fillMaxSize().background(ObsidianBg)) {
+                stateHeader()
+                DocumentErrorState(
+                    title = "Chưa xem được tệp .$ext ở đây",
+                    hint = "",
+                    onRetry = onReload,
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun DocumentLoadingState(fileName: String) {
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg),
+        contentAlignment = Alignment.Center,
+    ) {
+        EmptyState(
+            title = "Đang mở $fileName",
+            action = { SpinningRing(color = TextMuted, size = 18.dp) },
+        )
+    }
+}
+
+/**
+ * `title` nói việc gì hỏng, `hint` nói làm gì tiếp. Có `rawBytes` và app khai báo FileProvider
+ * thì thêm câu gợi ý cùng nút "Mở bằng ứng dụng khác" (DV-1); không thì không nhắc tới.
+ */
+@Composable
+private fun DocumentErrorState(
+    title: String,
+    hint: String,
+    onRetry: () -> Unit,
+    fileName: String = "",
+    extension: String = "",
+    rawBytes: ByteArray? = null,
+    showRetry: Boolean = true,
+) {
+    var externalOpenError by remember { mutableStateOf<String?>(null) }
+    val externalOpen = rememberExternalOpenAction(fileName, extension, rawBytes) { externalOpenError = it }
+    val fullHint = if (externalOpen != null) "$hint $EXTERNAL_OPEN_HINT".trim() else hint
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(ObsidianBg),
+        contentAlignment = Alignment.Center,
+    ) {
+        val hasActions = showRetry || externalOpen != null || externalOpenError != null
+        EmptyState(
+            title = title,
+            hint = fullHint,
+            icon = Ic.ALERT,
+            action = if (!hasActions) null else ({
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Row(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (showRetry) {
+                            AppButton(label = "Thử lại", onClick = onRetry, icon = Ic.REFRESH)
+                        }
+                        if (externalOpen != null) {
+                            AppButton(
+                                label = "Mở bằng ứng dụng khác",
+                                onClick = externalOpen.open,
+                                kind = ButtonKind.Ghost,
+                                icon = Ic.EXTERNAL_LINK,
+                            )
+                        }
+                    }
+                    externalOpenError?.let { msg ->
+                        Spacer(Modifier.height(12.dp))
+                        InlineNotice(
+                            text = msg,
+                            kind = NoticeKind.Error,
+                            onDismiss = { externalOpenError = null },
+                            modifier = Modifier.widthIn(max = 420.dp),
+                        )
+                    }
+                }
+            }),
+        )
     }
 }
 
@@ -509,6 +577,7 @@ private fun DocumentErrorState(
 fun RichImageViewer(
     tab: OpenEditorTab,
     rawBytes: ByteArray?,
+    headerActions: (@Composable () -> Unit)? = null,
 ) {
     var fitScreenMode by rememberSaveable(tab.path) { mutableStateOf(true) }
     var scale by rememberSaveable(tab.path) { mutableFloatStateOf(1f) }
@@ -526,81 +595,57 @@ fun RichImageViewer(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CodeSurface),
+            .background(ObsidianBg),
     ) {
         DocumentViewerHeaderBar(
             fileName = tab.name,
             fileSize = tab.size,
-            badgeLabel = tab.extension.uppercase().ifEmpty { "ẢNH" },
+            badgeLabel = documentKindLabel(tab.extension, fallback = "Ảnh"),
             rawBytes = rawBytes,
             extension = tab.extension,
             extraControls = {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     decodedBitmap?.let { bmp ->
-                        Text(
-                            text = "${bmp.width}×${bmp.height} · ${(scale * 100).roundToInt()}%",
-                            color = TextMuted,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                        )
+                        ViewerCaption("${bmp.width}×${bmp.height} · ${(scale * 100).roundToInt()}%")
+                        Spacer(Modifier.width(4.dp))
                     }
-                    // Toggle "Vừa màn hình / 100%"
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .surfaceCard(
-                                radius = 9.dp,
-                                bg = ClaudeAmber.copy(alpha = 0.16f),
-                                borderColor = ClaudeAmber.copy(alpha = 0.5f),
-                            )
-                            .clickable {
-                                if (fitScreenMode && scale == 1f) {
-                                    fitScreenMode = false
-                                    scale = 1f
-                                    offsetX = 0f
-                                    offsetY = 0f
-                                } else {
-                                    fitScreenMode = true
-                                    scale = 1f
-                                    offsetX = 0f
-                                    offsetY = 0f
-                                }
-                            }
-                            .padding(horizontal = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = if (fitScreenMode && scale == 1f) "Vừa màn hình" else "100%",
-                            color = ClaudeAmber,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    if (scale != 1f || offsetX != 0f || offsetY != 0f) {
-                        Box(
-                            modifier = Modifier
-                                .height(36.dp)
-                                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                                .clickable {
-                                    scale = 1f
-                                    offsetX = 0f
-                                    offsetY = 0f
-                                }
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Đặt lại",
-                                color = TextSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
+                    // Chọn "Vừa màn hình" hoặc "Cỡ thật"; đổi chế độ thì về lại tỉ lệ gốc
+                    ChoiceChip(
+                        label = "Vừa màn hình",
+                        selected = fitScreenMode,
+                        onClick = {
+                            fitScreenMode = true
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                        },
+                    )
+                    ChoiceChip(
+                        label = "Cỡ thật",
+                        selected = !fitScreenMode,
+                        onClick = {
+                            fitScreenMode = false
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                        },
+                    )
+                    // Luôn có mặt để các chip không xê dịch khi bắt đầu chụm (DV-6)
+                    AppButton(
+                        label = "Đặt lại",
+                        onClick = {
+                            scale = 1f
+                            offsetX = 0f
+                            offsetY = 0f
+                        },
+                        kind = ButtonKind.Ghost,
+                        compact = true,
+                        enabled = scale != 1f || offsetX != 0f || offsetY != 0f,
+                    )
+                    headerActions?.invoke()
                 }
             },
         )
@@ -648,32 +693,39 @@ fun RichImageViewer(
                 )
             } else if (!tab.svgRawText.isNullOrBlank() || (tab.extension.equals("svg", true) && rawBytes != null)) {
                 val svgContent = tab.svgRawText ?: rawBytes?.toString(Charsets.UTF_8).orEmpty()
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .surfaceCard(radius = 12.dp, bg = ObsidianBg)
-                        .verticalScroll(rememberScrollState())
-                        .padding(16.dp),
-                ) {
+                Column(Modifier.fillMaxSize()) {
                     Text(
-                        text = "Mã nguồn vector SVG (${formatByteSize(tab.size)})",
-                        color = ClaudeAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = "Mã nguồn SVG",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
                     )
                     Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = svgContent,
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth()
+                            .surfaceCard(radius = Radius.md, bg = CodeSurface)
+                            .verticalScroll(rememberScrollState())
+                            .padding(12.dp),
+                    ) {
+                        Text(
+                            text = svgContent,
+                            color = TextSecondary,
+                            fontSize = TextSize.caption,
+                            lineHeight = 18.sp,
+                            fontFamily = MonoFont,
+                        )
+                    }
                 }
             } else {
-                Text(
-                    text = "Không giải mã được hình ảnh (${tab.name})",
-                    color = TextMuted,
-                    fontSize = 13.sp,
+                DocumentErrorState(
+                    title = "Không hiển thị được ảnh này",
+                    hint = "Định dạng hoặc dữ liệu ảnh không đọc được.",
+                    onRetry = {},
+                    fileName = tab.name,
+                    extension = tab.extension,
+                    rawBytes = rawBytes,
+                    showRetry = false,
                 )
             }
         }
@@ -682,6 +734,15 @@ fun RichImageViewer(
 
 // ───────────────────────────── 2. PDF VIEWER (PdfRenderer + LazyColumn + Trang X/Y + Pinch Zoom) ─────────────────────────────
 
+/** Trang phóng to tối đa (lần so với vừa khung). */
+private const val PDF_MAX_ZOOM = 3.5f
+
+/** Trần điểm ảnh mỗi trang render (≈ 48 MB ARGB), dưới giới hạn vẽ bitmap 100 MB của Canvas. */
+private const val PDF_MAX_PAGE_PIXELS = 12_000_000L
+
+/** Cạnh dài nhất của bitmap trang, để không vượt cỡ texture của GPU. */
+private const val PDF_MAX_PAGE_EDGE = 4096
+
 private class PdfRenderHandle(
     val file: File,
     val descriptor: ParcelFileDescriptor,
@@ -689,21 +750,36 @@ private class PdfRenderHandle(
 ) {
     val mutex = Mutex()
     val pageCount: Int get() = renderer.pageCount
-    val cache = object : LruCache<String, ImageBitmap>(16) {}
+
+    /** Đệm theo dung lượng (KB): trang render ở mức zoom cao nặng gấp nhiều lần trang 100%. */
+    val cache = object : LruCache<String, ImageBitmap>(128 * 1024) {
+        override fun sizeOf(key: String, value: ImageBitmap): Int =
+            (value.width.toLong() * value.height * 4L / 1024L).toInt().coerceAtLeast(1)
+    }
+
+    /** Tỉ lệ cao/rộng của từng trang, biết sau lần render đầu; giữ chỗ đúng cỡ khi render lại. */
+    val aspectRatios = java.util.concurrent.ConcurrentHashMap<Int, Float>()
 
     fun closeQuietly() {
+        runCatching { cache.evictAll() }
         runCatching { renderer.close() }
         runCatching { descriptor.close() }
         runCatching { file.delete() }
     }
 }
 
+/**
+ * PDF: trang render lại theo mức zoom (nét ở 2–3,5×) sau khi người dùng ngừng chụm; cuộn dọc
+ * bằng LazyColumn, cuộn ngang bằng một ScrollState chung cho mọi trang (DV-2). Không phóng
+ * bằng graphicsLayer nên đầu trang 1 và cuối trang cuối luôn tới được.
+ */
 @Composable
 fun PdfDocumentViewer(
     fileName: String,
     fileSize: Long,
     rawBytes: ByteArray,
     onRetry: () -> Unit,
+    headerActions: (@Composable () -> Unit)? = null,
 ) {
     val context = LocalContext.current
     var handle by remember(fileName, rawBytes) { mutableStateOf<PdfRenderHandle?>(null) }
@@ -711,8 +787,37 @@ fun PdfDocumentViewer(
     var initializing by remember(fileName, rawBytes) { mutableStateOf(true) }
 
     var zoomScale by rememberSaveable(fileName) { mutableFloatStateOf(1f) }
-    var panOffsetX by remember(fileName) { mutableFloatStateOf(0f) }
+    // Mức zoom dùng để render trang; chỉ theo kịp zoomScale khi người dùng ngừng chụm
+    var renderZoom by remember(fileName) { mutableFloatStateOf(zoomScale) }
     val listState = rememberLazyListState()
+    val hScroll = rememberScrollState()
+    var viewportWidthPx by remember { mutableIntStateOf(0) }
+    // Điểm neo khi đổi zoom: vị trí tương đối trên bề ngang nội dung + toạ độ trên khung nhìn
+    var zoomAnchorFraction by remember { mutableFloatStateOf(0.5f) }
+    var zoomAnchorViewportX by remember { mutableFloatStateOf(Float.NaN) }
+
+    fun setZoom(next: Float, focusX: Float? = null) {
+        val clamped = next.coerceIn(1f, PDF_MAX_ZOOM)
+        if (clamped == zoomScale) return
+        val vw = viewportWidthPx.toFloat()
+        val fx = focusX ?: (vw / 2f)
+        val content = (hScroll.maxValue + vw).coerceAtLeast(1f)
+        zoomAnchorFraction = ((hScroll.value + fx) / content).coerceIn(0f, 1f)
+        zoomAnchorViewportX = fx
+        zoomScale = clamped
+    }
+
+    LaunchedEffect(zoomScale) {
+        // Chờ một khung hình để bố cục theo zoom mới (maxValue cập nhật) rồi giữ điểm neo
+        withFrameNanos { }
+        val vw = viewportWidthPx.toFloat()
+        val fx = if (zoomAnchorViewportX.isNaN()) vw / 2f else zoomAnchorViewportX
+        val content = hScroll.maxValue + vw
+        val target = (zoomAnchorFraction * content - fx).roundToInt().coerceIn(0, hScroll.maxValue)
+        hScroll.scrollTo(target)
+        delay(220)
+        renderZoom = zoomScale
+    }
 
     DisposableEffect(fileName, rawBytes) {
         onDispose {
@@ -738,7 +843,7 @@ fun PdfDocumentViewer(
         res.onSuccess { h ->
             handle = h
         }.onFailure { err ->
-            initError = "Tệp PDF bị hỏng hoặc được bảo vệ bằng mật khẩu (${err.message})"
+            initError = "Tệp có thể bị hỏng hoặc đặt mật khẩu${errorDetail(err)}."
         }
     }
 
@@ -754,105 +859,61 @@ fun PdfDocumentViewer(
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .background(CodeSurface),
+            .background(ObsidianBg),
     ) {
         DocumentViewerHeaderBar(
             fileName = fileName,
             fileSize = fileSize,
-            badgeLabel = "PDF",
+            badgeLabel = documentKindLabel("pdf"),
             rawBytes = rawBytes,
             extension = "pdf",
             extraControls = {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
                     if (totalPages > 0) {
-                        Box(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .surfaceCard(
-                                    radius = 8.dp,
-                                    bg = ClaudeAmber.copy(alpha = 0.16f),
-                                    borderColor = ClaudeAmber.copy(alpha = 0.45f),
-                                )
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Trang $currentPage/$totalPages",
-                                color = ClaudeAmber,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                                style = TextStyle(fontFeatureSettings = "tnum"),
-                            )
-                        }
+                        ViewerCaption("Trang $currentPage/$totalPages")
+                        Spacer(Modifier.width(8.dp))
                     }
-
-                    Row(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .surfaceCard(radius = 8.dp, bg = CardSurface)
-                            .padding(horizontal = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    zoomScale = (zoomScale - 0.25f).coerceIn(1f, 3.5f)
-                                    if (zoomScale <= 1f) panOffsetX = 0f
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LineIcon(Ic.MINUS, TextSecondary, size = 12.dp)
-                        }
-                        Text(
-                            text = "${(zoomScale * 100).roundToInt()}%",
-                            color = TextPrimary,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                            modifier = Modifier
-                                .clickable {
-                                    zoomScale = 1f
-                                    panOffsetX = 0f
-                                }
-                                .padding(horizontal = 6.dp),
-                        )
-                        Box(
-                            modifier = Modifier
-                                .size(26.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .clickable {
-                                    zoomScale = (zoomScale + 0.25f).coerceIn(1f, 3.5f)
-                                },
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            LineIcon(Ic.PLUS, TextSecondary, size = 12.dp)
-                        }
-                    }
+                    AppIconButton(
+                        icon = Ic.MINUS,
+                        onClick = { setZoom(zoomScale - 0.25f) },
+                        enabled = zoomScale > 1f,
+                        contentDescription = "Thu nhỏ",
+                    )
+                    // Chạm vào số phần trăm để về 100%
+                    AppButton(
+                        label = "${(zoomScale * 100).roundToInt()}%",
+                        onClick = { setZoom(1f) },
+                        kind = ButtonKind.Ghost,
+                        compact = true,
+                    )
+                    AppIconButton(
+                        icon = Ic.PLUS,
+                        onClick = { setZoom(zoomScale + 0.25f) },
+                        enabled = zoomScale < PDF_MAX_ZOOM,
+                        contentDescription = "Phóng to",
+                    )
+                    headerActions?.invoke()
                 }
             },
         )
 
         when {
             initializing -> {
-                DocumentLoadingState(fileName = fileName, detail = "Đang khởi tạo PdfRenderer…")
+                DocumentLoadingState(fileName = fileName)
             }
             initError != null || currentHandle == null -> {
                 DocumentErrorState(
-                    fileName = fileName,
-                    message = initError ?: "Không mở được tệp PDF",
+                    title = "Không mở được $fileName",
+                    hint = initError.orEmpty(),
                     onRetry = onRetry,
+                    fileName = fileName,
+                    extension = "pdf",
+                    rawBytes = rawBytes,
                 )
             }
             totalPages == 0 -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Tài liệu PDF không có trang nào", color = TextMuted, fontSize = 13.sp)
+                    EmptyState(title = "PDF này không có trang nào", icon = Ic.FILE)
                 }
             }
             else -> {
@@ -861,45 +922,53 @@ fun PdfDocumentViewer(
                         .weight(1f)
                         .fillMaxWidth()
                         .clipToBounds()
+                        .onSizeChanged { viewportWidthPx = it.width }
+                        // Chụm hai ngón: bắt ở pass Initial để danh sách không cuộn theo;
+                        // một ngón thì để LazyColumn / cuộn ngang xử lý như thường
                         .pointerInput(fileName) {
-                            detectTransformGestures { _, pan, zoom, _ ->
-                                if (zoom != 1f) {
-                                    zoomScale = (zoomScale * zoom).coerceIn(1f, 3.5f)
-                                }
-                                if (zoomScale > 1f) {
-                                    val maxPan = (size.width * (zoomScale - 1f)) / 2f
-                                    panOffsetX = (panOffsetX + pan.x).coerceIn(-maxPan, maxPan)
-                                } else {
-                                    panOffsetX = 0f
-                                }
+                            awaitEachGesture {
+                                awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                                do {
+                                    val event = awaitPointerEvent(PointerEventPass.Initial)
+                                    if (event.changes.count { it.pressed } >= 2) {
+                                        val zoom = event.calculateZoom()
+                                        if (zoom != 1f) {
+                                            setZoom(zoomScale * zoom, event.calculateCentroid(useCurrent = true).x)
+                                        }
+                                        event.changes.forEach { if (it.positionChanged()) it.consume() }
+                                    }
+                                } while (event.changes.any { it.pressed })
                             }
                         },
                 ) {
                     val density = LocalDensity.current
-                    val targetWidthPx = with(density) {
-                        (maxWidth - 28.dp).coerceAtLeast(240.dp).roundToPx()
-                    }
+                    val sidePad = 14.dp
+                    val basePageWidth = (maxWidth - sidePad * 2).coerceIn(240.dp, 920.dp)
+                    val pageWidth = basePageWidth * zoomScale
+                    val rowWidth = maxOf(maxWidth, pageWidth + sidePad * 2)
+                    val renderWidthPx = with(density) { (basePageWidth * renderZoom).roundToPx() }
 
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer(
-                                scaleX = zoomScale,
-                                scaleY = zoomScale,
-                                translationX = panOffsetX,
-                            ),
-                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 14.dp),
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(vertical = 14.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
                     ) {
                         items(count = totalPages, key = { pageIdx -> "pdf-page-$pageIdx" }) { pageIdx ->
-                            PdfPageItem(
-                                handle = currentHandle,
-                                pageIndex = pageIdx,
-                                totalPages = totalPages,
-                                targetWidthPx = targetWidthPx,
-                            )
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .horizontalScroll(hScroll),
+                            ) {
+                                Box(Modifier.width(rowWidth), contentAlignment = Alignment.TopCenter) {
+                                    PdfPageItem(
+                                        handle = currentHandle,
+                                        pageIndex = pageIdx,
+                                        renderWidthPx = renderWidthPx,
+                                        modifier = Modifier.width(pageWidth),
+                                    )
+                                }
+                            }
                         }
                     }
                 }
@@ -912,90 +981,75 @@ fun PdfDocumentViewer(
 private fun PdfPageItem(
     handle: PdfRenderHandle,
     pageIndex: Int,
-    totalPages: Int,
-    targetWidthPx: Int,
+    renderWidthPx: Int,
+    modifier: Modifier = Modifier,
 ) {
-    val cacheKey = "$pageIndex@$targetWidthPx"
-    var pageBitmap by remember(handle, cacheKey) {
-        mutableStateOf(handle.cache.get(cacheKey))
+    val cacheKey = "$pageIndex@$renderWidthPx"
+    // Giữ bitmap cũ trong lúc render bản nét hơn, để trang không nháy hay đổi chiều cao
+    var pageBitmap by remember(handle, pageIndex) { mutableStateOf(handle.cache.get(cacheKey)) }
+    var pageRatio by remember(handle, pageIndex) {
+        mutableFloatStateOf(handle.aspectRatios[pageIndex] ?: 1.414f)
     }
-    var aspectRatio by remember(handle, pageIndex) { mutableFloatStateOf(1.414f) }
 
     LaunchedEffect(handle, cacheKey) {
-        if (pageBitmap != null) return@LaunchedEffect
+        handle.cache.get(cacheKey)?.let { cached ->
+            pageBitmap = cached
+            return@LaunchedEffect
+        }
         val rendered = withContext(Dispatchers.IO) {
             handle.mutex.withLock {
-                handle.cache.get(cacheKey)?.let { return@withLock it to (it.height.toFloat() / it.width.coerceAtLeast(1)) }
+                handle.cache.get(cacheKey)?.let { return@withLock it }
                 runCatching {
                     handle.renderer.openPage(pageIndex).use { page ->
-                        val w = targetWidthPx.coerceIn(320, 2048)
                         val ratio = page.height.toFloat() / page.width.coerceAtLeast(1).toFloat()
-                        val h = (w * ratio).roundToInt().coerceAtLeast(200)
+                        handle.aspectRatios[pageIndex] = ratio
+                        var w = renderWidthPx.coerceIn(320, PDF_MAX_PAGE_EDGE)
+                        var h = (w * ratio).roundToInt().coerceAtLeast(1)
+                        val pixels = w.toLong() * h
+                        if (pixels > PDF_MAX_PAGE_PIXELS || h > PDF_MAX_PAGE_EDGE * 2) {
+                            val f = minOf(
+                                kotlin.math.sqrt(PDF_MAX_PAGE_PIXELS.toDouble() / pixels),
+                                (PDF_MAX_PAGE_EDGE * 2).toDouble() / h,
+                            )
+                            w = (w * f).toInt().coerceAtLeast(1)
+                            h = (h * f).toInt().coerceAtLeast(1)
+                        }
                         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
                         bmp.eraseColor(android.graphics.Color.WHITE)
                         page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                         val img = bmp.asImageBitmap()
                         handle.cache.put(cacheKey, img)
-                        img to ratio
+                        img
                     }
                 }.getOrNull()
             }
         }
         if (rendered != null) {
-            pageBitmap = rendered.first
-            aspectRatio = rendered.second
+            pageBitmap = rendered
+            pageRatio = handle.aspectRatios[pageIndex] ?: (rendered.height.toFloat() / rendered.width.coerceAtLeast(1))
         }
     }
 
-    Column(
-        modifier = Modifier
-            .widthIn(max = 920.dp)
-            .fillMaxWidth()
-            .surfaceCard(radius = 10.dp, bg = CardSurface),
+    // Trang nằm thẳng trên nền; viền mảnh để trang trắng không lẫn vào nền của theme sáng
+    val pageShape = RoundedCornerShape(Radius.xs)
+    Box(
+        modifier = modifier
+            .aspectRatio(1f / pageRatio.coerceAtLeast(0.05f))
+            .clip(pageShape)
+            .background(CardSurface)
+            .border(1.dp, Hairline, pageShape),
+        contentAlignment = Alignment.Center,
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(PanelBg)
-                .padding(horizontal = 12.dp, vertical = 5.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "Trang ${pageIndex + 1} / $totalPages",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.SemiBold,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-            )
-        }
-        HDivider()
         val bmp = pageBitmap
         if (bmp != null) {
             Image(
                 bitmap = bmp,
                 contentDescription = "Trang ${pageIndex + 1}",
-                contentScale = ContentScale.FillWidth,
-                modifier = Modifier.fillMaxWidth(),
+                contentScale = ContentScale.FillBounds,
+                modifier = Modifier.fillMaxSize(),
             )
         } else {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(360.dp)
-                    .background(Color.White),
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SpinningRing(color = ClaudeAmber, size = 18.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Đang kết xuất trang ${pageIndex + 1}…",
-                        color = Color(0xFF4B5563),
-                        fontSize = 12.5.sp,
-                    )
-                }
-            }
+            SpinningRing(color = TextMuted, size = 18.dp)
         }
     }
 }
@@ -1390,7 +1444,7 @@ private fun parseWordDocumentXml(
                                     if (r.bold || r.italic) {
                                         withStyle(
                                             SpanStyle(
-                                                fontWeight = if (r.bold) FontWeight.Bold else FontWeight.Normal,
+                                                fontWeight = if (r.bold) FontWeight.SemiBold else FontWeight.Normal,
                                                 fontStyle = if (r.italic) FontStyle.Italic else FontStyle.Normal,
                                             ),
                                         ) {
@@ -1600,6 +1654,7 @@ fun WordDocumentViewer(
     extension: String,
     rawBytes: ByteArray,
     onRetry: () -> Unit,
+    headerActions: (@Composable () -> Unit)? = null,
 ) {
     var blocks by remember(fileName, rawBytes) { mutableStateOf<List<DocxBlock>?>(null) }
     var parseError by remember(fileName, rawBytes) { mutableStateOf<String?>(null) }
@@ -1615,7 +1670,7 @@ fun WordDocumentViewer(
         res.onSuccess { parsed ->
             blocks = parsed
         }.onFailure { err ->
-            parseError = "Không giải nén hoặc đọc được tài liệu Word (${err.message})"
+            parseError = "Tệp có thể bị hỏng${errorDetail(err)}."
         }
     }
 
@@ -1627,27 +1682,35 @@ fun WordDocumentViewer(
         DocumentViewerHeaderBar(
             fileName = fileName,
             fileSize = fileSize,
-            badgeLabel = extension.uppercase(),
+            badgeLabel = documentKindLabel(extension),
             rawBytes = rawBytes,
             extension = extension,
             extraControls = {
-                blocks?.let { list ->
-                    Text(
-                        text = "${list.size} mục",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    // Số khối phân tích không có nghĩa với người đọc; chỉ báo số bảng khi có (DV-7)
+                    val tableCount = blocks?.count { it is DocxBlock.Table } ?: 0
+                    if (tableCount > 0) ViewerCaption("$tableCount bảng")
+                    headerActions?.invoke()
                 }
             },
         )
 
         when {
-            loading -> DocumentLoadingState(fileName = fileName, detail = "Đang đọc cấu trúc văn bản…")
-            parseError != null -> DocumentErrorState(fileName = fileName, message = parseError.orEmpty(), onRetry = onRetry)
+            loading -> DocumentLoadingState(fileName = fileName)
+            parseError != null -> DocumentErrorState(
+                title = "Không đọc được $fileName",
+                hint = parseError.orEmpty(),
+                onRetry = onRetry,
+                fileName = fileName,
+                extension = extension,
+                rawBytes = rawBytes,
+            )
             blocks.isNullOrEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Tài liệu trống", color = TextMuted, fontSize = 13.5.sp)
+                    EmptyState(title = "Tài liệu trống", icon = Ic.FILE)
                 }
             }
             else -> {
@@ -1673,23 +1736,20 @@ fun WordDocumentViewer(
 private fun WordParagraphRow(block: DocxBlock.Paragraph) {
     val headingLvl = block.headingLevel
     val fontSize = when (headingLvl) {
-        0 -> 22.sp
-        1 -> 19.sp
-        2 -> 17.sp
-        3 -> 15.5.sp
-        4, 5, 6 -> 14.5.sp
-        else -> 14.5.sp
+        0 -> TextSize.display
+        1 -> TextSize.title
+        2 -> TextSize.title
+        3 -> TextSize.reading
+        4, 5, 6 -> TextSize.reading
+        else -> TextSize.reading
     }
+    // Tối thiểu theo DESIGN §2: display 30, title 23, reading 22; đoạn văn thường 24 (1,5×) cho dễ đọc.
     val lineHeight = when (headingLvl) {
-        0 -> 28.sp
+        0 -> 30.sp
         1 -> 25.sp
         2 -> 23.sp
-        else -> 21.sp
-    }
-    val textColor = when (headingLvl) {
-        0, 1 -> ClaudeAmber
-        2, 3 -> TextPrimary
-        else -> TextPrimary
+        null -> 24.sp
+        else -> 22.sp
     }
 
     Row(
@@ -1705,59 +1765,101 @@ private fun WordParagraphRow(block: DocxBlock.Paragraph) {
         if (block.listPrefix != null) {
             Text(
                 text = block.listPrefix,
-                color = ClaudeAmber,
-                fontSize = 14.5.sp,
-                fontWeight = FontWeight.Bold,
-                fontFamily = FontFamily.Monospace,
+                color = TextMuted,
+                fontSize = TextSize.reading,
+                lineHeight = lineHeight,
+                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                 modifier = Modifier.width(26.dp),
             )
         }
         Text(
             text = block.text,
-            color = textColor,
+            color = TextPrimary,
             fontSize = fontSize,
             lineHeight = lineHeight,
-            fontWeight = if (headingLvl != null) FontWeight.Bold else FontWeight.Normal,
+            fontWeight = if (headingLvl != null) FontWeight.SemiBold else FontWeight.Normal,
             modifier = Modifier.weight(1f),
         )
     }
 }
 
+/** Bảng Word: ≤ 4 cột thì chia đều bề ngang; nhiều cột hơn thì 160dp mỗi cột và cuộn ngang (DV-9). */
 @Composable
 private fun WordTableGrid(table: DocxBlock.Table) {
     val colCount = table.rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
+    val numericCols = remember(table) { detectNumericColumns(table.rows, colCount) }
+    val fitColumns = colCount <= 4
+    val cellWidth = 160.dp
     Column(
         modifier = Modifier
             .widthIn(max = 860.dp)
             .fillMaxWidth()
-            .surfaceCard(radius = 10.dp, bg = CardSurface)
-            .horizontalScroll(rememberScrollState()),
+            .then(if (fitColumns) Modifier else Modifier.horizontalScroll(rememberScrollState())),
     ) {
         table.rows.forEachIndexed { rIdx, row ->
             val isHeader = rIdx == 0
-            Row(
-                modifier = Modifier
-                    .background(if (isHeader) PanelBg else if (rIdx % 2 == 1) CodeSurface else CardSurface),
-            ) {
+            if (rIdx > 0) {
+                HDivider(if (fitColumns) Modifier.fillMaxWidth() else Modifier.width(cellWidth * colCount))
+            }
+            Row(if (fitColumns) Modifier.fillMaxWidth() else Modifier) {
                 for (cIdx in 0 until colCount) {
                     val cellText = row.getOrNull(cIdx).orEmpty()
-                    Box(
-                        modifier = Modifier
-                            .width(160.dp)
-                            .border(0.5.dp, Hairline)
+                    val numericCol = numericCols[cIdx]
+                    Text(
+                        text = cellText,
+                        color = if (isHeader) TextMuted else TextPrimary,
+                        fontSize = if (isHeader) TextSize.caption else TextSize.body,
+                        lineHeight = 19.sp,
+                        fontFamily = if (numericCol && !isHeader) MonoFont else AppFont,
+                        fontWeight = if (isHeader) FontWeight.Medium else FontWeight.Normal,
+                        textAlign = if (numericCol) TextAlign.End else TextAlign.Start,
+                        modifier = (if (fitColumns) Modifier.weight(1f) else Modifier.width(cellWidth))
                             .padding(horizontal = 10.dp, vertical = 8.dp),
-                    ) {
-                        Text(
-                            text = cellText,
-                            color = if (isHeader) ClaudeAmber else TextPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
-                        )
-                    }
+                    )
                 }
             }
         }
     }
+}
+
+/** Ô chỉ gồm chữ số, dấu phân cách, dấu âm, phần trăm hoặc ký hiệu tiền tệ. */
+private fun isNumericCell(text: String): Boolean {
+    val t = text.trim()
+    if (t.isEmpty() || t.length > 24) return false
+    var digits = 0
+    for (ch in t) {
+        when {
+            ch.isDigit() -> digits++
+            ch in ".,-+%()  " -> {}
+            Character.getType(ch) == Character.CURRENCY_SYMBOL.toInt() -> {}
+            else -> return false
+        }
+    }
+    return digits > 0
+}
+
+/**
+ * Xác định cột số của một bảng: mọi ô có dữ liệu trong cột (bỏ dòng tiêu đề, xét tối đa
+ * `sampleRows` dòng đầu) đều là số. Cột số được căn phải và dùng phông đơn cách.
+ */
+private fun detectNumericColumns(
+    rows: List<List<String>>,
+    colCount: Int,
+    sampleRows: Int = 200,
+): BooleanArray {
+    val seen = BooleanArray(colCount)
+    val numeric = BooleanArray(colCount) { true }
+    val last = minOf(rows.size - 1, sampleRows)
+    for (r in 1..last) {
+        val row = rows[r]
+        for (c in 0 until minOf(colCount, row.size)) {
+            val cell = row[c]
+            if (cell.isBlank()) continue
+            seen[c] = true
+            if (numeric[c] && !isNumericCell(cell)) numeric[c] = false
+        }
+    }
+    return BooleanArray(colCount) { seen[it] && numeric[it] }
 }
 
 // ───────────────────────────── 4. XLSX / ODS / CSV / TSV VIEWER ─────────────────────────────
@@ -2229,6 +2331,30 @@ private fun parseDelimitedTextSheet(rawText: String, delimiter: Char, sheetName:
     )
 }
 
+/** Bề rộng cột theo giá trị dài nhất trong 50 dòng đầu, trong khoảng 96–320dp (DV-3). */
+private fun estimateSheetColumnWidths(
+    rows: List<List<String>>,
+    colCount: Int,
+    numericCols: BooleanArray,
+): List<Dp> {
+    val sample = rows.take(50)
+    return List(colCount) { c ->
+        val longest = sample.maxOfOrNull { row -> row.getOrNull(c)?.length ?: 0 } ?: 0
+        val perChar = if (numericCols[c]) 8.4f else 7.6f
+        (longest.coerceAtMost(60) * perChar + 20f).coerceIn(96f, 320f).dp
+    }
+}
+
+/** Dòng đầu là tiêu đề chữ (phần lớn ô không phải số) thì ghim nó khi cuộn (DV-5). */
+private fun isTextHeaderRow(rows: List<List<String>>): Boolean {
+    if (rows.size < 2) return false
+    val cells = rows[0].filter { it.isNotBlank() }
+    if (cells.isEmpty()) return false
+    val textCells = cells.count { !isNumericCell(it) }
+    return textCells * 2 > cells.size
+}
+
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun SpreadsheetDocumentViewer(
     fileName: String,
@@ -2237,6 +2363,7 @@ fun SpreadsheetDocumentViewer(
     rawBytes: ByteArray,
     onSwitchToTextEditor: (() -> Unit)? = null,
     onRetry: () -> Unit,
+    headerActions: (@Composable () -> Unit)? = null,
 ) {
     var sheets by remember(fileName, rawBytes) { mutableStateOf<List<ParsedSheetData>?>(null) }
     var activeSheetIdx by rememberSaveable(fileName) { mutableIntStateOf(0) }
@@ -2254,7 +2381,7 @@ fun SpreadsheetDocumentViewer(
             sheets = list
             if (activeSheetIdx !in list.indices) activeSheetIdx = 0
         }.onFailure { err ->
-            parseError = "Không đọc được bảng tính (${err.message})"
+            parseError = "Tệp có thể bị hỏng${errorDetail(err)}."
         }
     }
 
@@ -2269,7 +2396,7 @@ fun SpreadsheetDocumentViewer(
         DocumentViewerHeaderBar(
             fileName = fileName,
             fileSize = fileSize,
-            badgeLabel = extension.uppercase(),
+            badgeLabel = documentKindLabel(extension),
             rawBytes = rawBytes,
             extension = extension,
             extraControls = {
@@ -2278,33 +2405,17 @@ fun SpreadsheetDocumentViewer(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     activeSheet?.let { sh ->
-                        Text(
-                            text = "${sh.rows.size} dòng × ${sh.columnCount} cột",
-                            color = TextMuted,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                        )
+                        ViewerCaption("${sh.rows.size} dòng × ${sh.columnCount} cột")
                     }
                     if (onSwitchToTextEditor != null && (extension == "csv" || extension == "tsv")) {
-                        Row(
-                            modifier = Modifier
-                                .height(34.dp)
-                                .surfaceCard(radius = 8.dp, bg = CardSurface)
-                                .clickable(onClick = onSwitchToTextEditor)
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineIcon(Ic.EDIT, ClaudeAmber, size = 13.dp)
-                            Spacer(Modifier.width(5.dp))
-                            Text(
-                                text = "Sửa văn bản",
-                                color = TextPrimary,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        AppButton(
+                            label = "Sửa văn bản",
+                            onClick = onSwitchToTextEditor,
+                            icon = Ic.EDIT,
+                            compact = true,
+                        )
                     }
+                    headerActions?.invoke()
                 }
             },
         )
@@ -2314,33 +2425,17 @@ fun SpreadsheetDocumentViewer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(PanelBg)
                     .horizontalScroll(rememberScrollState())
                     .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 currentSheets.forEachIndexed { idx, sheet ->
-                    val selected = idx == activeSheetIdx
-                    Box(
-                        modifier = Modifier
-                            .height(34.dp)
-                            .surfaceCard(
-                                radius = 8.dp,
-                                bg = if (selected) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                                borderColor = if (selected) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                            )
-                            .clickable { activeSheetIdx = idx }
-                            .padding(horizontal = 12.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = sheet.name,
-                            color = if (selected) ClaudeAmber else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        )
-                    }
+                    ChoiceChip(
+                        label = sheet.name,
+                        selected = idx == activeSheetIdx,
+                        onClick = { activeSheetIdx = idx },
+                    )
                 }
             }
             HDivider()
@@ -2351,60 +2446,221 @@ fun SpreadsheetDocumentViewer(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(StatusAmber.copy(alpha = 0.14f))
-                    .padding(horizontal = 14.dp, vertical = 7.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LineIcon(Ic.INFO, StatusAmber, size = 15.dp)
+                LineIcon(Ic.INFO, StatusAmber, size = 16.dp)
                 Spacer(Modifier.width(8.dp))
                 Text(
-                    text = "Bảng tính lớn đã được cắt ở giới hạn 5.000 dòng × 100 cột (gốc: ${activeSheet.originalRowCount} dòng × ${activeSheet.originalColCount} cột).",
-                    color = StatusAmber,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Medium,
+                    text = "Chỉ hiện 5.000 dòng × 100 cột đầu. Tệp gốc có ${activeSheet.originalRowCount} dòng × ${activeSheet.originalColCount} cột.",
+                    color = TextSecondary,
+                    fontSize = TextSize.caption,
+                    lineHeight = 17.sp,
+                    style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                 )
             }
             HDivider()
         }
 
         when {
-            loading -> DocumentLoadingState(fileName = fileName, detail = "Đang đọc các trang tính…")
-            parseError != null -> DocumentErrorState(fileName = fileName, message = parseError.orEmpty(), onRetry = onRetry)
+            loading -> DocumentLoadingState(fileName = fileName)
+            parseError != null -> DocumentErrorState(
+                title = "Không đọc được $fileName",
+                hint = parseError.orEmpty(),
+                onRetry = onRetry,
+                fileName = fileName,
+                extension = extension,
+                rawBytes = rawBytes,
+            )
             activeSheet == null || activeSheet.rows.isEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Trang tính trống", color = TextMuted, fontSize = 13.5.sp)
+                    EmptyState(title = "Trang tính trống", icon = Ic.FILE)
                 }
             }
             else -> {
                 val horizontalScroll = rememberScrollState()
                 val colCount = activeSheet.columnCount.coerceIn(1, MAX_SHEET_COLS)
-                val cellWidth = 128.dp
                 val rowNumWidth = 56.dp
+                val numericCols = remember(activeSheet, colCount) {
+                    detectNumericColumns(activeSheet.rows, colCount)
+                }
+                val colWidths = remember(activeSheet, colCount) {
+                    estimateSheetColumnWidths(activeSheet.rows, colCount, numericCols)
+                }
+                val density = LocalDensity.current
+                // Mép trái của từng cột (px) để đổi vị trí chạm thành cột
+                val colStartsPx = remember(colWidths, density) {
+                    val starts = IntArray(colCount + 1)
+                    for (c in 0 until colCount) {
+                        starts[c + 1] = starts[c] + with(density) { colWidths[c].roundToPx() }
+                    }
+                    starts
+                }
+                val pinHeader = remember(activeSheet) { isTextHeaderRow(activeSheet.rows) }
+                var selectedCell by remember(activeSheet) { mutableStateOf<Pair<Int, Int>?>(null) }
+
+                fun columnAt(contentX: Float): Int? {
+                    val x = contentX.roundToInt()
+                    if (x < 0 || x >= colStartsPx[colCount]) return null
+                    var lo = 0
+                    var hi = colCount - 1
+                    while (lo < hi) {
+                        val mid = (lo + hi + 1) / 2
+                        if (colStartsPx[mid] <= x) lo = mid else hi = mid - 1
+                    }
+                    return lo
+                }
+
+                // Một dòng của bảng; dùng cho cả dòng tiêu đề ghim và các dòng dữ liệu
+                val sheetRow: @Composable (Int, List<String>) -> Unit = { rIdx, rowCells ->
+                    Column(Modifier.background(ObsidianBg)) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(36.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            // Cột số thứ tự dòng cố định bên trái
+                            Box(
+                                modifier = Modifier
+                                    .width(rowNumWidth)
+                                    .fillMaxHeight()
+                                    .padding(horizontal = 8.dp),
+                                contentAlignment = Alignment.CenterEnd,
+                            ) {
+                                Text(
+                                    text = "${rIdx + 1}",
+                                    color = TextMuted,
+                                    fontSize = TextSize.caption,
+                                    fontFamily = MonoFont,
+                                )
+                            }
+                            VDivider()
+
+                            // Các ô dữ liệu; cột số căn phải, phông đơn cách. Chạm ô để xem đầy đủ
+                            Row(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .fillMaxHeight()
+                                    .pointerInput(rIdx, colStartsPx) {
+                                        detectTapGestures { offset ->
+                                            columnAt(offset.x + horizontalScroll.value)?.let { c ->
+                                                selectedCell = rIdx to c
+                                            }
+                                        }
+                                    }
+                                    .horizontalScroll(horizontalScroll),
+                            ) {
+                                for (c in 0 until colCount) {
+                                    val valStr = rowCells.getOrNull(c).orEmpty()
+                                    val numericCol = numericCols[c]
+                                    val selected = selectedCell?.let { it.first == rIdx && it.second == c } == true
+                                    Box(
+                                        modifier = Modifier
+                                            .width(colWidths[c])
+                                            .fillMaxHeight()
+                                            .background(if (selected) ElevatedSurface else Color.Transparent)
+                                            .padding(horizontal = 8.dp),
+                                        contentAlignment = if (numericCol) Alignment.CenterEnd else Alignment.CenterStart,
+                                    ) {
+                                        Text(
+                                            text = valStr,
+                                            color = TextPrimary,
+                                            fontSize = TextSize.body,
+                                            fontFamily = if (numericCol && (rIdx > 0 || isNumericCell(valStr))) MonoFont else AppFont,
+                                            fontWeight = if (rIdx == 0) FontWeight.Medium else FontWeight.Normal,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        HDivider()
+                    }
+                }
 
                 Column(Modifier.fillMaxSize()) {
-                    // Sticky Header Row (chữ cái cột A, B, C...)
+                    // Thanh xem ô: tham chiếu + giá trị đầy đủ của ô vừa chạm; luôn chiếm chỗ để bảng không nhảy
+                    val sel = selectedCell
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(34.dp)
-                            .background(PanelBg),
+                            .heightIn(min = 40.dp, max = 96.dp)
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        if (sel == null) {
+                            Text(
+                                text = "Chạm một ô để xem đầy đủ",
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                            )
+                        } else {
+                            val (sr, sc) = sel
+                            val value = activeSheet.rows.getOrNull(sr)?.getOrNull(sc).orEmpty()
+                            Text(
+                                text = "${columnIndexToLetter(sc)}${sr + 1}",
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                                fontFamily = MonoFont,
+                                modifier = Modifier.widthIn(min = 48.dp),
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            if (value.isEmpty()) {
+                                Text(
+                                    text = "Ô trống",
+                                    color = TextMuted,
+                                    fontSize = TextSize.body,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            } else {
+                                SelectionContainer(
+                                    Modifier
+                                        .weight(1f)
+                                        .verticalScroll(rememberScrollState()),
+                                ) {
+                                    Text(
+                                        text = value,
+                                        color = TextPrimary,
+                                        fontSize = TextSize.body,
+                                        lineHeight = 20.sp,
+                                        fontFamily = if (isNumericCell(value)) MonoFont else AppFont,
+                                    )
+                                }
+                            }
+                            AppIconButton(
+                                icon = Ic.CLOSE,
+                                onClick = { selectedCell = null },
+                                size = 36.dp,
+                                iconSize = 16.dp,
+                                contentDescription = "Bỏ chọn ô",
+                            )
+                        }
+                    }
+                    HDivider()
+
+                    // Hàng chữ cái cột A, B, C... cố định
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(32.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Box(
                             modifier = Modifier
                                 .width(rowNumWidth)
                                 .fillMaxHeight()
-                                .border(0.5.dp, Hairline),
-                            contentAlignment = Alignment.Center,
+                                .padding(horizontal = 8.dp),
+                            contentAlignment = Alignment.CenterEnd,
                         ) {
                             Text(
                                 text = "#",
                                 color = TextMuted,
-                                fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
+                                fontSize = TextSize.caption,
                             )
                         }
+                        VDivider()
                         Row(
                             modifier = Modifier
                                 .weight(1f)
@@ -2414,18 +2670,16 @@ fun SpreadsheetDocumentViewer(
                             for (c in 0 until colCount) {
                                 Box(
                                     modifier = Modifier
-                                        .width(cellWidth)
+                                        .width(colWidths[c])
                                         .fillMaxHeight()
-                                        .border(0.5.dp, Hairline)
                                         .padding(horizontal = 8.dp),
-                                    contentAlignment = Alignment.Center,
+                                    contentAlignment = if (numericCols[c]) Alignment.CenterEnd else Alignment.CenterStart,
                                 ) {
                                     Text(
                                         text = columnIndexToLetter(c),
-                                        color = ClaudeAmber,
-                                        fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
+                                        color = TextMuted,
+                                        fontSize = TextSize.caption,
+                                        fontWeight = FontWeight.Medium,
                                     )
                                 }
                             }
@@ -2433,79 +2687,24 @@ fun SpreadsheetDocumentViewer(
                     }
                     HDivider()
 
-                    // Danh sách dòng cuộn dọc + cuộn ngang đồng bộ
+                    // Danh sách dòng cuộn dọc + cuộn ngang đồng bộ; dòng tiêu đề chữ ghim ở trên
+                    val firstDataRow = if (pinHeader) 1 else 0
                     LazyColumn(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth(),
                     ) {
-                        itemsIndexed(
-                            items = activeSheet.rows,
-                            key = { rIdx, _ -> "sheet-${activeSheet.name}-row-$rIdx" },
-                        ) { rIdx, rowCells ->
-                            val rowBg = if (rIdx == 0) {
-                                ElevatedSurface.copy(alpha = 0.55f)
-                            } else if (rIdx % 2 == 1) {
-                                CodeSurface
-                            } else {
-                                CardSurface
+                        if (pinHeader) {
+                            stickyHeader(key = "sheet-${activeSheet.name}-header") {
+                                sheetRow(0, activeSheet.rows[0])
                             }
-                            Row(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(34.dp)
-                                    .background(rowBg),
-                                verticalAlignment = Alignment.CenterVertically,
-                            ) {
-                                // Cột số thứ tự dòng cố định bên trái
-                                Box(
-                                    modifier = Modifier
-                                        .width(rowNumWidth)
-                                        .fillMaxHeight()
-                                        .background(PanelBg)
-                                        .border(0.5.dp, Hairline)
-                                        .padding(horizontal = 6.dp),
-                                    contentAlignment = Alignment.CenterEnd,
-                                ) {
-                                    Text(
-                                        text = "${rIdx + 1}",
-                                        color = TextMuted,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        style = TextStyle(fontFeatureSettings = "tnum"),
-                                    )
-                                }
-
-                                // Các ô dữ liệu trong dòng
-                                Row(
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .fillMaxHeight()
-                                        .horizontalScroll(horizontalScroll),
-                                ) {
-                                    for (c in 0 until colCount) {
-                                        val valStr = rowCells.getOrNull(c).orEmpty()
-                                        Box(
-                                            modifier = Modifier
-                                                .width(cellWidth)
-                                                .fillMaxHeight()
-                                                .border(0.5.dp, Hairline)
-                                                .padding(horizontal = 8.dp),
-                                            contentAlignment = Alignment.CenterStart,
-                                        ) {
-                                            Text(
-                                                text = valStr,
-                                                color = if (rIdx == 0) TextPrimary else TextSecondary,
-                                                fontSize = 12.sp,
-                                                fontFamily = FontFamily.Monospace,
-                                                fontWeight = if (rIdx == 0) FontWeight.SemiBold else FontWeight.Normal,
-                                                maxLines = 1,
-                                                overflow = TextOverflow.Ellipsis,
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                        }
+                        items(
+                            count = activeSheet.rows.size - firstDataRow,
+                            key = { i -> "sheet-${activeSheet.name}-row-${i + firstDataRow}" },
+                        ) { i ->
+                            val rIdx = i + firstDataRow
+                            sheetRow(rIdx, activeSheet.rows[rIdx])
                         }
                     }
                 }
@@ -2514,7 +2713,7 @@ fun SpreadsheetDocumentViewer(
     }
 }
 
-// ───────────────────────────── 5. PPTX VIEWER (Danh sách thẻ Slide) ─────────────────────────────
+// ───────────────────────────── 5. PPTX VIEWER (Danh sách trang chiếu) ─────────────────────────────
 
 data class PptxSlideCardData(
     val slideNumber: Int,
@@ -2594,6 +2793,7 @@ fun PresentationDocumentViewer(
     fileSize: Long,
     rawBytes: ByteArray,
     onRetry: () -> Unit,
+    headerActions: (@Composable () -> Unit)? = null,
 ) {
     var slides by remember(fileName, rawBytes) { mutableStateOf<List<PptxSlideCardData>?>(null) }
     var parseError by remember(fileName, rawBytes) { mutableStateOf<String?>(null) }
@@ -2609,7 +2809,7 @@ fun PresentationDocumentViewer(
         res.onSuccess { list ->
             slides = list
         }.onFailure { err ->
-            parseError = "Không giải nén được bài thuyết trình PPTX (${err.message})"
+            parseError = "Tệp có thể bị hỏng${errorDetail(err)}."
         }
     }
 
@@ -2621,27 +2821,35 @@ fun PresentationDocumentViewer(
         DocumentViewerHeaderBar(
             fileName = fileName,
             fileSize = fileSize,
-            badgeLabel = "PPTX",
+            badgeLabel = documentKindLabel("pptx"),
             rawBytes = rawBytes,
             extension = "pptx",
             extraControls = {
-                slides?.let { list ->
-                    Text(
-                        text = "${list.size} trang chiếu",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    slides?.let { list ->
+                        ViewerCaption("${list.size} trang chiếu")
+                    }
+                    headerActions?.invoke()
                 }
             },
         )
 
         when {
-            loading -> DocumentLoadingState(fileName = fileName, detail = "Đang trích xuất các trang chiếu…")
-            parseError != null -> DocumentErrorState(fileName = fileName, message = parseError.orEmpty(), onRetry = onRetry)
+            loading -> DocumentLoadingState(fileName = fileName)
+            parseError != null -> DocumentErrorState(
+                title = "Không đọc được $fileName",
+                hint = parseError.orEmpty(),
+                onRetry = onRetry,
+                fileName = fileName,
+                extension = "pptx",
+                rawBytes = rawBytes,
+            )
             slides.isNullOrEmpty() -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Text("Tệp PPTX không có trang chiếu nào", color = TextMuted, fontSize = 13.5.sp)
+                    EmptyState(title = "Bài thuyết trình không có trang chiếu nào", icon = Ic.FILE)
                 }
             }
             else -> {
@@ -2649,61 +2857,54 @@ fun PresentationDocumentViewer(
                 LazyColumn(
                     modifier = Modifier.fillMaxSize(),
                     contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    items(list, key = { "slide-${it.slideNumber}" }) { slide ->
+                    itemsIndexed(list, key = { _, slide -> "slide-${slide.slideNumber}" }) { idx, slide ->
                         val titleLine = slide.lines.firstOrNull()
                         val bodyLines = if (slide.lines.size > 1) slide.lines.drop(1) else emptyList()
                         Column(
                             modifier = Modifier
                                 .widthIn(max = 820.dp)
-                                .fillMaxWidth()
-                                .surfaceCard(radius = CardRadius, bg = CardSurface)
-                                .padding(16.dp),
+                                .fillMaxWidth(),
                         ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(6.dp))
-                                        .background(ClaudeAmber.copy(alpha = 0.16f))
-                                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                                ) {
-                                    Text(
-                                        text = "Slide ${slide.slideNumber}",
-                                        color = ClaudeAmber,
-                                        fontSize = 11.5.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                                if (titleLine != null) {
-                                    Spacer(Modifier.width(10.dp))
-                                    Text(
-                                        text = titleLine,
-                                        color = TextPrimary,
-                                        fontSize = 15.sp,
-                                        fontWeight = FontWeight.Bold,
-                                        maxLines = 2,
-                                        overflow = TextOverflow.Ellipsis,
-                                    )
-                                }
+                            if (idx > 0) {
+                                Spacer(Modifier.height(16.dp))
+                                HDivider()
+                                Spacer(Modifier.height(16.dp))
+                            }
+                            Text(
+                                text = "Trang chiếu ${slide.slideNumber}",
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                                lineHeight = 16.sp,
+                                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+                            )
+                            if (titleLine != null) {
+                                Spacer(Modifier.height(4.dp))
+                                Text(
+                                    text = titleLine,
+                                    color = TextPrimary,
+                                    fontSize = TextSize.reading,
+                                    lineHeight = 22.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                    maxLines = 2,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
                             }
                             if (slide.lines.isEmpty()) {
-                                Spacer(Modifier.height(10.dp))
+                                Spacer(Modifier.height(4.dp))
                                 Text(
-                                    text = "(Trang chiếu không có văn bản)",
-                                    color = TextSecondary,
-                                    fontSize = 12.5.sp,
-                                    fontStyle = FontStyle.Italic,
+                                    text = "Không có văn bản",
+                                    color = TextMuted,
+                                    fontSize = TextSize.body,
                                 )
                             } else if (bodyLines.isNotEmpty()) {
-                                Spacer(Modifier.height(10.dp))
+                                Spacer(Modifier.height(8.dp))
                                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                                     bodyLines.forEach { line ->
                                         Text(
                                             text = "• $line",
                                             color = TextSecondary,
-                                            fontSize = 13.5.sp,
+                                            fontSize = TextSize.body,
                                             fontWeight = FontWeight.Normal,
                                             lineHeight = 20.sp,
                                         )

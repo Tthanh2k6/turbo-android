@@ -247,6 +247,9 @@ object AgentNotificationCenter {
         // Chuyển sự kiện cho MainActivity cập nhật UI nếu đang mở
         onGlobalEventListener?.invoke(json)
 
+        // Sự kiện cũ do daemon phát lại lúc app vừa mở: chỉ để cập nhật giao diện, không báo lại.
+        if (json.optBoolean(GlobalEventsSseStream.REPLAYED_KEY, false)) return
+
         val ctx = appContext ?: return
         if (!AgentNotificationPermission.isGranted(ctx)) return
 

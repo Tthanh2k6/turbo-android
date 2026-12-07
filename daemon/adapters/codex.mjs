@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
+import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Codex chưa đăng nhập, mở terminal chạy `codex login` bằng user thanh rồi thử lại.';
@@ -53,6 +53,37 @@ export function parseCodexModelList(response, { includeHidden = false } = {}) {
 export function codexPermissionConfig(mode = 'auto') {
   // Keep approval RPCs enabled even in bypass so a live switch can tighten policy.
   return { approvalPolicy: 'untrusted', sandbox: 'danger-full-access', execArgs: ['--sandbox', 'read-only'] };
+}
+
+export function formatCodexUserInputAnswers(questions = [], rawAnswers = {}) {
+  const input = rawAnswers && typeof rawAnswers === 'object' && !Array.isArray(rawAnswers) ? rawAnswers : {};
+  const answers = {};
+  const list = Array.isArray(questions) ? questions : [];
+  for (const q of list) {
+    if (!q || typeof q !== 'object') continue;
+    const qid = String(q.id || q.question || '');
+    if (!qid) continue;
+    const raw = Object.hasOwn(input, qid)
+      ? input[qid]
+      : (q.question && Object.hasOwn(input, q.question) ? input[q.question] : undefined);
+    let values = [];
+    if (Array.isArray(raw)) {
+      values = raw.map((v) => String(v ?? '')).filter(Boolean);
+    } else if (typeof raw === 'string' && raw !== '') {
+      values = [raw];
+    }
+    answers[qid] = { answers: values };
+  }
+  if (!list.length) {
+    for (const [k, v] of Object.entries(input)) {
+      answers[k] = {
+        answers: Array.isArray(v)
+          ? v.map((x) => String(x ?? '')).filter(Boolean)
+          : (typeof v === 'string' && v !== '' ? [v] : [])
+      };
+    }
+  }
+  return { answers };
 }
 
 export function generateCodexRules(mode = 'auto') {
@@ -270,6 +301,17 @@ export function createCodexAdapter(ctx) {
     }
     if (!st.closed) write(st, { id: msg.id, result: { action: !st.stopped && decision === 'allow' ? 'accept' : 'decline', content: {} } });
   }
+  async function userInputRequest(s, st, msg) {
+    const p = msg.params || {};
+    const rawQuestions = Array.isArray(p.questions) ? p.questions : [];
+    const resolution = await ctx.requestUserQuestion(s, { questions: rawQuestions });
+    if (st.closed) return;
+    if (st.stopped || resolution.cancelled) {
+      write(st, { id: msg.id, result: { answers: {} } });
+      return;
+    }
+    write(st, { id: msg.id, result: formatCodexUserInputAnswers(rawQuestions, resolution.answers) });
+  }
   function complete(s, st, usage = {}, error) {
     if (st.finished || st.stopped) return;
     st.finished = true; st.busy = false;
@@ -311,6 +353,8 @@ export function createCodexAdapter(ctx) {
         approval(s, st, msg).catch((e) => fail(s, st, e));
       } else if (method === 'mcpServer/elicitation/request') {
         mcpApproval(s, st, msg).catch((e) => fail(s, st, e));
+      } else if (method === 'item/tool/requestUserInput') {
+        userInputRequest(s, st, msg).catch((e) => fail(s, st, e));
       } else {
         console.error(`[codex] unsupported server request ${method}: ${JSON.stringify(msg.params || {}).slice(0, 800)}`);
         write(st, { id: msg.id, error: { code: -32601, message: 'Unsupported request' } });
@@ -334,6 +378,9 @@ export function createCodexAdapter(ctx) {
          Number(last.outputTokens ?? last.output_tokens ?? 0))
       );
       if (used > 0) st.contextTokens = used;
+    }
+    if (method === 'turn/plan/updated' || method === 'turn.plan.updated') {
+      emitTodosIfChanged(s, p.plan, emit);
     }
     if (method === 'item/agentMessage/delta') emit(s, { type: 'assistant_text', text: p.delta || '', partial: true });
     if (['item/started', 'item/completed', 'item.started', 'item.completed'].includes(method) && p.item) {

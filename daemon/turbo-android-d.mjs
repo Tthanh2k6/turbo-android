@@ -15,9 +15,10 @@ import { createClaudeAdapter } from './adapters/claude.mjs';
 import { createCodexAdapter } from './adapters/codex.mjs';
 import { createAgyAdapter, agySupportsCompact } from './adapters/agy.mjs';
 import { createOpenCodeAdapter } from './adapters/opencode.mjs';
+import { createBrowserTools, isBrowserTool } from './browser-tools.mjs';
 import { oneLine, normalizeToolName, evaluatePolicy, summarizeToolUse, PERMISSION_MODES } from './agent-policy.mjs';
 export * from './agent-policy.mjs';
-export { extractToolResultInfo, mapClaudeStreamLine, buildControlResponse, buildUserStreamInput } from './adapters/claude.mjs';
+export { extractToolResultInfo, mapClaudeStreamLine, parseClaudeInitMetadata, buildControlResponse, buildUserStreamInput } from './adapters/claude.mjs';
 import { DAEMON_VERSION, DEFAULT_PORT, DEFAULT_HOST, DEFAULT_TOKEN_PATH, DEFAULT_SESSIONS_DIR, DEFAULT_MCP_CONFIG_PATH, THANH_HOME, THANH_PATH, APPROVAL_TIMEOUT_MS, findBinaryInPath } from './adapters/base.mjs';
 export * from './adapters/base.mjs';
 import { fileURLToPath } from 'node:url';
@@ -113,6 +114,7 @@ export function createDaemon(options = {}) {
   const mcpConfigPath =
     options.mcpConfigPath || process.env.TURBO_ANDROID_MCP_CONFIG || DEFAULT_MCP_CONFIG_PATH;
   const androidTools = options.androidTools || createAndroidTools(options.runner);
+  const browserTools = options.browserTools || createBrowserTools();
   const spawnImpl = options.spawn || spawn;
   const approvalTimeoutMs = options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS;
   const appToken = String(options.appToken || options.token || fsSync.readFileSync(
@@ -128,6 +130,10 @@ export function createDaemon(options = {}) {
   const sessions = new Map();
   // pendingApprovals: approvalId -> { approvalId, session, tool, input, summary, risk, ts, resolve, timer }
   const pendingApprovals = new Map();
+  // pendingQuestions: questionId -> { id, session, questions, ts, resolve, timer }
+  const pendingQuestions = new Map();
+  // pendingPlans: planId -> { id, session, text, steps?, ts, resolve, timer }
+  const pendingPlans = new Map();
   // recentlyApproved: key -> expiry timestamp (prevents double-asking when control_request + /internal/tool both run)
   const recentlyApproved = new Map();
 
@@ -200,6 +206,9 @@ export function createDaemon(options = {}) {
                 if (Number(parsed.contextTokens) > 0) session.lastContextTokens = Number(parsed.contextTokens);
                 if (Number(parsed.contextWindow) > 0) session.lastContextWindow = Number(parsed.contextWindow);
               }
+              if (parsed.type === 'todos' && Array.isArray(parsed.items)) {
+                session._lastTodosSig = JSON.stringify(parsed.items);
+              }
               session.events.push(parsed);
               if (session.events.length > 500) session.events.shift();
               if (parsed.seq >= session.nextSeq) {
@@ -228,6 +237,17 @@ export function createDaemon(options = {}) {
 
   function hasPendingApproval(sessionId) {
     for (const entry of pendingApprovals.values()) {
+      if (entry.session === sessionId) return true;
+    }
+    return false;
+  }
+
+  function hasPendingInteraction(sessionId) {
+    if (hasPendingApproval(sessionId)) return true;
+    for (const entry of pendingQuestions.values()) {
+      if (entry.session === sessionId) return true;
+    }
+    for (const entry of pendingPlans.values()) {
       if (entry.session === sessionId) return true;
     }
     return false;
@@ -278,7 +298,7 @@ export function createDaemon(options = {}) {
       if (
         !session._compacting &&
         !session.compactedSinceLastTurn &&
-        !hasPendingApproval(session.id) &&
+        !hasPendingInteraction(session.id) &&
         Number(event.contextTokens) > 0 &&
         Number(event.contextWindow) > 0 &&
         (session.agent !== 'agy' || agySupportsCompact(session))
@@ -421,12 +441,203 @@ export function createDaemon(options = {}) {
     });
   }
 
+  function normalizeQuestionList(rawQuestions) {
+    if (!Array.isArray(rawQuestions)) return [];
+    return rawQuestions
+      .filter((q) => q && typeof q === 'object')
+      .map((q, idx) => {
+        const question = String(q.question || q.prompt || q.title || `Câu hỏi ${idx + 1}`);
+        const header = typeof q.header === 'string' && q.header.trim() ? q.header.trim() : undefined;
+        const options = Array.isArray(q.options)
+          ? q.options
+              .filter((o) => o && typeof o === 'object' && typeof o.label === 'string')
+              .map((o) => ({
+                label: o.label,
+                ...(typeof o.description === 'string' && o.description ? { description: o.description } : {})
+              }))
+          : [];
+        return {
+          ...(typeof q.id === 'string' && q.id ? { id: q.id } : {}),
+          question,
+          ...(header ? { header } : {}),
+          options,
+          multiSelect: Boolean(q.multiSelect)
+        };
+      });
+  }
+
+  function requestUserQuestion(session, { questions = [] } = {}) {
+    const id = `q_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const ts = new Date().toISOString();
+    const normalized = normalizeQuestionList(questions);
+
+    emitEvent(session, {
+      type: 'question',
+      id,
+      questions: normalized
+    });
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = ({ cancelled = false, answers = {}, reason = '' } = {}) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pendingQuestions.delete(id);
+        emitEvent(session, {
+          type: 'question_resolved',
+          id,
+          ...(cancelled ? { cancelled: true } : {})
+        });
+        resolve({ cancelled, answers, reason });
+      };
+
+      const timer = setTimeout(() => {
+        if (!pendingQuestions.has(id)) return;
+        finish({ cancelled: true, reason: 'Người dùng không trả lời' });
+      }, approvalTimeoutMs);
+
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+
+      pendingQuestions.set(id, {
+        id,
+        session: session.id,
+        questions: normalized,
+        ts,
+        timer,
+        resolve: finish
+      });
+    });
+  }
+
+  function cancelSessionQuestions(sessionId, reason = 'Phiên đã dừng') {
+    for (const entry of Array.from(pendingQuestions.values())) {
+      if (entry.session === sessionId) {
+        entry.resolve({ cancelled: true, reason });
+      }
+    }
+  }
+
+  function parsePlanApprovalMode(rawMode) {
+    if (rawMode === undefined || rawMode === null || rawMode === '') return 'accept-edits';
+    if (typeof rawMode !== 'string') throw Object.assign(new Error('Invalid mode'), { status: 400 });
+    const aliases = {
+      acceptEdits: 'accept-edits',
+      bypassPermissions: 'bypass',
+      strict: 'manual',
+      easy: 'auto',
+      default: 'auto'
+    };
+    const mapped = aliases[rawMode] || rawMode;
+    if (!PERMISSION_MODES.includes(mapped)) {
+      throw Object.assign(new Error('Invalid mode'), { status: 400 });
+    }
+    return mapped;
+  }
+
+  function requestPlanDecision(session, { text = '', steps } = {}) {
+    const id = `plan_${crypto.randomUUID().replace(/-/g, '').slice(0, 12)}`;
+    const ts = new Date().toISOString();
+    const planText = String(text ?? '');
+    const normalizedSteps = Array.isArray(steps) && steps.length > 0 ? steps : undefined;
+
+    auditLog.append({
+      type: 'plan_proposed',
+      session: session.id,
+      tool: 'ExitPlanMode',
+      decision: 'ask',
+      by: 'policy',
+      summary: summarizeToolUse('ExitPlanMode')
+    });
+
+    emitEvent(session, {
+      type: 'plan_proposed',
+      id,
+      text: planText,
+      ...(normalizedSteps ? { steps: normalizedSteps } : {})
+    });
+
+    return new Promise((resolve) => {
+      let settled = false;
+      const finish = (decision, { mode, feedback = '', cancelled = false, reason = '' } = {}) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        pendingPlans.delete(id);
+
+        let appliedMode;
+        if (decision === 'approve' && !cancelled) {
+          appliedMode = parsePlanApprovalMode(mode);
+          session.permissionMode = appliedMode;
+          session.updatedAt = new Date().toISOString();
+          saveSessionMeta(session);
+        }
+
+        auditLog.append({
+          type: 'plan_resolved',
+          session: session.id,
+          tool: 'ExitPlanMode',
+          decision,
+          by: cancelled ? 'policy' : 'user',
+          summary: summarizeToolUse('ExitPlanMode')
+        });
+
+        emitEvent(session, {
+          type: 'plan_resolved',
+          id,
+          decision,
+          ...(appliedMode ? { mode: appliedMode } : {}),
+          ...(cancelled ? { cancelled: true } : {})
+        });
+
+        resolve({
+          decision,
+          mode: appliedMode,
+          feedback: String(feedback || ''),
+          cancelled,
+          reason
+        });
+      };
+
+      const timer = setTimeout(() => {
+        if (!pendingPlans.has(id)) return;
+        finish('reject', { cancelled: true, reason: 'Người dùng không trả lời' });
+      }, approvalTimeoutMs);
+
+      if (typeof timer.unref === 'function') {
+        timer.unref();
+      }
+
+      pendingPlans.set(id, {
+        id,
+        session: session.id,
+        text: planText,
+        ...(normalizedSteps ? { steps: normalizedSteps } : {}),
+        ts,
+        timer,
+        resolve: finish
+      });
+    });
+  }
+
+  function cancelSessionPlans(sessionId, reason = 'Phiên đã dừng') {
+    for (const entry of Array.from(pendingPlans.values())) {
+      if (entry.session === sessionId) {
+        entry.resolve('reject', { cancelled: true, reason });
+      }
+    }
+  }
+
   function cancelSessionApprovals(sessionId, reason = 'Phiên đã dừng') {
     for (const [, entry] of pendingApprovals.entries()) {
       if (entry.session === sessionId) {
         entry.resolve('deny', 'policy', reason);
       }
     }
+    cancelSessionQuestions(sessionId, reason);
+    cancelSessionPlans(sessionId, reason);
   }
 
   function stopSession(session) {
@@ -474,12 +685,12 @@ export function createDaemon(options = {}) {
   }
 
   const v3 = createV3({ options, v2, sessionsDir, readBody: readJsonBody, sendJson, auditLog });
-  const v4 = createV4({ options, v2, sessions, readBody: readJsonBody, sendJson });
+  const v4 = createV4({ options, v2, sessions, readBody: readJsonBody, sendJson, getAdapter: (agent) => adapters[agent] });
 
   async function runSessionCompact(session, { auto = false, before, ratio, percent } = {}) {
     if (!session || session.deleted) return { ok: false, skipped: true };
     if (session._compacting) return { ok: false, skipped: true };
-    if (hasPendingApproval(session.id)) {
+    if (hasPendingInteraction(session.id)) {
       if (!auto) throw Object.assign(new Error('Cannot compact while an approval is pending'), { status: 409 });
       return { ok: false, skipped: true };
     }
@@ -623,7 +834,8 @@ export function createDaemon(options = {}) {
   });
 
   const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, isTestSpawn: Boolean(options.spawn), emitEvent, saveSessionMeta, appendJsonlLine,
-    auditLog, cancelSessionApprovals, markRecentlyApproved, requestUserApproval,
+    auditLog, cancelSessionApprovals, cancelSessionQuestions, cancelSessionPlans,
+    markRecentlyApproved, requestUserApproval, requestUserQuestion, requestPlanDecision,
     effectivePermissionMode, effectiveAutoCompact, settings: () => v2.settings,
     beforeFileEdit: v5.beforeFileEdit, afterFileEdit: v5.afterFileEdit,
     beforeCodexFileChange: v5.beforeCodexFileChange, afterCodexFileChange: v5.afterCodexFileChange,
@@ -675,6 +887,11 @@ export function createDaemon(options = {}) {
       if (await v3.handle(req, res, url)) return;
       if (await v4.handle(req, res, url)) return;
       if (await v5.handle(req, res, url)) return;
+
+      if (method === 'GET' && pathname === '/api/browser') {
+        sendJson(res, 200, { enabled: Boolean(v2.settings.browserEnabled), ...(await browserTools.status()) });
+        return;
+      }
 
       if (method === 'GET' && pathname === '/api/audit/verify') {
         sendJson(res, 200, auditLog.verifyAuditChain());
@@ -761,7 +978,7 @@ export function createDaemon(options = {}) {
           sendJson(res, 404, { error: 'Session not found' });
           return;
         }
-        if (hasPendingApproval(session.id) || session._compacting || ['running', 'stopping', 'compacting'].includes(session.state)) {
+        if (hasPendingInteraction(session.id) || session._compacting || ['running', 'stopping', 'compacting'].includes(session.state)) {
           sendJson(res, 409, { error: 'Session is busy or waiting for approval' });
           return;
         }
@@ -844,6 +1061,62 @@ export function createDaemon(options = {}) {
         return;
       }
 
+      // POST /api/sessions/:id/questions/:qid
+      const questionMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/questions\/([^/]+)$/);
+      if (method === 'POST' && questionMatch) {
+        const sessionId = decodeURIComponent(questionMatch[1]);
+        const qid = decodeURIComponent(questionMatch[2]);
+        const session = sessions.get(sessionId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        const pending = pendingQuestions.get(qid);
+        if (!pending || pending.session !== session.id) {
+          sendJson(res, 404, { error: 'Question not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        if (!body.answers || typeof body.answers !== 'object' || Array.isArray(body.answers)) {
+          sendJson(res, 400, { error: 'answers object is required' });
+          return;
+        }
+        pending.resolve({ cancelled: false, answers: body.answers });
+        sendJson(res, 200, { ok: true, id: qid });
+        return;
+      }
+
+      // POST /api/sessions/:id/plans/:pid
+      const planMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/plans\/([^/]+)$/);
+      if (method === 'POST' && planMatch) {
+        const sessionId = decodeURIComponent(planMatch[1]);
+        const pid = decodeURIComponent(planMatch[2]);
+        const session = sessions.get(sessionId);
+        if (!session) {
+          sendJson(res, 404, { error: 'Session not found' });
+          return;
+        }
+        const pending = pendingPlans.get(pid);
+        if (!pending || pending.session !== session.id) {
+          sendJson(res, 404, { error: 'Plan not found' });
+          return;
+        }
+        const body = await readJsonBody(req);
+        const decision = body.decision;
+        if (decision !== 'approve' && decision !== 'reject') {
+          sendJson(res, 400, { error: 'decision must be approve or reject' });
+          return;
+        }
+        if (body.feedback !== undefined && body.feedback !== null && (typeof body.feedback !== 'string' || body.feedback.length > 16384)) {
+          sendJson(res, 400, { error: 'Invalid feedback' });
+          return;
+        }
+        const nextMode = decision === 'approve' ? parsePlanApprovalMode(body.mode) : undefined;
+        pending.resolve(decision, { mode: nextMode, feedback: body.feedback || '' });
+        sendJson(res, 200, { ok: true, id: pid, decision, ...(nextMode ? { mode: nextMode } : {}) });
+        return;
+      }
+
       // POST /api/sessions/:id/stop
       const stopMatch = pathname.match(/^\/api\/sessions\/([^/]+)\/stop$/);
       if (method === 'POST' && stopMatch) {
@@ -920,6 +1193,20 @@ export function createDaemon(options = {}) {
           ? name
           : `mcp__android__${name}`;
 
+        // The MCP server asks which optional tool groups to list for this session.
+        if (name === '__tools') {
+          sendJson(res, 200, { content: [{ type: 'text', text: JSON.stringify({ browser: Boolean(v2.settings.browserEnabled) }) }] });
+          return;
+        }
+        const browserTool = isBrowserTool(name);
+        if (browserTool && !v2.settings.browserEnabled) {
+          sendJson(res, 200, {
+            content: [{ type: 'text', text: 'Điều khiển trình duyệt đang tắt. Người dùng bật ở Cài đặt → Trình duyệt.' }],
+            isError: true
+          });
+          return;
+        }
+
         const policy = evaluatePolicy(fullToolName, args, {
           cwd: activeSession.cwd,
           mode: effectivePermissionMode(activeSession)
@@ -964,7 +1251,9 @@ export function createDaemon(options = {}) {
           consumeRecentlyApproved(activeSession.id, fullToolName, args);
         }
 
-        const result = await androidTools.executeTool(name, args);
+        const result = browserTool
+          ? await browserTools.executeTool(name, args)
+          : await androidTools.executeTool(name, args);
         auditLog.append({ type: result.decision === 'deny' ? 'policy_deny' : 'tool_executed',
           session: activeSession.id, tool: fullToolName,
           decision: result.decision === 'deny' ? 'deny' : result.isError ? 'error' : 'allow',
@@ -992,6 +1281,8 @@ export function createDaemon(options = {}) {
   return {
     sessions,
     pendingApprovals,
+    pendingQuestions,
+    pendingPlans,
     handleRequest,
     handleUpgrade,
     emitEvent,

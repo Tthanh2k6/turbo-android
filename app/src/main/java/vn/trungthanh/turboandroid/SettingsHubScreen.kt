@@ -1,6 +1,5 @@
 package vn.trungthanh.turboandroid
 
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateContentSize
 import androidx.compose.animation.core.tween
@@ -9,8 +8,6 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -23,22 +20,17 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.unit.dp
 
 data class SettingsHubSection(
     val id: String,
@@ -48,20 +40,27 @@ data class SettingsHubSection(
     val group: String, // "workspace" | "system"
 )
 
+// Bảng màu (lucide "palette"): rõ nghĩa "Giao diện" hơn SLIDERS (đọc như bộ lọc).
+private const val PaletteIcon =
+    "M12 2a10 10 0 0 0 0 20c.93 0 1.65-.75 1.65-1.69 0-.44-.18-.84-.44-1.13-.29-.29-.44-.65-.44-1.13" +
+        "a1.64 1.64 0 0 1 1.67-1.67h2c3.05 0 5.55-2.5 5.55-5.55C21.97 6.01 17.46 2 12 2z" +
+        " M13.5 6.5h.01 M17.5 10.5h.01 M8.5 7.5h.01 M6.5 12.5h.01"
+
 val SettingsHubSections = listOf(
     SettingsHubSection("agents", "Agent", "Claude, Codex, Antigravity, OpenCode", Ic.BOT, "workspace"),
-    SettingsHubSection("schedules", "Lịch chạy", "Hẹn giờ chạy lệnh, cron & cổng hạn mức", Ic.CLOCK, "workspace"),
-    SettingsHubSection("mcp", "MCP", "Máy chủ công cụ & tích hợp", Ic.PLUG, "workspace"),
-    SettingsHubSection("skills", "Skill", "Kỹ năng chuyên biệt SKILL.md", Ic.SPARKLES, "workspace"),
-    SettingsHubSection("plugins", "Plugin", "Tiện ích mở rộng & Marketplace", Ic.PUZZLE, "workspace"),
-    SettingsHubSection("github", "GitHub", "Tài khoản gh CLI & định danh Git", Ic.GIT_BRANCH, "workspace"),
-    SettingsHubSection("appearance", "Giao diện", "Chế độ nền, màu nhấn, cỡ chữ", Ic.SLIDERS, "system"),
-    SettingsHubSection("safety", "An toàn", "5 chế độ phê duyệt & quy tắc cứng", Ic.SHIELD_ALERT, "system"),
-    SettingsHubSection("browser", "Trình duyệt", "Cầu nối Chrome / Brave CDP", Ic.GLOBE, "system"),
-    SettingsHubSection("notifications", "Thông báo", "Báo hoàn tất & nút DỪNG nổi", Ic.PHONE, "system"),
-    SettingsHubSection("connection", "Kết nối", "Địa chỉ Daemon HTTP & Token", Ic.KEY, "system"),
-    SettingsHubSection("about", "Giới thiệu", "Phiên bản APK, Daemon & CLI", Ic.INFO, "system"),
+    SettingsHubSection("schedules", "Lịch chạy", "Hẹn giờ, cron, cổng hạn mức", Ic.CLOCK, "workspace"),
+    SettingsHubSection("mcp", "MCP", "Máy chủ công cụ", Ic.PLUG, "workspace"),
+    SettingsHubSection("skills", "Skill", "Kỹ năng SKILL.md", Ic.SPARKLES, "workspace"),
+    SettingsHubSection("plugins", "Plugin", "Tiện ích mở rộng, marketplace", Ic.PUZZLE, "workspace"),
+    SettingsHubSection("github", "GitHub", "Tài khoản gh và định danh Git", Ic.GIT_BRANCH, "workspace"),
+    SettingsHubSection("appearance", "Giao diện", "Bảng màu, màu nhấn, cỡ chữ", PaletteIcon, "system"),
+    SettingsHubSection("safety", "An toàn", "Chế độ phê duyệt", Ic.SHIELD_ALERT, "system"),
+    SettingsHubSection("browser", "Trình duyệt", "Agent điều khiển Chrome, Brave", Ic.GLOBE, "system"),
+    SettingsHubSection("notifications", "Thông báo", "Báo hoàn tất, nút Dừng nổi", Ic.BELL, "system"),
+    SettingsHubSection("connection", "Kết nối", "Daemon và token", Ic.KEY, "system"),
+    SettingsHubSection("about", "Giới thiệu", "Phiên bản ứng dụng, daemon, CLI", Ic.INFO, "system"),
 )
+
 
 @Composable
 fun SettingsHubScreen(
@@ -96,6 +95,7 @@ fun SettingsHubScreen(
     onSaveAndCheckHealth: (url: String, token: String) -> Unit,
     onReloadFileToken: () -> String,
     sidePanelCollapsed: Boolean = false,
+    onToggleSidePanel: (() -> Unit)? = null,
 ) {
     val activeSectionId = SettingsHubSections.firstOrNull { it.id == selectedTabId }?.id ?: "agents"
 
@@ -120,13 +120,28 @@ fun SettingsHubScreen(
                     Row(Modifier.fillMaxHeight()) {
                         SettingsHubSidebar(
                             activeSectionId = activeSectionId,
-                            healthOk = healthStatus?.ok == true,
+                            connectionLost = healthStatus != null && !healthStatus.ok,
                             onSelectSection = onSelectTab,
                             modifier = Modifier
                                 .width(248.dp)
                                 .fillMaxHeight(),
                         )
                         VDivider()
+                    }
+                }
+                // Bảng bên đang thu: giữ một cột hẹp có nút mở lại ngay cạnh trang chi tiết.
+                if (sidePanelCollapsed && onToggleSidePanel != null) {
+                    Box(
+                        modifier = Modifier
+                            .width(52.dp)
+                            .height(60.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        AppIconButton(
+                            icon = Ic.SIDEBAR,
+                            onClick = onToggleSidePanel,
+                            contentDescription = "Hiện danh sách cài đặt",
+                        )
                     }
                 }
                 Box(Modifier.weight(1f).fillMaxHeight()) {
@@ -211,7 +226,7 @@ fun SettingsHubScreen(
 @Composable
 private fun SettingsHubSidebar(
     activeSectionId: String,
-    healthOk: Boolean,
+    connectionLost: Boolean,
     onSelectSection: (String) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -221,84 +236,50 @@ private fun SettingsHubSidebar(
     Column(
         modifier = modifier
             .background(PanelBg)
-            .padding(horizontal = 12.dp, vertical = 14.dp),
+            .padding(horizontal = 12.dp),
     ) {
-        Row(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .height(60.dp)
+                .padding(horizontal = 10.dp),
+            contentAlignment = Alignment.CenterStart,
         ) {
-            IconTile(Ic.SETTINGS, ClaudeAmber, boxSize = 34.dp, radius = 9.dp, iconSize = 17.dp)
-            Spacer(Modifier.width(10.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Trung tâm Cài đặt",
-                    color = TextPrimary,
-                    fontSize = 15.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-                Text(
-                    text = "Tác nhân, tích hợp & hệ thống",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    maxLines = 1,
-                )
-            }
+            Text(
+                text = "Cài đặt",
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+            )
         }
-
-        Spacer(Modifier.height(12.dp))
-        HDivider()
-        Spacer(Modifier.height(10.dp))
 
         Column(
             modifier = Modifier
                 .weight(1f)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(bottom = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
-            Text(
-                text = "TÁC NHÂN & TÍCH HỢP",
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.6.sp,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-
+            SectionHeader("Agent và tích hợp", Modifier.padding(horizontal = 10.dp))
             workspaceItems.forEach { sec ->
                 SettingsHubNavRow(
                     section = sec,
                     selected = activeSectionId == sec.id,
-                    statusDotColor = null,
+                    statusBadge = null,
                     onClick = { onSelectSection(sec.id) },
                 )
             }
 
-            Spacer(Modifier.height(10.dp))
-            HDivider()
-            Spacer(Modifier.height(8.dp))
+            Spacer(Modifier.height(12.dp))
 
-            Text(
-                text = "CÀI ĐẶT HỆ THỐNG",
-                color = TextMuted,
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.6.sp,
-                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-            )
-
+            SectionHeader("Hệ thống", Modifier.padding(horizontal = 10.dp))
             systemItems.forEach { sec ->
-                val dot = if (sec.id == "connection") {
-                    if (healthOk) StatusGreen else DangerRed
-                } else {
-                    null
-                }
                 SettingsHubNavRow(
                     section = sec,
                     selected = activeSectionId == sec.id,
-                    statusDotColor = dot,
+                    statusBadge = if (sec.id == "connection" && connectionLost) "Mất kết nối" else null,
                     onClick = { onSelectSection(sec.id) },
                 )
             }
@@ -310,58 +291,20 @@ private fun SettingsHubSidebar(
 private fun SettingsHubNavRow(
     section: SettingsHubSection,
     selected: Boolean,
-    statusDotColor: Color?,
+    statusBadge: String?,
     onClick: () -> Unit,
 ) {
-    val bg = if (selected) ClaudeAmber.copy(alpha = 0.16f) else Color.Transparent
-    val border = if (selected) ClaudeAmber.copy(alpha = 0.45f) else Color.Transparent
-    val iconColor = if (selected) ClaudeAmber else TextSecondary
-
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 48.dp)
-            .clip(RoundedCornerShape(10.dp))
-            .background(bg)
-            .border(1.dp, border, RoundedCornerShape(10.dp))
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(
-            d = section.icon,
-            color = iconColor,
-            size = 17.dp,
-            stroke = if (selected) 2.1.dp else 1.75.dp,
-        )
-        Spacer(Modifier.width(10.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = section.label,
-                color = if (selected) TextPrimary else TextSecondary,
-                fontSize = 13.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                maxLines = 1,
-                softWrap = false,
-            )
-            Text(
-                text = section.subtitle,
-                color = if (selected) TextSecondary else TextMuted,
-                fontSize = 11.sp,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-        if (statusDotColor != null) {
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .size(8.dp)
-                    .clip(CircleShape)
-                    .background(statusDotColor),
-            )
-        }
-    }
+    ListRow(
+        title = section.label,
+        onClick = onClick,
+        icon = section.icon,
+        selected = selected,
+        trailing = if (statusBadge != null) {
+            { Badge(statusBadge, color = DangerRed) }
+        } else {
+            null
+        },
+    )
 }
 
 @Composable
@@ -374,41 +317,17 @@ private fun SettingsHubCompactTopTabs(
             .fillMaxWidth()
             .background(PanelBg)
             .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 10.dp, vertical = 8.dp),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+            .padding(horizontal = 8.dp, vertical = 8.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         SettingsHubSections.forEach { sec ->
-            val selected = activeSectionId == sec.id
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(if (selected) ClaudeAmber.copy(alpha = 0.16f) else CardSurface)
-                    .border(
-                        1.dp,
-                        if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                        RoundedCornerShape(9.dp),
-                    )
-                    .clickable { onSelectSection(sec.id) }
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(
-                    d = sec.icon,
-                    color = if (selected) ClaudeAmber else TextSecondary,
-                    size = 14.dp,
-                )
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = sec.label,
-                    color = if (selected) ClaudeAmber else TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1,
-                    softWrap = false,
-                )
-            }
+            ChoiceChip(
+                label = sec.label,
+                selected = activeSectionId == sec.id,
+                onClick = { onSelectSection(sec.id) },
+                icon = sec.icon,
+            )
         }
     }
 }
@@ -445,6 +364,9 @@ private fun SettingsHubDetailPane(
     onSaveAndCheckHealth: (url: String, token: String) -> Unit,
     onReloadFileToken: () -> String,
 ) {
+    // Đổi mục trong hub vẫn giữ trạng thái rememberSaveable của từng mục (bộ lọc, ô đang nhập).
+    val sectionStateHolder = rememberSaveableStateHolder()
+    sectionStateHolder.SaveableStateProvider(activeSectionId) {
     when (activeSectionId) {
         "agents" -> AgentsScreen(
             daemonUrl = daemonUrl,
@@ -517,5 +439,6 @@ private fun SettingsHubDetailPane(
             onSaveAndCheckHealth = onSaveAndCheckHealth,
             onReloadFileToken = onReloadFileToken,
         )
+    }
     }
 }

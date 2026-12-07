@@ -1,19 +1,27 @@
 package vn.trungthanh.turboandroid
 
+import android.Manifest
+import android.content.ContentUris
 import android.content.Context
+import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.os.Build
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.util.Base64
+import android.util.Size
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -23,6 +31,8 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,23 +40,21 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
@@ -288,133 +296,134 @@ fun ComposerAttachmentsChipRow(
     if (attachments.isEmpty()) return
 
     var previewTarget by remember { mutableStateOf<PendingAttachment?>(null) }
+    val failed = attachments.filter { it.error != null }
 
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .horizontalScroll(rememberScrollState())
-            .padding(horizontal = 16.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        attachments.forEach { item ->
-            val borderColor = when {
-                item.error != null -> DangerRed.copy(alpha = 0.6f)
-                item.uploadedPath != null -> StatusGreen.copy(alpha = 0.45f)
-                else -> ClaudeAmber.copy(alpha = 0.45f)
-            }
-
-            Row(
-                modifier = Modifier
-                    .height(44.dp)
-                    .surfaceCard(
-                        radius = 11.dp,
-                        bg = CardSurface,
-                        borderColor = borderColor,
-                    )
-                    .clickable {
-                        if (item.error != null) {
-                            onRetryUpload(item)
-                        } else if (item.thumbnail != null) {
-                            previewTarget = item
+    Column(modifier = modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            attachments.forEach { item ->
+                Row(
+                    modifier = Modifier
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(Radius.sm))
+                        .background(ElevatedSurface)
+                        .clickable(enabled = item.thumbnail != null) { previewTarget = item }
+                        .padding(start = 8.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (item.thumbnail != null) {
+                        Image(
+                            bitmap = item.thumbnail,
+                            contentDescription = item.name,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(RoundedCornerShape(Radius.xs)),
+                        )
+                    } else {
+                        val (ic, _) = fileIconAndTintFor(item.name, "file")
+                        Box(Modifier.size(24.dp), contentAlignment = Alignment.Center) {
+                            LineIcon(ic, TextSecondary, size = 16.dp)
                         }
                     }
-                    .padding(start = 6.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (item.thumbnail != null) {
-                    Image(
-                        bitmap = item.thumbnail,
-                        contentDescription = item.name,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier
-                            .size(34.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .border(1.dp, Hairline, RoundedCornerShape(7.dp)),
-                    )
-                } else {
-                    val (ic, tint) = fileIconAndTintFor(item.name, "file")
-                    IconTile(ic, tint, boxSize = 32.dp, radius = 7.dp, iconSize = 16.dp)
-                }
 
-                Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(8.dp))
 
-                Column(modifier = Modifier.widthIn(max = 156.dp)) {
                     Text(
                         text = item.name,
                         color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+                        fontSize = TextSize.body,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.widthIn(max = 160.dp),
                     )
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        when {
-                            item.uploading -> {
-                                SpinningRing(color = ClaudeAmber, size = 10.dp, stroke = 1.5.dp)
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = "Đang tải lên…",
-                                    color = ClaudeAmber,
-                                    fontSize = 10.sp,
-                                )
-                            }
-                            item.error != null -> {
-                                Text(
-                                    text = "Lỗi · chạm thử lại",
-                                    color = DangerRed,
-                                    fontSize = 10.sp,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                            item.uploadedPath != null -> {
-                                StatusDot(StatusGreen, size = 5.dp)
-                                Spacer(Modifier.width(4.dp))
-                                Text(
-                                    text = formatByteSize(item.size),
-                                    color = TextMuted,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
-                            else -> {
-                                Text(
-                                    text = formatByteSize(item.size),
-                                    color = TextMuted,
-                                    fontSize = 10.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                            }
+
+                    Spacer(Modifier.width(8.dp))
+
+                    when {
+                        item.uploading -> SpinningRing(size = 12.dp, stroke = 1.5.dp)
+                        item.error != null -> {
+                            Badge(text = "Lỗi", color = DangerRed)
+                            // Thử tải lên lại là một nút riêng, không ẩn trong chạm cả chip
+                            AppIconButton(
+                                icon = Ic.REFRESH,
+                                onClick = { onRetryUpload(item) },
+                                size = 36.dp,
+                                iconSize = 16.dp,
+                                contentDescription = "Tải lên lại ${item.name}",
+                            )
                         }
+                        else -> Text(
+                            text = formatByteSize(item.size),
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            maxLines = 1,
+                        )
                     }
-                }
 
+                    AppIconButton(
+                        icon = Ic.CLOSE,
+                        onClick = { onRemove(item) },
+                        size = 36.dp,
+                        iconSize = 14.dp,
+                        contentDescription = "Bỏ ${item.name}",
+                    )
+                }
+            }
+        }
+
+        // Nguyên nhân lỗi tải lên, mỗi tệp một dòng dưới hàng chip
+        failed.forEach { item ->
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 16.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                LineIcon(Ic.ALERT, DangerRed, size = 14.dp)
                 Spacer(Modifier.width(8.dp))
-
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(CircleShape)
-                        .background(ElevatedSurface)
-                        .clickable { onRemove(item) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextSecondary, size = 11.dp, stroke = 2.dp)
-                }
+                Text(
+                    text = "${item.name}: ${item.error.orEmpty().ifBlank { "lỗi tải lên" }}",
+                    color = TextSecondary,
+                    fontSize = TextSize.caption,
+                    lineHeight = 18.sp,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
 
-    if (previewTarget?.thumbnail != null) {
-        val target = previewTarget!!
+    val target = previewTarget
+    if (target?.thumbnail != null) {
         AttachmentImagePreviewDialog(
             title = target.name,
             subtitle = "${target.mime} · ${formatByteSize(target.size)}",
-            bitmap = target.thumbnail!!,
+            bitmap = target.thumbnail,
             onDismiss = { previewTarget = null },
+            // Giải mã lại từ dữ liệu gốc theo cỡ màn hình thay vì phóng thumbnail ~512px
+            loadFullImage = if (target.dataBase64.isNotEmpty()) {
+                {
+                    withContext(Dispatchers.Default) {
+                        runCatching { Base64.decode(target.dataBase64, Base64.NO_WRAP) }.getOrNull()
+                            ?.let { decodeDownsampledThumbnail(it, maxSide = PREVIEW_MAX_SIDE) }
+                    }
+                }
+            } else {
+                null
+            },
         )
     }
 }
+
+/** Ảnh xem trước giải mã tới khoảng 2× giá trị này mỗi cạnh (đủ nét trên màn 13"). */
+private const val PREVIEW_MAX_SIDE = 1024
 
 // ───────────────────────────── Menu chọn nguồn đính kèm (Kẹp giấy + Camera) ─────────────────────────────
 
@@ -425,94 +434,248 @@ fun AttachmentPickerMenuBar(
     onTakeCameraPhoto: () -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    onPickRecentImage: (Uri) -> Unit = {},
+    onUnpickRecentImage: ((Uri) -> Unit)? = null,
 ) {
-    Row(
-        modifier = modifier
-            .fillMaxWidth()
-            .background(ElevatedSurface)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = "Đính kèm:",
-            color = TextMuted,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-
-        AttachmentMenuChip(
-            icon = Ic.IMAGE,
-            label = "Ảnh / Thư viện",
-            tint = ClaudeAmber,
-            onClick = {
-                onDismiss()
-                onPickImages()
-            },
-        )
-
-        AttachmentMenuChip(
-            icon = Ic.CAMERA,
-            label = "Chụp ảnh",
-            tint = StatusGreen,
-            onClick = {
-                onDismiss()
-                onTakeCameraPhoto()
-            },
-        )
-
-        AttachmentMenuChip(
-            icon = Ic.FILE_PLUS,
-            label = "Tệp bất kỳ",
-            tint = GeminiBlue,
-            onClick = {
-                onDismiss()
-                onPickFiles()
-            },
-        )
-
-        Spacer(Modifier.weight(1f))
-
-        Box(
+    Column(modifier = modifier.fillMaxWidth()) {
+        RecentImagesStrip(onPick = onPickRecentImage, onUnpick = onUnpickRecentImage)
+        Row(
             modifier = Modifier
-                .size(26.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .background(CardSurface)
-                .clickable(onClick = onDismiss),
-            contentAlignment = Alignment.Center,
+                .fillMaxWidth()
+                .padding(start = 6.dp, end = 8.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            LineIcon(Ic.CLOSE, TextSecondary, size = 12.dp)
+            AppButton(
+                label = "Thư viện ảnh",
+                onClick = {
+                    onDismiss()
+                    onPickImages()
+                },
+                kind = ButtonKind.Ghost,
+                icon = Ic.IMAGE,
+                compact = true,
+            )
+            AppButton(
+                label = "Chụp ảnh",
+                onClick = {
+                    onDismiss()
+                    onTakeCameraPhoto()
+                },
+                kind = ButtonKind.Ghost,
+                icon = Ic.CAMERA,
+                compact = true,
+            )
+            AppButton(
+                label = "Tệp",
+                onClick = {
+                    onDismiss()
+                    onPickFiles()
+                },
+                kind = ButtonKind.Ghost,
+                icon = Ic.FILE_PLUS,
+                compact = true,
+            )
+
+            Spacer(Modifier.weight(1f))
+
+            AppIconButton(
+                icon = Ic.CLOSE,
+                onClick = onDismiss,
+                size = 40.dp,
+                iconSize = 16.dp,
+                contentDescription = "Đóng menu đính kèm",
+            )
         }
     }
 }
 
+// ───────────────────────────── Dải ảnh gần nhất (chọn nhanh khi mở menu đính kèm) ─────────────────────────────
+
+private const val RECENT_IMAGES_LIMIT = 40
+
+data class RecentImage(val id: Long, val uri: Uri)
+
+private fun recentImagesPermission(): String =
+    if (Build.VERSION.SDK_INT >= 33) Manifest.permission.READ_MEDIA_IMAGES
+    else Manifest.permission.READ_EXTERNAL_STORAGE
+
+private fun hasRecentImagesAccess(context: Context): Boolean {
+    if (context.checkSelfPermission(recentImagesPermission()) == PackageManager.PERMISSION_GRANTED) return true
+    // Android 14+: người dùng có thể chỉ cho xem một số ảnh đã chọn.
+    return Build.VERSION.SDK_INT >= 34 &&
+        context.checkSelfPermission(Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED) ==
+        PackageManager.PERMISSION_GRANTED
+}
+
+/** Ảnh mới nhất trong MediaStore (gồm cả ảnh chụp màn hình), mới nhất đứng đầu. */
+fun queryRecentImages(context: Context, limit: Int = RECENT_IMAGES_LIMIT): List<RecentImage> {
+    val out = ArrayList<RecentImage>(limit)
+    val collection = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+    try {
+        context.contentResolver.query(
+            collection,
+            arrayOf(MediaStore.Images.Media._ID),
+            null,
+            null,
+            "${MediaStore.Images.Media.DATE_ADDED} DESC",
+        )?.use { cursor ->
+            val idIdx = cursor.getColumnIndexOrThrow(MediaStore.Images.Media._ID)
+            while (cursor.moveToNext() && out.size < limit) {
+                val id = cursor.getLong(idIdx)
+                out.add(RecentImage(id, ContentUris.withAppendedId(collection, id)))
+            }
+        }
+    } catch (_: Exception) {
+        // Không có quyền hoặc MediaStore lỗi: trả về danh sách rỗng.
+    }
+    return out
+}
+
+private fun loadRecentImageThumbnail(context: Context, image: RecentImage, sidePx: Int): ImageBitmap? {
+    val cacheKey = "recent-image-${image.id}"
+    AttachmentThumbnailCache.get(cacheKey)?.let { return it }
+    val bitmap: Bitmap? = try {
+        if (Build.VERSION.SDK_INT >= 29) {
+            context.contentResolver.loadThumbnail(image.uri, Size(sidePx, sidePx), null)
+        } else {
+            context.contentResolver.openInputStream(image.uri)?.use { input ->
+                BitmapFactory.decodeStream(input, null, BitmapFactory.Options().apply { inSampleSize = 8 })
+            }
+        }
+    } catch (_: Exception) {
+        null
+    }
+    val result = bitmap?.asImageBitmap() ?: return null
+    AttachmentThumbnailCache.put(cacheKey, result)
+    return result
+}
+
 @Composable
-private fun AttachmentMenuChip(
-    icon: String,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit,
+fun RecentImagesStrip(
+    onPick: (Uri) -> Unit,
+    modifier: Modifier = Modifier,
+    /** Có thì chạm lần hai vào ảnh đã chọn sẽ bỏ chọn (gỡ khỏi danh sách đính kèm). */
+    onUnpick: ((Uri) -> Unit)? = null,
 ) {
-    Row(
-        modifier = Modifier
-            .height(32.dp)
-            .surfaceCard(
-                radius = 9.dp,
-                bg = CardSurface,
-                borderColor = tint.copy(alpha = 0.45f),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
+    val context = LocalContext.current
+    var granted by remember { mutableStateOf(hasRecentImagesAccess(context)) }
+    var images by remember { mutableStateOf<List<RecentImage>>(emptyList()) }
+    var loaded by remember { mutableStateOf(false) }
+    val picked = remember { mutableStateListOf<Long>() }
+
+    val permissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) {
-        LineIcon(icon, tint, size = 14.dp)
-        Spacer(Modifier.width(6.dp))
+        granted = hasRecentImagesAccess(context)
+    }
+
+    LaunchedEffect(granted) {
+        if (granted) {
+            images = withContext(Dispatchers.IO) { queryRecentImages(context) }
+            loaded = true
+        }
+    }
+
+    if (!granted) {
+        Row(
+            modifier = modifier
+                .fillMaxWidth()
+                .padding(start = 16.dp, end = 8.dp, top = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "Cho phép xem ảnh để chọn nhanh ảnh gần đây",
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                modifier = Modifier.weight(1f),
+            )
+            AppButton(
+                label = "Cho phép",
+                onClick = {
+                    val wanted = if (Build.VERSION.SDK_INT >= 34) {
+                        arrayOf(
+                            Manifest.permission.READ_MEDIA_IMAGES,
+                            Manifest.permission.READ_MEDIA_VISUAL_USER_SELECTED,
+                        )
+                    } else {
+                        arrayOf(recentImagesPermission())
+                    }
+                    permissionLauncher.launch(wanted)
+                },
+                compact = true,
+            )
+        }
+        return
+    }
+
+    if (loaded && images.isEmpty()) {
         Text(
-            text = label,
-            color = TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
+            text = "Chưa có ảnh nào trong máy",
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            modifier = modifier.padding(start = 16.dp, end = 16.dp, top = 8.dp),
         )
+        return
+    }
+
+    val thumbSide = 76.dp
+    val thumbPx = with(LocalDensity.current) { thumbSide.roundToPx() }
+    LazyRow(
+        modifier = modifier.fillMaxWidth().padding(top = 8.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp),
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        items(images, key = { it.id }) { image ->
+            var thumb by remember(image.id) { mutableStateOf<ImageBitmap?>(null) }
+            LaunchedEffect(image.id) {
+                thumb = withContext(Dispatchers.IO) { loadRecentImageThumbnail(context, image, thumbPx) }
+            }
+            val isPicked = image.id in picked
+            Box(
+                modifier = Modifier
+                    .size(thumbSide)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(ElevatedSurface)
+                    .clickable(
+                        enabled = !isPicked || onUnpick != null,
+                        onClickLabel = if (isPicked) "Bỏ chọn ảnh" else "Chọn ảnh",
+                    ) {
+                        if (isPicked) {
+                            picked.remove(image.id)
+                            onUnpick?.invoke(image.uri)
+                        } else {
+                            picked.add(image.id)
+                            onPick(image.uri)
+                        }
+                    },
+                contentAlignment = Alignment.Center,
+            ) {
+                val bmp = thumb
+                if (bmp != null) {
+                    // Ảnh đã chọn thì làm mờ, kèm dấu tích ở góc
+                    Image(
+                        bitmap = bmp,
+                        contentDescription = if (isPicked) "Ảnh gần đây, đã chọn" else "Ảnh gần đây",
+                        contentScale = ContentScale.Crop,
+                        alpha = if (isPicked) 0.45f else 1f,
+                        modifier = Modifier.fillMaxSize(),
+                    )
+                }
+                if (isPicked) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(4.dp)
+                            .size(18.dp)
+                            .clip(CircleShape)
+                            .background(ClaudeAmber),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        LineIcon(Ic.CHECK, OnAccent, size = 11.dp, stroke = 2.2.dp)
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -525,6 +688,8 @@ fun SentMessageAttachmentsRow(
     daemonToken: String,
     sessionCwd: String,
     modifier: Modifier = Modifier,
+    /** Có thì chạm tệp không phải ảnh sẽ mở nó trong màn Tệp (nhận đường dẫn tuyệt đối). */
+    onOpenFileInExplorer: ((fullFilePath: String) -> Unit)? = null,
 ) {
     if (attachments.isEmpty()) return
 
@@ -533,7 +698,7 @@ fun SentMessageAttachmentsRow(
     Row(
         modifier = modifier
             .horizontalScroll(rememberScrollState()),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         attachments.forEach { att ->
@@ -558,18 +723,15 @@ fun SentMessageAttachmentsRow(
                 }
             }
 
+            val displayName = att.name.ifEmpty { att.path.substringAfterLast('/') }
             if (att.isImage && loadedBitmap != null) {
+                // Ảnh: thumbnail trần, tên tệp nằm dưới; nằm trong bong bóng nên không có nền riêng
                 val bmp = loadedBitmap!!
                 Column(
                     modifier = Modifier
                         .width(116.dp)
-                        .surfaceCard(
-                            radius = 10.dp,
-                            bg = CodeSurface,
-                            borderColor = ClaudeAmber.copy(alpha = 0.45f),
-                        )
-                        .clickable { previewItem = att to bmp }
-                        .padding(5.dp),
+                        .clip(RoundedCornerShape(Radius.md))
+                        .clickable { previewItem = att to bmp },
                 ) {
                     Image(
                         bitmap = bmp,
@@ -577,40 +739,44 @@ fun SentMessageAttachmentsRow(
                         contentScale = ContentScale.Crop,
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(74.dp)
-                            .clip(RoundedCornerShape(7.dp)),
+                            .height(76.dp)
+                            .clip(RoundedCornerShape(Radius.md)),
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        text = att.name.ifEmpty { att.path.substringAfterLast('/') },
-                        color = TextSecondary,
-                        fontSize = 10.5.sp,
-                        fontFamily = FontFamily.Monospace,
+                        text = displayName,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             } else {
-                val (ic, tint) = fileIconAndTintFor(att.name.ifEmpty { att.path }, "file")
+                val (ic, _) = fileIconAndTintFor(att.name.ifEmpty { att.path }, "file")
+                val openFile = onOpenFileInExplorer
                 Row(
                     modifier = Modifier
-                        .height(36.dp)
-                        .surfaceCard(
-                            radius = 9.dp,
-                            bg = CodeSurface,
-                            borderColor = Hairline,
-                        )
-                        .padding(horizontal = 10.dp),
+                        .height(40.dp)
+                        .clip(RoundedCornerShape(Radius.md))
+                        .let {
+                            if (openFile != null) {
+                                it.clickable(onClickLabel = "Mở trong Tệp") {
+                                    openFile(resolveAttachmentFullPath(att.path, sessionCwd))
+                                }
+                            } else {
+                                it
+                            }
+                        }
+                        .padding(horizontal = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LineIcon(ic, tint, size = 14.dp)
-                    Spacer(Modifier.width(6.dp))
+                    LineIcon(ic, TextSecondary, size = 16.dp)
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = att.name.ifEmpty { att.path.substringAfterLast('/') },
+                        text = displayName,
                         color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Medium,
+                        fontSize = TextSize.body,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.widthIn(max = 180.dp),
@@ -627,8 +793,29 @@ fun SentMessageAttachmentsRow(
             subtitle = att.path,
             bitmap = bmp,
             onDismiss = { previewItem = null },
+            // Bitmap trong bong bóng có thể chỉ là thumbnail ~512px: tải bản gốc khi mở xem
+            loadFullImage = if (daemonUrl.isNotBlank() && maxOf(bmp.width, bmp.height) < PREVIEW_MAX_SIDE) {
+                {
+                    withContext(Dispatchers.IO) {
+                        DaemonApi.fetchAttachmentBitmap(
+                            baseUrl = daemonUrl,
+                            token = daemonToken,
+                            rawPath = att.path,
+                            sessionCwd = sessionCwd,
+                        )
+                    }
+                }
+            } else {
+                null
+            },
         )
     }
+}
+
+private fun resolveAttachmentFullPath(rawPath: String, sessionCwd: String): String {
+    val clean = rawPath.trim().removePrefix("@")
+    val base = sessionCwd.trim().trimEnd('/').ifEmpty { "/home/thanh" }
+    return if (clean.startsWith("/")) clean else "$base/${clean.trimStart('/')}"
 }
 
 @Composable
@@ -637,71 +824,54 @@ fun AttachmentImagePreviewDialog(
     subtitle: String,
     bitmap: ImageBitmap,
     onDismiss: () -> Unit,
+    /** Tải ảnh nét hơn (bản gốc theo cỡ màn hình); trong lúc chờ vẫn hiện [bitmap]. */
+    loadFullImage: (suspend () -> ImageBitmap?)? = null,
 ) {
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.92f))
-                .padding(20.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconTile(Ic.IMAGE, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = title,
-                        color = Color.White,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    if (subtitle.isNotEmpty()) {
-                        Text(
-                            text = subtitle,
-                            color = Color(0xFF9CA3AF),
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                }
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextPrimary, size = 17.dp)
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            Box(
-                modifier = Modifier
-                    .weight(1f)
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 16.dp, bg = CodeSurface)
-                    .padding(12.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = title,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
+    var fullBitmap by remember(title, bitmap) { mutableStateOf<ImageBitmap?>(null) }
+    var loadingFull by remember(title, bitmap) { mutableStateOf(loadFullImage != null) }
+    LaunchedEffect(title, bitmap) {
+        if (loadFullImage != null) {
+            fullBitmap = runCatching { loadFullImage() }.getOrNull()
+            loadingFull = false
         }
+    }
+    val shown = fullBitmap ?: bitmap
+
+    AppDialog(
+        title = title,
+        onDismiss = onDismiss,
+        maxWidth = 760.dp,
+        actions = {
+            AppButton(label = "Đóng", onClick = onDismiss, kind = ButtonKind.Ghost)
+        },
+    ) {
+        // Dòng phụ là đường dẫn hoặc loại tệp · dung lượng
+        if (subtitle.isNotEmpty() || loadingFull) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = subtitle,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f),
+                )
+                if (loadingFull) {
+                    Spacer(Modifier.width(8.dp))
+                    SpinningRing(size = 12.dp, stroke = 1.5.dp)
+                }
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+        Image(
+            bitmap = shown,
+            contentDescription = title,
+            contentScale = ContentScale.Fit,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .clip(RoundedCornerShape(Radius.md)),
+        )
     }
 }

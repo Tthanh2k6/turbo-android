@@ -27,3 +27,20 @@ export function assertOutsideDenyZone(pkg) {
     throw policyDenied(`Từ chối: ứng dụng ${pkg} đang ở vùng cấm (ngân hàng/ví điện tử, VNeID hoặc quản lý KernelSU). Vui lòng tự thao tác và chuyển sang ứng dụng khác.`);
   }
 }
+
+// Short names only count as a whole host label ("momo.vn", not "momondo.com").
+const WHOLE_LABEL_PATTERNS = new Set(['vcb', 'momo', 'bidv']);
+
+/** True for web addresses of banks, wallets and payment pages; unreadable URLs are not judged here. */
+export function isDenyZoneUrl(url) {
+  let host;
+  try {
+    host = new URL(String(url || '')).hostname.toLowerCase();
+  } catch {
+    return false;
+  }
+  if (!host) return false;
+  const labels = host.split(/[.-]/);
+  return [...HARD_DENY_PACKAGE_SUBSTRINGS, 'vneid'].some((pattern) =>
+    WHOLE_LABEL_PATTERNS.has(pattern) ? labels.includes(pattern) : host.includes(pattern));
+}

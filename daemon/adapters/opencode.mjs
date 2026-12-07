@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
+import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse, normalizeToolName as canonicalToolName } from '../agent-policy.mjs';
 
 export const FREE_MODEL = 'deepseek-v4.1-flash-free';
@@ -13,6 +13,10 @@ export const OPENCODE_EFFORTS = ['minimal', 'low', 'medium', 'high', 'max'];
 
 export function opencodePermissionConfig(mode = 'auto') {
   return { '*': 'ask', edit: 'ask', bash: 'ask' };
+}
+
+export function opencodeAgentForPermissionMode(mode = 'auto') {
+  return mode === 'plan' ? 'plan' : undefined;
 }
 
 export function opencodePermissionRuleset(mode = 'auto') {
@@ -111,6 +115,7 @@ export function createOpenCodeAdapter(ctx) {
   const states = new Map();
   const byVendorId = new Map();
   const configuredMcp = new Map();
+  const commandsInFlight = new Map();
 
   function effectiveMode(session) {
     return ctx.effectivePermissionMode?.(session) || session?.permissionMode || ctx.settings?.()?.permissionMode || 'auto';
@@ -403,13 +408,25 @@ export function createOpenCodeAdapter(ctx) {
     const props =
       obj.properties && typeof obj.properties === 'object'
         ? { ...obj, ...obj.properties }
-        : obj;
+        : obj.data && typeof obj.data === 'object'
+          ? { ...obj, ...obj.data }
+          : obj;
     const type = String(obj.type || sseEventName || '');
 
     const session = resolveSessionForEvent(props);
     if (!session) return;
     const st = states.get(session.id);
     if (!st || !st.promptSent || st.stopped || st.finished || st.failed) return;
+
+    if (type === 'todo.updated') {
+      const rawList = Array.isArray(props.todos)
+        ? props.todos
+        : Array.isArray(props.items)
+          ? props.items
+          : null;
+      if (rawList) emitTodosIfChanged(session, rawList, emit);
+      return;
+    }
 
     if (type === 'message.part.delta') {
       if (props.field !== 'text' || st.userMessages.has(props.messageID)) return;
@@ -691,6 +708,48 @@ export function createOpenCodeAdapter(ctx) {
     configuredMcp.set(session.cwd, new Set(Object.keys(config.servers)));
   }
 
+  async function fetchCommands(session, { force = false } = {}) {
+    if (!session) return [];
+    if (!force && Array.isArray(session.opencodeCommands)) {
+      return session.opencodeCommands;
+    }
+    if (!force && commandsInFlight.has(session.id)) {
+      return commandsInFlight.get(session.id);
+    }
+    const promise = (async () => {
+      try {
+        const res = await httpJson('GET', '/command', undefined, session.cwd, 3000);
+        if (res.status >= 200 && res.status < 300) {
+          const list = Array.isArray(res.body)
+            ? res.body
+            : Array.isArray(res.body?.commands)
+              ? res.body.commands
+              : Array.isArray(res.body?.data)
+                ? res.body.data
+                : null;
+          if (list) {
+            session.opencodeCommands = list
+              .filter((c) => c && typeof c === 'object')
+              .map((c) => ({
+                name: String(c.name || c.command || '').replace(/^\/+/, '').trim(),
+                description: typeof c.description === 'string' ? c.description.trim() : '',
+                source: typeof c.source === 'string' ? c.source.trim().toLowerCase() : 'command'
+              }))
+              .filter((c) => c.name);
+            return session.opencodeCommands;
+          }
+        }
+      } catch {
+        // Server may not be listening yet or may not expose GET /command.
+      }
+      return Array.isArray(session.opencodeCommands) ? session.opencodeCommands : [];
+    })().finally(() => {
+      commandsInFlight.delete(session.id);
+    });
+    commandsInFlight.set(session.id, promise);
+    return promise;
+  }
+
   async function send(session, text) {
     if (!ctx.isLoggedIn('opencode')) {
       emit(session, { type: 'error', message: LOGIN_ERROR });
@@ -732,6 +791,9 @@ export function createOpenCodeAdapter(ctx) {
     try {
       await ensureServer(session);
       if (st.stopped || st.failed) return;
+      if (!Array.isArray(session.opencodeCommands)) {
+        fetchCommands(session).catch(() => {});
+      }
       await configureMcp(session);
       if (st.stopped || st.failed) return;
 
@@ -760,11 +822,13 @@ export function createOpenCodeAdapter(ctx) {
         byVendorId.set(opencodeId, session);
       }
 
+      const ocAgent = opencodeAgentForPermissionMode(mode);
       const promptBody = {
         messageID: `msg_${crypto.randomUUID().replace(/-/g, '')}`,
         parts: [{ type: 'text', text: String(text ?? '') }],
         model: parseModel(session.model),
         ...(session.effort ? { variant: String(session.effort) } : {}),
+        ...(ocAgent ? { agent: ocAgent } : {}),
         system: SYSTEM_PROMPT_APPEND
       };
       st.userMessages.add(promptBody.messageID);
@@ -837,9 +901,11 @@ export function createOpenCodeAdapter(ctx) {
     send,
     compact,
     stop,
+    fetchCommands,
     answerApproval: handlePermissionEvent,
     forget(session) {
       states.delete(session.id);
+      commandsInFlight.delete(session.id);
       for (const [id, owner] of byVendorId) if (owner === session) byVendorId.delete(id);
     },
     shutdown: shutdownServer

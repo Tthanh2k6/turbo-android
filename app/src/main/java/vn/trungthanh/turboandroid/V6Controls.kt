@@ -1,6 +1,38 @@
 package vn.trungthanh.turboandroid
 
 import android.content.Context
+import android.content.res.Configuration
+import androidx.compose.foundation.border
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.scrollBy
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.LocalConfiguration
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
+import androidx.compose.ui.unit.IntRect
+import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.window.Popup
+import androidx.compose.ui.window.PopupPositionProvider
+import androidx.compose.ui.window.PopupProperties
+import kotlinx.coroutines.launch
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -8,13 +40,11 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
@@ -26,21 +56,17 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.ModalBottomSheet
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
-import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -49,15 +75,13 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import kotlin.math.roundToInt
 
 // ───────────────────────────── Section 2: Collapsible Sidebars & Activity Rail ─────────────────────────────
 
@@ -112,6 +136,11 @@ object SidebarLayoutPreferences {
     }
 }
 
+/**
+ * Tay kéo mép trái khi rail đang ẩn. Vạch nhìn thấy chỉ 4dp, nhưng cả dải 20dp cao hết màn đều
+ * chạm/vuốt được; ở giữa màn, vùng chạm 24dp phía nội dung (MainActivity) nối liền nên vùng quanh
+ * vạch rộng 44dp. Chạm (hoặc vuốt sang phải qua `modifier` của nơi gọi) để hiện lại rail.
+ */
 @Composable
 fun HiddenRailEdgeHandle(
     onRestoreRail: () -> Unit,
@@ -119,18 +148,23 @@ fun HiddenRailEdgeHandle(
 ) {
     Box(
         modifier = modifier
-            .width(6.dp)
+            .width(20.dp)
             .fillMaxHeight()
             .background(PanelBg)
-            .clickable(onClick = onRestoreRail),
+            .clickable(
+                onClickLabel = "Hiện thanh điều hướng",
+                role = Role.Button,
+                onClick = onRestoreRail,
+            )
+            .semantics { contentDescription = "Hiện thanh điều hướng" },
         contentAlignment = Alignment.Center,
     ) {
         Box(
             modifier = Modifier
                 .width(4.dp)
                 .height(64.dp)
-                .clip(CircleShape)
-                .background(ClaudeAmber.copy(alpha = 0.75f)),
+                .clip(RoundedCornerShape(Radius.xs))
+                .background(TextMuted),
         )
     }
 }
@@ -141,23 +175,13 @@ fun HeaderSidebarToggleButton(
     onToggle: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    Box(
-        modifier = modifier
-            .size(36.dp)
-            .surfaceCard(
-                radius = 9.dp,
-                bg = if (isPanelVisible) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                borderColor = if (isPanelVisible) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-            )
-            .clickable(onClick = onToggle),
-        contentAlignment = Alignment.Center,
-    ) {
-        LineIcon(
-            d = Ic.SIDEBAR,
-            color = if (isPanelVisible) ClaudeAmber else TextPrimary,
-            size = 16.dp,
-        )
-    }
+    AppIconButton(
+        icon = Ic.SIDEBAR,
+        onClick = onToggle,
+        modifier = modifier,
+        tint = if (isPanelVisible) TextPrimary else TextSecondary,
+        contentDescription = if (isPanelVisible) "Ẩn bảng bên" else "Hiện bảng bên",
+    )
 }
 
 
@@ -197,7 +221,7 @@ val PermissionModeSpecs = listOf(
         id = "auto",
         label = "Tự động",
         description = "Tự sửa tệp trong dự án và chạy lệnh an toàn (build/test/git cục bộ); chỉ hỏi thao tác rủi ro.",
-        icon = Ic.SPARKLES,
+        icon = Ic.PLAY,
     ),
     PermissionModeSpec(
         id = "bypass",
@@ -225,24 +249,21 @@ fun cycleNextPermissionMode(currentModeId: String?): String {
 
 @Composable
 fun BypassConfirmDialog(onConfirm: () -> Unit, onDismiss: () -> Unit) {
-    androidx.compose.material3.AlertDialog(
-        onDismissRequest = onDismiss,
-        containerColor = CardSurface,
-        title = { Text("Bật chế độ Bỏ qua hỏi?", color = TextPrimary, fontWeight = FontWeight.SemiBold) },
-        text = {
-            Text(
-                "Agent sẽ sửa tệp và chạy mọi lệnh mà không hỏi anh. Chỉ các quy tắc an toàn cứng (app ngân hàng, ô mật khẩu, su/sudo, ghi ngoài /home/thanh và /sdcard) vẫn chặn.",
-                color = TextSecondary,
-                fontSize = 14.sp,
-            )
+    AppDialog(
+        title = "Bật chế độ Bỏ qua hỏi?",
+        onDismiss = onDismiss,
+        actions = {
+            AppButton(label = "Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(label = "Bật Bỏ qua hỏi", onClick = onConfirm, kind = ButtonKind.Danger)
         },
-        confirmButton = {
-            androidx.compose.material3.TextButton(onClick = onConfirm) { Text("Bật Bỏ qua hỏi", color = DangerRed, fontWeight = FontWeight.SemiBold) }
-        },
-        dismissButton = {
-            androidx.compose.material3.TextButton(onClick = onDismiss) { Text("Huỷ", color = TextPrimary) }
-        },
-    )
+    ) {
+        Text(
+            "Agent sẽ sửa tệp và chạy mọi lệnh mà không hỏi anh. Chỉ các quy tắc an toàn cứng (app ngân hàng, ô mật khẩu, su/sudo, ghi ngoài $DEFAULT_HOME_DIR và /sdcard) vẫn chặn.",
+            color = TextSecondary,
+            fontSize = TextSize.body,
+            lineHeight = 20.sp,
+        )
+    }
 }
 
 @Composable
@@ -256,38 +277,15 @@ fun ChatPermissionModeChip(
     var pendingBypass by remember { mutableStateOf(false) }
     val effectiveModeId = sessionPermissionMode?.takeIf { it.isNotBlank() } ?: defaultPermissionMode.ifBlank { "auto" }
     val spec = permissionModeSpecFor(effectiveModeId)
-    val isBypass = spec.isBypass
 
-    val chipBg = if (isBypass) DangerRed.copy(alpha = 0.18f) else CardSurface
-    val chipBorder = if (isBypass) DangerRed.copy(alpha = 0.7f) else if (sessionPermissionMode != null) ClaudeAmber.copy(alpha = 0.5f) else Hairline
-    val chipFg = if (isBypass) DangerRed else TextPrimary
-    val iconTint = if (isBypass) DangerRed else ClaudeAmber
-
-    Row(
-        modifier = modifier
-            .height(36.dp)
-            .surfaceCard(
-                radius = 10.dp,
-                bg = chipBg,
-                borderColor = chipBorder,
-            )
-            .clickable { showMenu = true }
-            .padding(horizontal = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(spec.icon, iconTint, size = 14.dp, stroke = 2.dp)
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = spec.label,
-            color = chipFg,
-            fontSize = 12.sp,
-            fontWeight = if (isBypass || sessionPermissionMode != null) FontWeight.Bold else FontWeight.SemiBold,
-            maxLines = 1,
-            softWrap = false,
-        )
-        Spacer(Modifier.width(4.dp))
-        LineIcon(Ic.CHEVRON_DOWN, if (isBypass) DangerRed else TextSecondary, size = 12.dp)
-    }
+    // Icon theo chế độ (khoá, bút, tệp, chạy); khiên cảnh báo và màu đỏ chỉ dành cho Bỏ qua hỏi.
+    PickerButton(
+        label = spec.label,
+        onClick = { showMenu = true },
+        modifier = modifier,
+        icon = spec.icon,
+        color = if (spec.isBypass) DangerRed else null,
+    )
 
     if (showMenu) {
         PermissionModeMenuDialog(
@@ -318,137 +316,100 @@ fun PermissionModeMenuDialog(
     val defaultSpec = permissionModeSpecFor(defaultMode)
     val effectiveMode = sessionOverrideMode ?: defaultSpec.id
 
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(
+        title = "Chế độ quyền",
+        onDismiss = onDismiss,
+        subtitle = "Áp dụng cho phiên này · Shift+Tab để đổi nhanh",
+        maxWidth = 520.dp,
+    ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 520.dp)
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.SHIELD_ALERT, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Chế độ phê duyệt công cụ",
-                        color = TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Áp dụng cho phiên hiện tại · Phím tắt Shift+Tab để chuyển nhanh",
-                        color = TextSecondary,
-                        fontSize = 11.5.sp,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextSecondary, size = 15.dp)
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
             // Mục "Theo mặc định" xoá ghi đè của phiên
-            val isFollowingDefault = sessionOverrideMode == null
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 48.dp)
-                    .surfaceCard(
-                        radius = 11.dp,
-                        bg = if (isFollowingDefault) ClaudeAmber.copy(alpha = 0.14f) else CardSurface,
-                        borderColor = if (isFollowingDefault) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                    )
-                    .clickable { onSelectMode(null) }
-                    .padding(horizontal = 13.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.SETTINGS, if (isFollowingDefault) ClaudeAmber else TextSecondary, size = 16.dp)
-                Spacer(Modifier.width(11.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Theo mặc định (${defaultSpec.label})",
-                        color = TextPrimary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Xoá ghi đè riêng của phiên và dùng chế độ mặc định trong Cài đặt > An toàn",
-                        color = TextSecondary,
-                        fontSize = 11.5.sp,
-                    )
-                }
-                if (isFollowingDefault) {
-                    Spacer(Modifier.width(8.dp))
-                    LineIcon(Ic.CHECK, ClaudeAmber, size = 17.dp, stroke = 2.2.dp)
-                }
-            }
+            PermissionModeOptionRow(
+                label = "Theo mặc định",
+                description = "Dùng chế độ đặt trong Cài đặt, hiện là ${defaultSpec.label}.",
+                icon = Ic.SETTINGS,
+                selected = sessionOverrideMode == null,
+                onClick = { onSelectMode(null) },
+            )
 
-            HDivider()
+            HDivider(Modifier.padding(vertical = 8.dp))
 
             PermissionModeSpecs.forEach { spec ->
-                val isCurrent = effectiveMode == spec.id
-                val accent = if (spec.isBypass) DangerRed else ClaudeAmber
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 52.dp)
-                        .surfaceCard(
-                            radius = 11.dp,
-                            bg = if (isCurrent) accent.copy(alpha = 0.14f) else CardSurface,
-                            borderColor = if (isCurrent) accent.copy(alpha = 0.6f) else Hairline,
-                        )
-                        .clickable { onSelectMode(spec.id) }
-                        .padding(horizontal = 13.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconTile(
-                        d = spec.icon,
-                        color = if (isCurrent || spec.isBypass) accent else TextSecondary,
-                        boxSize = 34.dp,
-                        radius = 9.dp,
-                        iconSize = 16.dp,
+                PermissionModeOptionRow(
+                    label = spec.label,
+                    description = spec.description,
+                    icon = spec.icon,
+                    selected = sessionOverrideMode != null && effectiveMode == spec.id,
+                    danger = spec.isBypass,
+                    // Đang theo mặc định: chỉ rõ chế độ thật sự đang áp dụng
+                    hint = if (sessionOverrideMode == null && spec.id == defaultSpec.id) "đang dùng" else "",
+                    onClick = { onSelectMode(spec.id) },
+                )
+            }
+        }
+    }
+}
+
+/** Một lựa chọn chế độ quyền: tên, một câu giải thích; đang chọn thì nền xám và có dấu tích. */
+@Composable
+private fun PermissionModeOptionRow(
+    label: String,
+    description: String,
+    icon: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    danger: Boolean = false,
+    badge: String = "",
+    hint: String = "",
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LineIcon(icon, if (danger) DangerRed else TextSecondary, size = 18.dp, stroke = 1.8.dp)
+        Spacer(Modifier.width(12.dp))
+        Column(Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = label,
+                    color = if (danger) DangerRed else TextPrimary,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                )
+                if (badge.isNotEmpty()) Badge(text = badge)
+                if (hint.isNotEmpty()) {
+                    Text(
+                        text = hint,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        maxLines = 1,
                     )
-                    Spacer(Modifier.width(11.dp))
-                    Column(Modifier.weight(1f)) {
-                        Row(verticalAlignment = Alignment.CenterVertically) {
-                            Text(
-                                text = spec.label,
-                                color = if (spec.isBypass) DangerRed else TextPrimary,
-                                fontSize = 14.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = spec.id,
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = spec.description,
-                            color = TextSecondary,
-                            fontSize = 12.sp,
-                            lineHeight = 16.5.sp,
-                        )
-                    }
-                    if (isCurrent) {
-                        Spacer(Modifier.width(8.dp))
-                        LineIcon(Ic.CHECK, accent, size = 18.dp, stroke = 2.3.dp)
-                    }
                 }
             }
+            Text(
+                text = description,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                lineHeight = 17.sp,
+            )
+        }
+        if (selected) {
+            Spacer(Modifier.width(8.dp))
+            LineIcon(Ic.CHECK, TextSecondary, size = 16.dp, stroke = 2.dp)
         }
     }
 }
@@ -466,137 +427,51 @@ fun SafetyPermissionModesSection(
             onDismiss = { pendingBypass = false },
         )
     }
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = "Chế độ phê duyệt mặc định (permissionMode)",
-            color = TextSecondary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
+    Column {
+        SectionHeader(text = "Chế độ quyền mặc định")
 
         PermissionModeSpecs.forEach { spec ->
-            val selected = activeSpec.id == spec.id
-            val accent = if (spec.isBypass) DangerRed else ClaudeAmber
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 56.dp)
-                    .surfaceCard(
-                        radius = 12.dp,
-                        bg = if (selected) accent.copy(alpha = 0.14f) else CodeSurface,
-                        borderColor = if (selected) accent.copy(alpha = 0.65f) else Hairline,
-                    )
-                    .clickable { if (spec.isBypass && !spec.id.equals(activeSpec.id)) pendingBypass = true else onSelectMode(spec.id) }
-                    .padding(14.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconTile(
-                    d = spec.icon,
-                    color = if (selected || spec.isBypass) accent else TextMuted,
-                    boxSize = 36.dp,
-                    radius = 10.dp,
-                    iconSize = 18.dp,
-                )
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = spec.label,
-                            color = if (spec.isBypass) DangerRed else TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(PanelBg)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = spec.id,
-                                color = if (spec.isBypass) DangerRed else TextMuted,
-                                fontSize = 10.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                            )
-                        }
-                        if (spec.id == "auto") {
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Khuyên dùng",
-                                color = StatusGreen,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(3.dp))
-                    Text(
-                        text = spec.description,
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                    )
-                }
-                if (selected) {
-                    Spacer(Modifier.width(10.dp))
-                    LineIcon(Ic.CHECK, accent, size = 18.dp, stroke = 2.3.dp)
-                }
-            }
+            PermissionModeOptionRow(
+                label = spec.label,
+                description = spec.description,
+                icon = spec.icon,
+                selected = activeSpec.id == spec.id,
+                danger = spec.isBypass,
+                badge = if (spec.id == "auto") "Khuyên dùng" else "",
+                onClick = {
+                    if (spec.isBypass && !spec.id.equals(activeSpec.id)) pendingBypass = true else onSelectMode(spec.id)
+                },
+            )
         }
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(24.dp))
 
         // Hard safety rules that ALWAYS stay on in every mode
+        SectionHeader(text = "Quy tắc luôn bật ở mọi chế độ")
+        val hardRules = listOf(
+            "Ứng dụng nhạy cảm" to "Chặn điều khiển các ứng dụng ngân hàng, ví điện tử, VNeID, KernelSU / Magisk.",
+            "Ô mật khẩu" to "Chặn tự động đọc hoặc nhập văn bản vào các ô mật khẩu trên màn hình.",
+            "Lệnh hệ thống & Root phá huỷ" to "Chặn su, sudo, mount, reboot, rm -rf / và các quy tắc forbidden của Codex.",
+            "Phạm vi ghi tệp" to "Chặn mọi thao tác ghi hoặc xoá tệp nằm ngoài $DEFAULT_HOME_DIR và /sdcard.",
+        )
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(
-                    radius = 12.dp,
-                    bg = CodeSurface,
-                    borderColor = DangerRed.copy(alpha = 0.4f),
-                )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+            modifier = Modifier.padding(horizontal = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 16.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "QUY TẮC CỨNG LUÔN BẬT (KHÔNG THỂ BỎ QUA Ở MỌI CHẾ ĐỘ)",
-                    color = DangerRed,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp,
-                )
-            }
-            val hardRules = listOf(
-                "Ứng dụng nhạy cảm (Deny zones)" to "Chặn điều khiển các ứng dụng ngân hàng, ví điện tử, VNeID, KernelSU / Magisk.",
-                "Trường mật khẩu (Password fields)" to "Chặn tự động đọc hoặc nhập văn bản vào các ô mật khẩu trên màn hình.",
-                "Lệnh hệ thống & Root phá huỷ" to "Chặn su, sudo, mount, reboot, rm -rf / và các quy tắc forbidden của Codex.",
-                "Giới hạn phạm vi ghi tệp" to "Chặn mọi thao tác ghi hoặc xoá tệp nằm ngoài /home/thanh và /sdcard.",
-            )
             hardRules.forEach { (title, desc) ->
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.Top,
-                ) {
-                    StatusDot(DangerRed, size = 6.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = title,
-                            color = TextPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                        Text(
-                            text = desc,
-                            color = TextSecondary,
-                            fontSize = 11.5.sp,
-                            lineHeight = 16.sp,
-                        )
-                    }
+                Column(Modifier.fillMaxWidth()) {
+                    Text(
+                        text = title,
+                        color = TextPrimary,
+                        fontSize = TextSize.body,
+                        lineHeight = 20.sp,
+                    )
+                    Text(
+                        text = desc,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 17.sp,
+                    )
                 }
             }
         }
@@ -619,6 +494,23 @@ fun effortLabelVi(effort: String): String {
     }
 }
 
+/** Một câu giải thích ngắn cho mức suy nghĩ đang chọn (hiện dưới thanh chọn mức). */
+fun effortHintVi(effort: String): String {
+    return when (effort.trim().lowercase()) {
+        "minimal" -> "Trả lời gần như ngay, hầu như không suy nghĩ"
+        "low" -> "Nhanh, hợp với việc đơn giản và sửa nhỏ"
+        "medium" -> "Cân bằng giữa tốc độ và chất lượng"
+        "high" -> "Suy nghĩ kỹ, hợp với đa số việc lập trình"
+        "xhigh" -> "Suy nghĩ sâu cho việc khó, chậm và tốn token hơn"
+        "max" -> "Suy nghĩ hết mức, chậm và tốn token nhất"
+        else -> ""
+    }
+}
+
+/**
+ * Nhãn cho nút chọn model: "Opus 5.5 · Cao". Agent đã có chấm màu đứng trước nên không nhắc lại tên,
+ * trừ khi chưa biết model lẫn mức suy nghĩ. Tên model đi qua `modelDisplay`.
+ */
 fun formatAgentModelEffortChipText(
     agentId: String,
     modelId: String,
@@ -632,10 +524,10 @@ fun formatAgentModelEffortChipText(
     val effectiveModelId = modelId.trim().ifEmpty { detail?.defaultModel.orEmpty() }
     val matchedOpt = detail?.modelOptions?.firstOrNull { it.id.equals(effectiveModelId, ignoreCase = true) }
 
-    val modelLabel = when {
-        matchedOpt != null -> matchedOpt.label.removePrefix("Claude ").removeSuffix(" (ID đầy đủ)").trim()
-        effectiveModelId.isNotEmpty() -> DaemonApi.prettifyModelLabel(effectiveModelId)
-        else -> ""
+    val modelLabel = if (effectiveModelId.isNotEmpty()) {
+        modelDisplay(agentId, effectiveModelId, matchedOpt?.label).name
+    } else {
+        ""
     }
 
     val effectiveEffort = effort.trim().ifEmpty {
@@ -649,20 +541,30 @@ fun formatAgentModelEffortChipText(
         ""
     }
 
-    return buildString {
-        append(vis.shortBadge)
-        if (modelLabel.isNotEmpty()) {
-            append(" · ")
-            append(modelLabel)
-        }
-        if (effortVi.isNotEmpty()) {
-            append(" · ")
-            append(effortVi)
-        }
-    }
+    return listOf(modelLabel, effortVi)
+        .filter { it.isNotEmpty() }
+        .joinToString(" · ")
+        .ifEmpty { vis.shortBadge }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+/** Danh sách model của agent; máy chủ cũ chỉ gửi ID thì dựng lựa chọn từ ID. */
+private fun agentModelOptionsOf(agent: AgentDetail): List<AgentModelOption> =
+    if (agent.modelOptions.isNotEmpty()) {
+        agent.modelOptions
+    } else {
+        agent.models.map { mId ->
+            val label = DaemonApi.prettifyModelLabel(mId)
+            AgentModelOption(
+                id = mId,
+                label = label,
+                efforts = listOf("low", "medium", "high", "xhigh", "max"),
+                defaultEffort = "medium",
+                isDefault = mId == agent.defaultModel,
+                family = DaemonApi.inferModelFamily(agent.id, mId, label),
+            )
+        }
+    }
+
 @Composable
 fun ModelEffortPickerSheet(
     initialAgentId: String,
@@ -676,7 +578,6 @@ fun ModelEffortPickerSheet(
     onSetAsDefault: (agentId: String, modelId: String, effort: String) -> Unit,
     onDismiss: () -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val allAgents = agentDetails.ifEmpty { DaemonApi.defaultAgentDetails }
 
     var selectedAgentId by rememberSaveable(initialAgentId) {
@@ -685,23 +586,7 @@ fun ModelEffortPickerSheet(
     val currentAgent = allAgents.firstOrNull { it.id.equals(selectedAgentId, ignoreCase = true) }
         ?: allAgents.first()
 
-    val currentOptions = remember(currentAgent) {
-        if (currentAgent.modelOptions.isNotEmpty()) {
-            currentAgent.modelOptions
-        } else {
-            currentAgent.models.map { mId ->
-                val label = DaemonApi.prettifyModelLabel(mId)
-                AgentModelOption(
-                    id = mId,
-                    label = label,
-                    efforts = listOf("low", "medium", "high", "xhigh", "max"),
-                    defaultEffort = "medium",
-                    isDefault = mId == currentAgent.defaultModel,
-                    family = DaemonApi.inferModelFamily(currentAgent.id, mId, label),
-                )
-            }
-        }
-    }
+    val currentOptions = remember(currentAgent) { agentModelOptionsOf(currentAgent) }
 
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var selectedModelId by rememberSaveable(selectedAgentId, initialModelId, currentAgent.defaultModel) {
@@ -730,422 +615,974 @@ fun ModelEffortPickerSheet(
         mutableStateOf(candidate)
     }
 
-    val filteredOptions = remember(currentOptions, searchQuery) {
+    // Không tìm: gộp bí danh với ID đầy đủ cùng tên. Đang tìm: hiện mọi ID khớp để chọn được bản cố định.
+    val modelGroups = remember(currentAgent.id, currentOptions, searchQuery) {
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
-            currentOptions
+            buildModelPickerGroups(currentAgent.id, currentOptions)
         } else {
-            currentOptions.filter {
-                it.id.lowercase().contains(q) ||
-                    it.label.lowercase().contains(q) ||
-                    it.family.lowercase().contains(q) ||
-                    it.description.lowercase().contains(q)
+            val matched = currentOptions.filter { opt ->
+                val d = modelDisplay(currentAgent.id, opt.id, opt.label)
+                listOf(opt.id, opt.label, opt.family, opt.description, d.name, d.group, d.note)
+                    .any { it.lowercase().contains(q) }
             }
+            buildModelPickerGroups(currentAgent.id, matched, dedupe = false)
         }
     }
 
-    val groupedByFamily = remember(filteredOptions) {
-        filteredOptions.groupBy { it.family.ifEmpty { "Model" } }
+    // Model phiên đang chạy (chỉ khi mở từ phiên); "Mặc định" là model mặc định của agent
+    val sessionModelId = if (showApplyToSessionButton && currentAgent.id.equals(initialAgentId, ignoreCase = true)) {
+        initialModelId.trim()
+    } else {
+        ""
     }
 
-    val vis = agentVisualFor(currentAgent.id)
+    val effectiveOutEffort = if (supportedEfforts.isNotEmpty()) selectedEffort else ""
 
-    ModalBottomSheet(
-        onDismissRequest = onDismiss,
-        sheetState = sheetState,
-        containerColor = PanelBg,
-        scrimColor = Color.Black.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 20.dp)
-                .padding(bottom = 22.dp),
-        ) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconTile(Ic.BOT, vis.tint, boxSize = 38.dp, radius = 10.dp, iconSize = 19.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Chọn Model & Mức suy nghĩ",
-                        color = TextPrimary,
-                        fontSize = 16.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = formatAgentModelEffortChipText(
-                            agentId = currentAgent.id,
-                            modelId = selectedModelId,
-                            effort = if (supportedEfforts.isNotEmpty()) selectedEffort else "",
-                            agentDetails = allAgents,
-                        ),
-                        color = vis.tint,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                if (onRefreshAgentModels != null) {
-                    Row(
-                        modifier = Modifier
-                            .height(36.dp)
-                            .surfaceCard(radius = 9.dp, bg = CardSurface)
-                            .clickable(enabled = !refreshingModels) {
-                                onRefreshAgentModels(currentAgent.id)
-                            }
-                            .padding(horizontal = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        if (refreshingModels) {
-                            SpinningRing(color = vis.tint, size = 13.dp, stroke = 1.8.dp)
-                        } else {
-                            LineIcon(Ic.REFRESH, TextSecondary, size = 14.dp)
-                        }
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "Làm mới",
-                            color = TextSecondary,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+    AppDialog(
+        title = "Model và mức suy nghĩ",
+        onDismiss = onDismiss,
+        subtitle = formatAgentModelEffortChipText(
+            agentId = currentAgent.id,
+            modelId = selectedModelId,
+            effort = effectiveOutEffort,
+            agentDetails = allAgents,
+        ),
+        maxWidth = 600.dp,
+        actions = {
+            AppButton(label = "Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(
+                label = "Đặt làm mặc định",
+                onClick = {
+                    onSetAsDefault(currentAgent.id, selectedModelId, effectiveOutEffort)
+                    if (!showApplyToSessionButton) {
+                        onDismiss()
                     }
-                }
+                },
+                kind = if (showApplyToSessionButton) ButtonKind.Ghost else ButtonKind.Primary,
+                enabled = selectedModelId.isNotBlank(),
+            )
+            if (showApplyToSessionButton) {
+                AppButton(
+                    label = "Áp dụng cho phiên này",
+                    onClick = {
+                        onApplyToSession(currentAgent.id, selectedModelId, effectiveOutEffort)
+                        onDismiss()
+                    },
+                    kind = ButtonKind.Primary,
+                    enabled = selectedModelId.isNotBlank(),
+                )
             }
-
-            Spacer(Modifier.height(12.dp))
-
-            // 1. Agent Tabs
+        },
+    ) {
+        // Chọn agent (chấm màu nhận diện) + tải lại danh sách model
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
             Row(
                 modifier = Modifier
-                    .fillMaxWidth()
+                    .weight(1f)
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
             ) {
                 allAgents.forEach { agent ->
                     val agVis = agentVisualFor(agent.id)
-                    val selected = agent.id.equals(selectedAgentId, ignoreCase = true)
-                    Row(
-                        modifier = Modifier
-                            .height(40.dp)
-                            .surfaceCard(
-                                radius = 10.dp,
-                                bg = if (selected) agVis.tint.copy(alpha = 0.18f) else CardSurface,
-                                borderColor = if (selected) agVis.tint.copy(alpha = 0.65f) else Hairline,
-                            )
-                            .clickable {
-                                selectedAgentId = agent.id
-                            }
-                            .padding(horizontal = 13.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusDot(agVis.tint, size = 7.dp)
-                        Spacer(Modifier.width(7.dp))
-                        Text(
-                            text = agVis.shortBadge,
-                            color = if (selected) agVis.tint else TextSecondary,
-                            fontSize = 13.sp,
-                            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
-                        )
-                    }
+                    ChoiceChip(
+                        label = agVis.shortBadge,
+                        selected = agent.id.equals(selectedAgentId, ignoreCase = true),
+                        onClick = { selectedAgentId = agent.id },
+                        dot = agVis.tint,
+                    )
                 }
             }
-
-            Spacer(Modifier.height(10.dp))
-
-            // 2. Search box
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(44.dp)
-                    .surfaceCard(
-                        radius = 11.dp,
-                        bg = CodeSurface,
-                        borderColor = if (searchQuery.isNotEmpty()) vis.tint.copy(alpha = 0.55f) else Hairline,
-                    )
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.SEARCH, TextMuted, size = 15.dp)
+            if (onRefreshAgentModels != null) {
                 Spacer(Modifier.width(8.dp))
-                Box(Modifier.weight(1f)) {
-                    if (searchQuery.isEmpty()) {
-                        Text(
-                            text = "Tìm model theo tên, họ hoặc nhập ID tuỳ chỉnh…",
-                            color = TextMuted,
-                            fontSize = 13.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
+                if (refreshingModels) {
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        SpinningRing(size = 14.dp, stroke = 1.8.dp)
                     }
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 13.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                        cursorBrush = SolidColor(vis.tint),
-                        modifier = Modifier.fillMaxWidth(),
+                } else {
+                    AppIconButton(
+                        icon = Ic.REFRESH,
+                        onClick = { onRefreshAgentModels(currentAgent.id) },
+                        size = 44.dp,
+                        iconSize = 16.dp,
+                        contentDescription = "Tải lại danh sách model",
                     )
                 }
-                if (searchQuery.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable { searchQuery = "" },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LineIcon(Ic.CLOSE, TextSecondary, size = 14.dp)
-                    }
-                }
             }
+        }
 
-            Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(12.dp))
 
-            // 3. Model list grouped by family
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 160.dp, max = 310.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(vertical = 4.dp),
-            ) {
-                groupedByFamily.forEach { (familyName, modelsInFamily) ->
-                    item(key = "family-$familyName") {
-                        Text(
-                            text = familyName.uppercase(),
-                            color = TextMuted,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp,
-                            modifier = Modifier.padding(top = 6.dp, bottom = 2.dp, start = 4.dp),
-                        )
-                    }
-                    items(modelsInFamily, key = { "model-${it.id}" }) { opt ->
-                        val isSelected = opt.id.equals(selectedModelId, ignoreCase = true)
-                        val isAgentDefault = opt.isDefault || opt.id.equals(currentAgent.defaultModel, ignoreCase = true)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .surfaceCard(
-                                    radius = 11.dp,
-                                    bg = if (isSelected) vis.tint.copy(alpha = 0.15f) else CardSurface,
-                                    borderColor = if (isSelected) vis.tint.copy(alpha = 0.65f) else Hairline,
-                                )
-                                .clickable {
-                                    selectedModelId = opt.id
-                                    if (opt.efforts.isNotEmpty() && selectedEffort !in opt.efforts) {
-                                        selectedEffort = opt.defaultEffort.ifEmpty {
-                                            opt.efforts.firstOrNull { it == "medium" } ?: opt.efforts.first()
-                                        }
-                                    }
-                                }
-                                .padding(horizontal = 13.dp, vertical = 9.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Column(Modifier.weight(1f)) {
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = opt.label,
-                                        color = TextPrimary,
-                                        fontSize = 13.5.sp,
-                                        fontWeight = if (isSelected) FontWeight.Bold else FontWeight.SemiBold,
-                                    )
-                                    if (isAgentDefault) {
-                                        Spacer(Modifier.width(8.dp))
-                                        Box(
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(5.dp))
-                                                .background(vis.tint.copy(alpha = 0.18f))
-                                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                                        ) {
-                                            Text(
-                                                text = "Mặc định",
-                                                color = vis.tint,
-                                                fontSize = 10.sp,
-                                                fontWeight = FontWeight.Bold,
-                                            )
-                                        }
-                                    }
-                                }
-                                Row(verticalAlignment = Alignment.CenterVertically) {
-                                    Text(
-                                        text = opt.id,
-                                        color = TextMuted,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                    if (opt.efforts.isNotEmpty()) {
-                                        Text(
-                                            text = " · ${opt.efforts.joinToString("/") { effortLabelVi(it) }}",
-                                            color = TextSecondary,
-                                            fontSize = 11.sp,
-                                            maxLines = 1,
-                                            overflow = TextOverflow.Ellipsis,
-                                        )
-                                    }
-                                }
-                            }
-                            if (isSelected) {
-                                Spacer(Modifier.width(8.dp))
-                                LineIcon(Ic.CHECK, vis.tint, size = 18.dp, stroke = 2.3.dp)
-                            }
-                        }
-                    }
-                }
-
-                // Cho phép chọn ID model tuỳ chỉnh nếu gõ vào ô tìm kiếm
-                val customCandidate = searchQuery.trim()
-                if (customCandidate.isNotEmpty() && currentOptions.none { it.id.equals(customCandidate, ignoreCase = true) }) {
-                    item(key = "custom-model-input") {
-                        val isSelected = selectedModelId.equals(customCandidate, ignoreCase = true)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 48.dp)
-                                .surfaceCard(
-                                    radius = 11.dp,
-                                    bg = if (isSelected) vis.tint.copy(alpha = 0.16f) else CardSurface,
-                                    borderColor = if (isSelected) vis.tint else Hairline,
-                                )
-                                .clickable { selectedModelId = customCandidate }
-                                .padding(horizontal = 13.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineIcon(Ic.PLUS, vis.tint, size = 16.dp)
-                            Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f)) {
-                                Text(
-                                    text = "Dùng ID model tuỳ chỉnh: $customCandidate",
-                                    color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                )
-                            }
-                            if (isSelected) {
-                                LineIcon(Ic.CHECK, vis.tint, size = 17.dp, stroke = 2.2.dp)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 4. Segmented control of efforts (showing only those the selected model supports)
-            if (supportedEfforts.isNotEmpty()) {
-                Spacer(Modifier.height(10.dp))
-                Text(
-                    text = "MỨC SUY NGHĨ (THINKING EFFORT)",
-                    color = TextMuted,
-                    fontSize = 10.5.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.6.sp,
+        // Mức suy nghĩ (đổi thường xuyên hơn model) đặt trên danh sách để không bị bàn phím che;
+        // chỉ hiện các mức model đang chọn hỗ trợ
+        if (supportedEfforts.isNotEmpty()) {
+            SectionHeader(text = "Mức suy nghĩ")
+            val orderedSupported = CanonicalEffortOrder.filter { it in supportedEfforts } +
+                supportedEfforts.filterNot { it in CanonicalEffortOrder }
+            if (orderedSupported.size > 1) {
+                EffortSegmentedControl(
+                    levels = orderedSupported,
+                    selected = selectedEffort,
+                    onSelect = { selectedEffort = it },
                 )
-                Spacer(Modifier.height(6.dp))
-                val orderedSupported = CanonicalEffortOrder.filter { it in supportedEfforts } +
-                    supportedEfforts.filterNot { it in CanonicalEffortOrder }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    orderedSupported.forEach { eff ->
-                        val active = selectedEffort.equals(eff, ignoreCase = true)
-                        Box(
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                                .surfaceCard(
-                                    radius = 10.dp,
-                                    bg = if (active) vis.tint.copy(alpha = 0.18f) else CodeSurface,
-                                    borderColor = if (active) vis.tint.copy(alpha = 0.7f) else Hairline,
-                                )
-                                .clickable { selectedEffort = eff }
-                                .padding(horizontal = 4.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = effortLabelVi(eff),
-                                color = if (active) vis.tint else TextSecondary,
-                                fontSize = 12.5.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
+            }
+            val hint = if (orderedSupported.size == 1) {
+                "Model này chỉ có mức ${effortLabelVi(orderedSupported.first())}"
+            } else {
+                effortHintVi(selectedEffort)
+            }
+            if (hint.isNotEmpty()) {
+                Text(
+                    text = hint,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(start = 4.dp, top = 6.dp),
+                )
+            }
+            Spacer(Modifier.height(12.dp))
+        }
+
+        // Ô tìm model (gõ ID lạ để dùng model tuỳ chỉnh)
+        AppTextField(
+            value = searchQuery,
+            onValueChange = { searchQuery = it },
+            placeholder = "Tìm model hoặc nhập ID tuỳ chỉnh",
+            icon = Ic.SEARCH,
+            modifier = Modifier.fillMaxWidth(),
+            trailing = if (searchQuery.isNotEmpty()) {
+                {
+                    AppIconButton(
+                        icon = Ic.CLOSE,
+                        onClick = { searchQuery = "" },
+                        size = 40.dp,
+                        iconSize = 14.dp,
+                        contentDescription = "Xoá tìm kiếm",
+                    )
+                }
+            } else {
+                null
+            },
+        )
+
+        Spacer(Modifier.height(8.dp))
+
+        val customCandidate = searchQuery.trim()
+        val showCustomRow = customCandidate.isNotEmpty() &&
+            currentOptions.none { it.id.equals(customCandidate, ignoreCase = true) }
+        // Model đang chọn là ID lạ (không có trong danh sách): vẫn hiện để thấy đang dùng gì
+        val orphanSelectedId = selectedModelId.trim().takeIf { sel ->
+            customCandidate.isEmpty() && sel.isNotEmpty() &&
+                currentOptions.none { it.id.equals(sel, ignoreCase = true) }
+        }
+
+        val onPickOption: (AgentModelOption) -> Unit = { opt ->
+            selectedModelId = opt.id
+            if (opt.efforts.isNotEmpty() && selectedEffort !in opt.efforts) {
+                selectedEffort = opt.defaultEffort.ifEmpty {
+                    opt.efforts.firstOrNull { it == "medium" } ?: opt.efforts.first()
+                }
+            }
+        }
+
+        // Mở bộ chọn hay đổi agent: cuộn tới model đang chọn
+        val listState = remember(currentAgent.id) { LazyListState() }
+        LaunchedEffect(currentAgent.id) {
+            var index = if (orphanSelectedId != null) 2 else 0
+            var target = -1
+            for (g in modelGroups) {
+                index++ // tiêu đề nhóm
+                for (e in g.entries) {
+                    if (target < 0 && e.matches(selectedModelId)) target = index
+                    index++
+                }
+            }
+            if (target > 2) listState.scrollToItem(target - 1)
+        }
+
+        LazyColumn(
+            state = listState,
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f, fill = false)
+                .heightIn(min = 160.dp, max = 420.dp)
+                .selectableGroup(),
+        ) {
+            if (orphanSelectedId != null) {
+                item(key = "orphan-header") {
+                    SectionHeader(text = "ID tuỳ chỉnh", modifier = Modifier.padding(horizontal = 12.dp))
+                }
+                item(key = "orphan-$orphanSelectedId") {
+                    ModelOptionRow(
+                        name = modelDisplay(currentAgent.id, orphanSelectedId).name,
+                        modelId = orphanSelectedId,
+                        note = "",
+                        tags = if (orphanSelectedId.equals(sessionModelId, ignoreCase = true)) {
+                            listOf("Đang dùng" to StatusGreen)
+                        } else {
+                            emptyList()
+                        },
+                        selected = true,
+                        onClick = {},
+                    )
                 }
             }
 
-            Spacer(Modifier.height(16.dp))
-
-            // 5. Action Buttons: "Áp dụng cho phiên này" & "Đặt làm mặc định"
-            val effectiveOutEffort = if (supportedEfforts.isNotEmpty()) selectedEffort else ""
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(48.dp)
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = ElevatedSurface,
-                            borderColor = vis.tint.copy(alpha = 0.45f),
-                        )
-                        .clickable(enabled = selectedModelId.isNotBlank()) {
-                            onSetAsDefault(currentAgent.id, selectedModelId, effectiveOutEffort)
-                            if (!showApplyToSessionButton) {
-                                onDismiss()
-                            }
+            modelGroups.forEach { group ->
+                // Cả nhóm cùng miễn phí: ghi một lần ở tiêu đề thay vì lặp ở mọi hàng
+                val groupFree = group.entries.size > 1 && group.entries.all { ModelTag.Free in it.display.tags }
+                item(key = "group-${group.title}") {
+                    SectionHeader(
+                        text = group.title,
+                        modifier = Modifier.padding(horizontal = 12.dp),
+                        trailing = if (groupFree) {
+                            { Badge(text = ModelTag.Free.label) }
+                        } else {
+                            null
                         },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Đặt làm mặc định",
-                        color = TextPrimary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold,
                     )
                 }
-
-                if (showApplyToSessionButton) {
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(vis.tint)
-                            .clickable(enabled = selectedModelId.isNotBlank()) {
-                                onApplyToSession(currentAgent.id, selectedModelId, effectiveOutEffort)
-                                onDismiss()
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "Áp dụng cho phiên này",
-                            color = Color(0xFF0B0C0E),
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
+                items(group.entries, key = { "model-${it.option.id}" }) { entry ->
+                    val pinnedChosen = entry.pinned?.id?.equals(selectedModelId, ignoreCase = true) == true
+                    val shownOption = if (pinnedChosen) entry.pinned!! else entry.option
+                    val shownDisplay = if (pinnedChosen) {
+                        modelDisplay(currentAgent.id, shownOption.id, shownOption.label)
+                    } else {
+                        entry.display
                     }
+                    val tags = buildList {
+                        if (sessionModelId.isNotEmpty() && entry.matches(sessionModelId)) add("Đang dùng" to StatusGreen)
+                        if (entry.option.isDefault || entry.pinned?.isDefault == true || entry.matches(currentAgent.defaultModel)) {
+                            add("Mặc định" to null)
+                        }
+                        shownDisplay.tags
+                            .filterNot { groupFree && it == ModelTag.Free }
+                            .forEach { add(it.label to null) }
+                    }
+                    ModelOptionRow(
+                        name = shownDisplay.name,
+                        // Hàng gộp luôn hiện ID để biết đang dùng bí danh hay bản cố định
+                        modelId = shownOption.id.takeIf { entry.pinned != null || shownDisplay.showId },
+                        note = shownDisplay.note.ifEmpty { shownOption.description },
+                        tags = tags,
+                        selected = entry.matches(selectedModelId),
+                        onClick = { if (!entry.matches(selectedModelId)) onPickOption(entry.option) },
+                    )
+                }
+            }
+
+            // Cho phép chọn ID model tuỳ chỉnh nếu gõ vào ô tìm kiếm
+            if (showCustomRow) {
+                item(key = "custom-model-input") {
+                    if (modelGroups.isNotEmpty()) HDivider(Modifier.padding(vertical = 4.dp))
+                    ModelOptionRow(
+                        name = "Dùng ID tuỳ chỉnh",
+                        modelId = customCandidate,
+                        note = "",
+                        tags = emptyList(),
+                        selected = selectedModelId.equals(customCandidate, ignoreCase = true),
+                        onClick = { selectedModelId = customCandidate },
+                    )
                 }
             }
         }
     }
 }
 
-// ───────────────────────────── Section 5: Auto-Compact Settings Card & Chat Divider ─────────────────────────────
+// ───────────────────────────── Bộ chọn model của phiên (thả xuống) ─────────────────────────────
 
+/** Một dòng trong bộ chọn thả xuống: tiêu đề nhóm hoặc một model chọn được. */
+private sealed interface ModelDropItem {
+    val key: String
+
+    data class Header(override val key: String, val title: String, val free: Boolean) : ModelDropItem
+
+    data class Model(
+        override val key: String,
+        val pickId: String,
+        val option: AgentModelOption?,
+        val name: String,
+        val secondary: String,
+        val secondaryMono: Boolean,
+        val tags: List<Pair<String, Color?>>,
+        val current: Boolean,
+    ) : ModelDropItem
+}
+
+/** Mức suy nghĩ hợp lệ cho model: giữ mức muốn dùng nếu model hỗ trợ, không thì mức mặc định. */
+private fun effortFor(option: AgentModelOption?, wanted: String, agentDefault: String): String {
+    if (option == null) return ""
+    val levels = option.efforts
+    if (levels.isEmpty()) return ""
+    val w = wanted.trim().lowercase()
+    return when {
+        w.isNotEmpty() && w in levels -> w
+        option.defaultEffort.isNotBlank() -> option.defaultEffort
+        agentDefault.isNotBlank() && agentDefault in levels -> agentDefault
+        else -> levels.firstOrNull { it == "medium" } ?: levels.first()
+    }
+}
+
+/**
+ * Bộ chọn model của phiên dạng thả xuống, neo dưới nút model trên thanh trên (canh phải theo nút).
+ * Đặt chung một `Box` với nút mở, như `AppMenu`. Agent của phiên không đổi được nên chỉ hiện model của
+ * agent đó. Chọn model: áp dụng ngay rồi đóng. Đổi mức suy nghĩ: áp dụng ngay, vẫn mở
+ * (`canApplyEffortNow = false` khi chưa có phiên: mức chỉ dùng cho lần chọn model sau).
+ * Đóng khi chạm ra ngoài, Back, Esc. Phím ↑/↓ di chuyển, Enter chọn.
+ */
+@Composable
+fun SessionModelDropdown(
+    expanded: Boolean,
+    onDismiss: () -> Unit,
+    agentId: String,
+    modelId: String,
+    effort: String,
+    agentDetails: List<AgentDetail>,
+    onApply: (agentId: String, modelId: String, effort: String) -> Unit,
+    onSetAsDefault: (agentId: String, modelId: String, effort: String) -> Unit,
+    canApplyEffortNow: Boolean = true,
+    refreshingModels: Boolean = false,
+    onRefreshAgentModels: ((agentId: String) -> Unit)? = null,
+    error: String? = null,
+    onDismissError: (() -> Unit)? = null,
+) {
+    if (!expanded) return
+    val density = LocalDensity.current
+    val positionProvider = remember(density) {
+        val gap = with(density) { 4.dp.roundToPx() }
+        val margin = with(density) { 8.dp.roundToPx() }
+        object : PopupPositionProvider {
+            override fun calculatePosition(
+                anchorBounds: IntRect,
+                windowSize: IntSize,
+                layoutDirection: LayoutDirection,
+                popupContentSize: IntSize,
+            ): IntOffset {
+                val maxX = maxOf(margin, windowSize.width - popupContentSize.width - margin)
+                val x = (anchorBounds.right - popupContentSize.width).coerceIn(margin, maxX)
+                val below = anchorBounds.bottom + gap
+                val y = if (below + popupContentSize.height <= windowSize.height - margin) {
+                    below
+                } else {
+                    maxOf(margin, windowSize.height - margin - popupContentSize.height)
+                }
+                return IntOffset(x, y)
+            }
+        }
+    }
+    Popup(
+        popupPositionProvider = positionProvider,
+        onDismissRequest = onDismiss,
+        properties = PopupProperties(focusable = true),
+    ) {
+        SessionModelDropdownContent(
+            onDismiss = onDismiss,
+            agentId = agentId,
+            modelId = modelId,
+            effort = effort,
+            agentDetails = agentDetails,
+            onApply = onApply,
+            onSetAsDefault = onSetAsDefault,
+            canApplyEffortNow = canApplyEffortNow,
+            refreshingModels = refreshingModels,
+            onRefreshAgentModels = onRefreshAgentModels,
+            error = error,
+            onDismissError = onDismissError,
+        )
+    }
+}
+
+@Composable
+private fun SessionModelDropdownContent(
+    onDismiss: () -> Unit,
+    agentId: String,
+    modelId: String,
+    effort: String,
+    agentDetails: List<AgentDetail>,
+    onApply: (agentId: String, modelId: String, effort: String) -> Unit,
+    onSetAsDefault: (agentId: String, modelId: String, effort: String) -> Unit,
+    canApplyEffortNow: Boolean,
+    refreshingModels: Boolean,
+    onRefreshAgentModels: ((agentId: String) -> Unit)?,
+    error: String?,
+    onDismissError: (() -> Unit)?,
+) {
+    val allAgents = agentDetails.ifEmpty { DaemonApi.defaultAgentDetails }
+    val agent = allAgents.firstOrNull { it.id.equals(agentId, ignoreCase = true) }
+        ?: DaemonApi.defaultAgentDetails.firstOrNull { it.id.equals(agentId, ignoreCase = true) }
+        ?: allAgents.first()
+    val agentName = agentVisualFor(agent.id).shortBadge
+    val options = remember(agent) { agentModelOptionsOf(agent) }
+
+    // Phiên chưa đặt model riêng thì đang chạy model mặc định của agent (giống nhãn trên nút)
+    val currentModelId = modelId.trim().ifEmpty { agent.defaultModel }
+    val currentOption = options.firstOrNull { it.id.equals(currentModelId, ignoreCase = true) }
+    var selectedEffort by remember(agent.id, currentModelId, effort) {
+        mutableStateOf(effortFor(currentOption, effort, agent.defaultEffort))
+    }
+    val supported = currentOption?.efforts.orEmpty()
+    val levels = CanonicalEffortOrder.filter { it in supported } + supported.filterNot { it in CanonicalEffortOrder }
+
+    val baseGroups = remember(agent.id, options) { buildModelPickerGroups(agent.id, options) }
+    val showSearch = baseGroups.sumOf { it.entries.size } > 8
+    var query by rememberSaveable { mutableStateOf("") }
+    val q = if (showSearch) query.trim() else ""
+
+    // Không tìm: gộp bí danh với ID đầy đủ cùng tên. Đang tìm: hiện mọi ID khớp để chọn được bản cố định.
+    val items = remember(agent, options, baseGroups, q, currentModelId) {
+        val groups = if (q.isEmpty()) {
+            baseGroups
+        } else {
+            val ql = q.lowercase()
+            val matched = options.filter { opt ->
+                val d = modelDisplay(agent.id, opt.id, opt.label)
+                listOf(opt.id, opt.label, opt.family, opt.description, d.name, d.group, d.note)
+                    .any { it.lowercase().contains(ql) }
+            }
+            buildModelPickerGroups(agent.id, matched, dedupe = false)
+        }
+        buildList<ModelDropItem> {
+            // Model đang dùng là ID lạ (không có trong danh sách): vẫn hiện để thấy đang dùng gì
+            val orphan = currentModelId.takeIf { id ->
+                q.isEmpty() && id.isNotEmpty() && options.none { it.id.equals(id, ignoreCase = true) }
+            }
+            if (orphan != null) {
+                add(ModelDropItem.Header("h-orphan", "ID tuỳ chỉnh", free = false))
+                add(
+                    ModelDropItem.Model(
+                        key = "m-orphan", pickId = orphan, option = null,
+                        name = modelDisplay(agent.id, orphan).name, secondary = orphan, secondaryMono = true,
+                        tags = listOf("Đang dùng" to StatusGreen), current = true,
+                    ),
+                )
+            }
+            groups.forEach { g ->
+                // Cả nhóm cùng miễn phí: ghi một lần ở tiêu đề thay vì lặp ở mọi hàng
+                val groupFree = g.entries.size > 1 && g.entries.all { ModelTag.Free in it.display.tags }
+                add(ModelDropItem.Header("h-${g.title}", g.title, groupFree))
+                g.entries.forEach { e ->
+                    val pinnedChosen = e.pinned?.id?.equals(currentModelId, ignoreCase = true) == true
+                    val shown = if (pinnedChosen) e.pinned!! else e.option
+                    val d = if (pinnedChosen) modelDisplay(agent.id, shown.id, shown.label) else e.display
+                    val isCurrent = currentModelId.isNotEmpty() && e.matches(currentModelId)
+                    val tags = buildList {
+                        if (isCurrent) add("Đang dùng" to StatusGreen)
+                        if (e.option.isDefault || e.pinned?.isDefault == true || e.matches(agent.defaultModel)) {
+                            add("Mặc định" to null)
+                        }
+                        d.tags.filterNot { groupFree && it == ModelTag.Free }.forEach { add(it.label to null) }
+                    }
+                    // Chỉ hiện mã mono khi tên trùng mã; bỏ mã khỏi model đã có tên đẹp
+                    val showId = d.name.equals(shown.id, ignoreCase = true)
+                    add(
+                        ModelDropItem.Model(
+                            key = "m-${e.option.id}", pickId = e.option.id, option = e.option,
+                            name = d.name,
+                            secondary = if (showId) shown.id else d.note.ifEmpty { shown.description },
+                            secondaryMono = showId,
+                            tags = tags,
+                            current = isCurrent,
+                        ),
+                    )
+                }
+            }
+            // Gõ ID lạ vào ô tìm: cho dùng làm model tuỳ chỉnh
+            if (q.isNotEmpty() && options.none { it.id.equals(q, ignoreCase = true) }) {
+                val isCurrent = q.equals(currentModelId, ignoreCase = true)
+                add(
+                    ModelDropItem.Model(
+                        key = "m-custom", pickId = q, option = null,
+                        name = "Dùng ID tuỳ chỉnh", secondary = q, secondaryMono = true,
+                        tags = if (isCurrent) listOf("Đang dùng" to StatusGreen) else emptyList(),
+                        current = isCurrent,
+                    ),
+                )
+            }
+        }
+    }
+    val pickable = remember(items) { items.indices.filter { items[it] is ModelDropItem.Model } }
+    val currentIndex = items.indexOfFirst { it is ModelDropItem.Model && it.current }
+    // Mục đang trỏ bằng bàn phím: mở ra là model đang dùng; đang tìm thì là kết quả đầu
+    var highlight by remember(items) {
+        mutableIntStateOf(if (q.isEmpty() && currentIndex >= 0) currentIndex else pickable.firstOrNull() ?: -1)
+    }
+
+    val pick: (ModelDropItem.Model) -> Unit = { m ->
+        // Chọn lại model đang dùng chỉ đóng, trừ khi lần áp dụng trước lỗi (chọn lại = thử lại)
+        if (!m.current || error != null) {
+            val eff = effortFor(m.option, selectedEffort, agent.defaultEffort)
+            onApply(agent.id, m.pickId, eff)
+        }
+        onDismiss()
+    }
+
+    val listState = rememberLazyListState()
+    val scope = rememberCoroutineScope()
+    LaunchedEffect(agent.id) {
+        if (currentIndex > 1) listState.scrollToItem(currentIndex - 1)
+    }
+    fun reveal(index: Int) {
+        scope.launch {
+            val info = listState.layoutInfo
+            val item = info.visibleItemsInfo.firstOrNull { it.index == index }
+            if (item == null) {
+                listState.scrollToItem(maxOf(0, index - 1))
+            } else {
+                val end = info.viewportEndOffset - info.afterContentPadding
+                val start = info.viewportStartOffset + info.beforeContentPadding
+                when {
+                    item.offset + item.size > end -> listState.scrollBy((item.offset + item.size - end).toFloat())
+                    item.offset < start -> listState.scrollBy((item.offset - start).toFloat())
+                }
+            }
+        }
+    }
+    fun move(delta: Int) {
+        if (pickable.isEmpty()) return
+        val pos = pickable.indexOf(highlight)
+        val next = if (pos < 0) {
+            if (delta > 0) 0 else pickable.lastIndex
+        } else {
+            (pos + delta).coerceIn(0, pickable.lastIndex)
+        }
+        highlight = pickable[next]
+        reveal(highlight)
+    }
+
+    val config = LocalConfiguration.current
+    // Chỉ focus ô tìm khi có bàn phím rời, để bàn phím ảo không bật lên che danh sách mỗi lần mở
+    val hasHardwareKeyboard = config.keyboard == Configuration.KEYBOARD_QWERTY &&
+        config.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    val rootFocus = remember { FocusRequester() }
+    val searchFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        runCatching {
+            if (showSearch && hasHardwareKeyboard) searchFocus.requestFocus() else rootFocus.requestFocus()
+        }
+    }
+
+    val shape = RoundedCornerShape(Radius.md)
+    val popupWidth = minOf(380.dp, config.screenWidthDp.dp - 16.dp)
+    val maxHeight = config.screenHeightDp.dp * 0.65f
+
+    Column(
+        modifier = Modifier
+            .width(popupWidth)
+            .heightIn(max = maxHeight)
+            .shadow(8.dp, shape)
+            .clip(shape)
+            .background(PanelBg)
+            .border(1.dp, Hairline, shape)
+            .onPreviewKeyEvent { ev ->
+                if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when (ev.key) {
+                    Key.Escape -> {
+                        onDismiss()
+                        true
+                    }
+                    Key.DirectionDown -> {
+                        move(1)
+                        true
+                    }
+                    Key.DirectionUp -> {
+                        move(-1)
+                        true
+                    }
+                    Key.Enter, Key.NumPadEnter -> {
+                        (items.getOrNull(highlight) as? ModelDropItem.Model)?.let(pick)
+                        true
+                    }
+                    else -> false
+                }
+            }
+            .focusRequester(rootFocus)
+            .focusable()
+            .padding(top = 8.dp),
+    ) {
+        if (showSearch) {
+            AppTextField(
+                value = query,
+                onValueChange = { query = it },
+                placeholder = "Tìm model hoặc nhập ID",
+                icon = Ic.SEARCH,
+                focusRequester = searchFocus,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = {
+                    (items.getOrNull(highlight) as? ModelDropItem.Model)?.let(pick)
+                }),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 8.dp),
+                trailing = if (query.isNotEmpty()) {
+                    {
+                        AppIconButton(
+                            icon = Ic.CLOSE,
+                            onClick = { query = "" },
+                            size = 36.dp,
+                            iconSize = 14.dp,
+                            contentDescription = "Xoá tìm kiếm",
+                        )
+                    }
+                } else {
+                    null
+                },
+            )
+            Spacer(Modifier.height(8.dp))
+        }
+
+        // Mức suy nghĩ của model đang dùng: đổi là áp dụng ngay
+        if (levels.isNotEmpty()) {
+            Column(Modifier.fillMaxWidth().padding(horizontal = 8.dp)) {
+                if (levels.size > 1) {
+                    EffortSegmentedControl(
+                        levels = levels,
+                        selected = selectedEffort,
+                        onSelect = { eff ->
+                            if (!eff.equals(selectedEffort, ignoreCase = true) || error != null) {
+                                selectedEffort = eff
+                                if (canApplyEffortNow) onApply(agent.id, modelId.trim(), eff)
+                            }
+                        },
+                        itemHeight = 36.dp,
+                    )
+                }
+                val hint = if (levels.size == 1) {
+                    "Model này chỉ có mức ${effortLabelVi(levels.first())}"
+                } else {
+                    effortHintVi(selectedEffort)
+                }
+                if (hint.isNotEmpty()) {
+                    Text(
+                        text = hint,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(start = 4.dp, top = 4.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.height(8.dp))
+        }
+
+        if (!error.isNullOrEmpty()) {
+            InlineNotice(
+                text = error,
+                kind = NoticeKind.Error,
+                onDismiss = onDismissError,
+                modifier = Modifier.padding(start = 8.dp, end = 8.dp, bottom = 8.dp),
+            )
+        }
+
+        HDivider()
+
+        if (items.isEmpty()) {
+            Text(
+                text = "Chưa có danh sách model. Tải lại để lấy.",
+                color = TextMuted,
+                fontSize = TextSize.body,
+                lineHeight = 19.sp,
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
+            )
+        } else {
+            LazyColumn(
+                state = listState,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f, fill = false)
+                    .selectableGroup(),
+            ) {
+                itemsIndexed(items, key = { _, it -> it.key }) { index, item ->
+                    when (item) {
+                        is ModelDropItem.Header -> DropdownGroupHeader(item.title, item.free)
+                        is ModelDropItem.Model -> DropdownModelRow(
+                            item = item,
+                            highlighted = index == highlight,
+                            onClick = { pick(item) },
+                        )
+                    }
+                }
+            }
+        }
+
+        HDivider()
+
+        // Đặt model + mức đang dùng làm mặc định của agent; tải lại danh sách model
+        val isDefaultAlready = currentModelId.equals(agent.defaultModel, ignoreCase = true) &&
+            (selectedEffort.isEmpty() || selectedEffort.equals(agent.defaultEffort, ignoreCase = true))
+        val canSetDefault = !isDefaultAlready && currentModelId.isNotBlank()
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 4.dp, vertical = 2.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(Radius.sm))
+                    .clickable(enabled = canSetDefault, role = Role.Button) {
+                        onSetAsDefault(agent.id, currentModelId, selectedEffort)
+                        onDismiss()
+                    }
+                    .padding(horizontal = 8.dp),
+                contentAlignment = Alignment.CenterStart,
+            ) {
+                Text(
+                    text = if (isDefaultAlready) "Đang là mặc định của $agentName" else "Đặt làm mặc định cho $agentName",
+                    color = if (canSetDefault) TextSecondary else TextMuted,
+                    fontSize = TextSize.body,
+                    lineHeight = 19.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (onRefreshAgentModels != null) {
+                Spacer(Modifier.width(8.dp))
+                if (refreshingModels) {
+                    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                        SpinningRing(size = 14.dp, stroke = 1.8.dp)
+                    }
+                } else {
+                    AppIconButton(
+                        icon = Ic.REFRESH,
+                        onClick = { onRefreshAgentModels(agent.id) },
+                        size = 40.dp,
+                        iconSize = 16.dp,
+                        contentDescription = "Tải lại danh sách model",
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** Tiêu đề nhóm nhỏ trong bộ chọn thả xuống. */
+@Composable
+private fun DropdownGroupHeader(title: String, free: Boolean) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 8.dp, end = 8.dp, top = 8.dp, bottom = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            lineHeight = 16.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (free) Badge(text = ModelTag.Free.label)
+    }
+}
+
+/**
+ * Một model trong bộ chọn thả xuống, một dòng 44dp: tên, nhãn, chú thích hoặc mã (mờ, căn phải cố
+ * định trước vùng dấu tích), dấu tích ở model đang dùng. Mục đang trỏ bằng bàn phím có nền nổi.
+ */
+@Composable
+private fun DropdownModelRow(
+    item: ModelDropItem.Model,
+    highlighted: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(Radius.sm))
+            .background(if (highlighted) ElevatedSurface else Color.Transparent)
+            .selectable(selected = item.current, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        // Cụm trái chiếm trọn khoảng trống còn lại để ghi chú/mã và dấu tích cố định sát mép phải
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = item.name,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 19.sp,
+                fontWeight = if (item.current) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            item.tags.forEach { (tag, color) ->
+                Spacer(Modifier.width(6.dp))
+                if (color != null) Badge(text = tag, color = color) else Badge(text = tag)
+            }
+        }
+        if (item.secondary.isNotEmpty()) {
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = item.secondary,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                lineHeight = 16.sp,
+                fontFamily = if (item.secondaryMono) MonoFont else AppFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                textAlign = TextAlign.End,
+                modifier = Modifier.widthIn(max = 140.dp),
+            )
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.size(18.dp), contentAlignment = Alignment.Center) {
+            if (item.current) LineIcon(Ic.CHECK, TextPrimary, size = 16.dp, stroke = 2.dp)
+        }
+    }
+}
+
+/**
+ * Thanh chọn mức suy nghĩ: các mức chia đều một rãnh nền thẻ; mức đang chọn nền nổi, chữ đậm.
+ * Mỗi ô cao 44dp (bản gọn trong bộ chọn thả xuống: 36dp).
+ */
+@Composable
+private fun EffortSegmentedControl(
+    levels: List<String>,
+    selected: String,
+    onSelect: (String) -> Unit,
+    itemHeight: Dp = 44.dp,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .surfaceCard(radius = Radius.md, bg = CardSurface)
+            .padding(4.dp)
+            .selectableGroup(),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        levels.forEach { eff ->
+            val isSelected = selected.equals(eff, ignoreCase = true)
+            Box(
+                modifier = Modifier
+                    .weight(1f)
+                    .height(itemHeight)
+                    .clip(RoundedCornerShape(Radius.sm))
+                    .background(if (isSelected) ElevatedSurface else Color.Transparent)
+                    .selectable(selected = isSelected, role = Role.RadioButton, onClick = { onSelect(eff) }),
+                contentAlignment = Alignment.Center,
+            ) {
+                Text(
+                    text = effortLabelVi(eff),
+                    color = if (isSelected) TextPrimary else TextSecondary,
+                    // Sáu mức trong khung hẹp: chữ nhỏ một bậc cho vừa ("Tối thiểu")
+                    fontSize = if (itemHeight < 44.dp && levels.size > 5) TextSize.caption else TextSize.body,
+                    fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 1,
+                    softWrap = false,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = if (itemHeight < 44.dp) 4.dp else 8.dp),
+                )
+            }
+        }
+    }
+}
+
+/**
+ * Một model trong danh sách: tên gọn + các nhãn trên dòng đầu; chú thích và ID (mono, chỉ khi khác tên)
+ * ở dòng dưới. Đang chọn: nền nổi và dấu tích; chỗ dấu tích luôn giữ để tên không xê dịch.
+ */
+@Composable
+private fun ModelOptionRow(
+    name: String,
+    modelId: String?,
+    note: String,
+    tags: List<Pair<String, Color?>>,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    text = name,
+                    color = TextPrimary,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                tags.forEach { (text, color) ->
+                    if (color != null) Badge(text = text, color = color) else Badge(text = text)
+                }
+            }
+            if (note.isNotEmpty() || !modelId.isNullOrEmpty()) {
+                Row(
+                    modifier = Modifier.padding(top = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (note.isNotEmpty()) {
+                        Text(
+                            text = note,
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                    }
+                    if (note.isNotEmpty() && !modelId.isNullOrEmpty()) {
+                        Text(text = " · ", color = TextMuted, fontSize = TextSize.caption, lineHeight = 16.sp)
+                    }
+                    if (!modelId.isNullOrEmpty()) {
+                        Text(
+                            text = modelId,
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            fontFamily = MonoFont,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+        Spacer(Modifier.width(8.dp))
+        Box(Modifier.size(20.dp), contentAlignment = Alignment.Center) {
+            if (selected) LineIcon(Ic.CHECK, TextPrimary, size = 18.dp, stroke = 2.dp)
+        }
+    }
+}
+
+// ───────────────────────────── Section 5: Auto-Compact Settings & Chat Divider ─────────────────────────────
+
+/**
+ * Mục cài đặt tự thu gọn ngữ cảnh: hàng phẳng trên nền màn, không thẻ (tiêu đề mục do nơi gọi đặt).
+ * Ngưỡng chọn bằng một dãy nấc 50…95 % (một điều khiển cho một giá trị).
+ */
 @Composable
 fun AutoCompactSettingsCard(
     globalConfig: AutoCompactConfig,
@@ -1155,310 +1592,161 @@ fun AutoCompactSettingsCard(
     modifier: Modifier = Modifier,
 ) {
     var showPerAgentOverrides by rememberSaveable { mutableStateOf(byAgentConfig.isNotEmpty()) }
-    val snappedStopIdx = AutoCompactStops.indexOf(snapToAutoCompactStop(globalConfig.percent)).coerceAtLeast(0)
-    var sliderIdx by remember(snappedStopIdx) { mutableIntStateOf(snappedStopIdx) }
-    val currentStopPercent = AutoCompactStops.getOrElse(sliderIdx) { 75 }
+    val currentStopPercent = snapToAutoCompactStop(globalConfig.percent)
 
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = CardRadius, bg = CardSurface)
-            .padding(18.dp),
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconTile(Ic.SPARKLES, ClaudeAmber, boxSize = 38.dp, radius = 10.dp, iconSize = 19.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "Tự động thu gọn ngữ cảnh (Auto-compact)",
-                        color = TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .background(if (globalConfig.enabled) ClaudeAmber.copy(alpha = 0.16f) else CodeSurface)
-                            .padding(horizontal = 8.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = if (globalConfig.enabled) "$currentStopPercent%" else "Đang tắt",
-                            color = if (globalConfig.enabled) ClaudeAmber else TextMuted,
-                            fontSize = 11.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = "Khi ngữ cảnh đạt mức này, agent tự thu gọn hội thoại để giảm chi phí mỗi lượt",
-                    color = TextSecondary,
-                    fontSize = 12.5.sp,
-                    lineHeight = 17.5.sp,
+    fun updatedOverrides(agId: String, cfg: AutoCompactConfig?): Map<String, AutoCompactConfig?> {
+        val updated = byAgentConfig.mapValues<String, AutoCompactConfig, AutoCompactConfig?> { it.value }.toMutableMap()
+        updated[agId] = cfg
+        return updated
+    }
+
+    Column(modifier = modifier.fillMaxWidth()) {
+        SettingRow(
+            title = "Tự thu gọn ngữ cảnh",
+            hint = "Khi ngữ cảnh đạt ngưỡng, agent tự thu gọn hội thoại để giảm chi phí mỗi lượt.",
+            control = {
+                AppSwitch(
+                    checked = globalConfig.enabled,
+                    onCheckedChange = { enabled ->
+                        onUpdateGlobal(globalConfig.copy(enabled = enabled, percent = currentStopPercent))
+                    },
                 )
-            }
-            Spacer(Modifier.width(12.dp))
-            AppSwitch(
-                checked = globalConfig.enabled,
-                onCheckedChange = { enabled ->
-                    onUpdateGlobal(globalConfig.copy(enabled = enabled, percent = currentStopPercent))
-                },
-            )
-        }
+            },
+        )
 
-        Spacer(Modifier.height(14.dp))
+        SettingRow(
+            title = "Ngưỡng thu gọn",
+            hint = if (globalConfig.enabled) {
+                "Phần trăm cửa sổ ngữ cảnh đã dùng thì bắt đầu thu gọn."
+            } else {
+                "Đang tắt. Bật Tự thu gọn ngữ cảnh để dùng ngưỡng này."
+            },
+        )
+        AutoCompactStopChips(
+            selectedPercent = currentStopPercent,
+            enabled = globalConfig.enabled,
+            onSelect = { pct ->
+                if (pct != globalConfig.percent) onUpdateGlobal(globalConfig.copy(percent = pct))
+            },
+        )
 
-        // Stepped Slider with stops 50, 60, 70, 75, 80, 85, 90, 95 %
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 11.dp, bg = CodeSurface)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "Ngưỡng thu gọn tự động",
-                    color = TextSecondary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
+        Spacer(Modifier.height(8.dp))
+
+        // Ghi đè riêng theo từng agent, gập lại được
+        SettingRow(
+            title = "Đặt riêng theo agent",
+            hint = if (byAgentConfig.isNotEmpty()) "${byAgentConfig.size} agent có ngưỡng riêng" else "",
+            onClick = { showPerAgentOverrides = !showPerAgentOverrides },
+            control = {
+                LineIcon(
+                    d = if (showPerAgentOverrides) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
+                    color = TextMuted,
+                    size = 16.dp,
                 )
-                Text(
-                    text = "$currentStopPercent% cửa sổ ngữ cảnh",
-                    color = if (globalConfig.enabled) ClaudeAmber else TextMuted,
-                    fontSize = 12.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                )
-            }
-
-            Slider(
-                value = sliderIdx.toFloat(),
-                onValueChange = { raw ->
-                    sliderIdx = raw.roundToInt().coerceIn(0, AutoCompactStops.lastIndex)
-                },
-                onValueChangeFinished = {
-                    val chosen = AutoCompactStops.getOrElse(sliderIdx) { 75 }
-                    if (chosen != globalConfig.percent) {
-                        onUpdateGlobal(globalConfig.copy(percent = chosen))
-                    }
-                },
-                enabled = globalConfig.enabled,
-                valueRange = 0f..AutoCompactStops.lastIndex.toFloat(),
-                steps = AutoCompactStops.size - 2,
-                colors = SliderDefaults.colors(
-                    thumbColor = ClaudeAmber,
-                    activeTrackColor = ClaudeAmber,
-                    inactiveTrackColor = Hairline,
-                ),
-                modifier = Modifier.fillMaxWidth(),
-            )
-
-            // Tick labels: 50, 60, 70, 75, 80, 85, 90, 95 %
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
-            ) {
-                AutoCompactStops.forEachIndexed { idx, stopPct ->
-                    val isSelected = idx == sliderIdx
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(if (isSelected) ClaudeAmber.copy(alpha = 0.18f) else Color.Transparent)
-                            .border(
-                                1.dp,
-                                if (isSelected) ClaudeAmber.copy(alpha = 0.55f) else Color.Transparent,
-                                RoundedCornerShape(7.dp),
-                            )
-                            .clickable(enabled = globalConfig.enabled) {
-                                sliderIdx = idx
-                                onUpdateGlobal(globalConfig.copy(percent = stopPct))
-                            },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = "$stopPct%",
-                            color = if (isSelected) ClaudeAmber else TextMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = if (isSelected) FontWeight.Bold else FontWeight.Medium,
-                            style = TextStyle(fontFeatureSettings = "tnum"),
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Optional per-agent overrides in an expandable section
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(RoundedCornerShape(9.dp))
-                .clickable { showPerAgentOverrides = !showPerAgentOverrides }
-                .padding(vertical = 6.dp, horizontal = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(
-                d = if (showPerAgentOverrides) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
-                color = TextMuted,
-                size = 14.dp,
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Tuỳ chỉnh riêng theo từng Agent",
-                color = TextSecondary,
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
-            )
-            if (byAgentConfig.isNotEmpty()) {
-                Text(
-                    text = "${byAgentConfig.size} ghi đè",
-                    color = ClaudeAmber,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
+            },
+        )
 
         AnimatedVisibility(
             visible = showPerAgentOverrides,
             enter = expandVertically(tween(180)) + fadeIn(tween(180)),
             exit = shrinkVertically(tween(180)) + fadeOut(tween(180)),
         ) {
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 8.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 listOf("claude", "codex", "agy", "opencode").forEach { agId ->
                     val vis = agentVisualFor(agId)
                     val overrideCfg = byAgentConfig[agId]
-                    Column(
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                            .padding(12.dp),
+                            .heightIn(min = 48.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatusDot(vis.tint, size = 7.dp)
-                            Spacer(Modifier.width(8.dp))
+                        StatusDot(vis.tint, size = 7.dp)
+                        Spacer(Modifier.width(10.dp))
+                        Text(
+                            text = vis.displayName,
+                            color = TextPrimary,
+                            fontSize = TextSize.body,
+                            lineHeight = 20.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (overrideCfg == null) {
                             Text(
-                                text = vis.displayName,
-                                color = TextPrimary,
-                                fontSize = 13.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.weight(1f),
+                                text = "Theo chung · ${if (globalConfig.enabled) "$currentStopPercent%" else "tắt"}",
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                             )
-                            if (overrideCfg == null) {
-                                Text(
-                                    text = "Mặc định (${if (globalConfig.enabled) "${globalConfig.percent}%" else "Tắt"})",
-                                    color = TextMuted,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .height(30.dp)
-                                        .surfaceCard(radius = 7.dp, bg = CardSurface)
-                                        .clickable {
-                                            val updated = byAgentConfig.mapValues<String, AutoCompactConfig, AutoCompactConfig?> { it.value }.toMutableMap()
-                                            updated[agId] = AutoCompactConfig(
-                                                enabled = globalConfig.enabled,
-                                                percent = globalConfig.percent,
-                                            )
-                                            onUpdateByAgent(updated)
-                                        }
-                                        .padding(horizontal = 9.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text("Đặt riêng", color = ClaudeAmber, fontSize = 11.sp, fontWeight = FontWeight.Bold)
-                                }
-                            } else {
-                                AppSwitch(
-                                    checked = overrideCfg.enabled,
-                                    onCheckedChange = { en ->
-                                        val updated = byAgentConfig.mapValues<String, AutoCompactConfig, AutoCompactConfig?> { it.value }.toMutableMap()
-                                        updated[agId] = overrideCfg.copy(enabled = en)
-                                        onUpdateByAgent(updated)
-                                    },
-                                )
-                                Spacer(Modifier.width(8.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .height(28.dp)
-                                        .surfaceCard(radius = 7.dp, bg = CardSurface)
-                                        .clickable {
-                                            val updated = byAgentConfig.mapValues<String, AutoCompactConfig, AutoCompactConfig?> { it.value }.toMutableMap()
-                                            updated[agId] = null
-                                            onUpdateByAgent(updated)
-                                        }
-                                        .padding(horizontal = 8.dp),
-                                    contentAlignment = Alignment.Center,
-                                ) {
-                                    Text("Theo chung", color = TextSecondary, fontSize = 11.sp)
-                                }
-                            }
+                            Spacer(Modifier.width(8.dp))
+                            AppButton(
+                                label = "Đặt riêng",
+                                onClick = {
+                                    onUpdateByAgent(
+                                        updatedOverrides(
+                                            agId,
+                                            AutoCompactConfig(enabled = globalConfig.enabled, percent = globalConfig.percent),
+                                        ),
+                                    )
+                                },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                            )
+                        } else {
+                            AppButton(
+                                label = "Theo chung",
+                                onClick = { onUpdateByAgent(updatedOverrides(agId, null)) },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                            )
+                            Spacer(Modifier.width(8.dp))
+                            AppSwitch(
+                                checked = overrideCfg.enabled,
+                                onCheckedChange = { en ->
+                                    onUpdateByAgent(updatedOverrides(agId, overrideCfg.copy(enabled = en)))
+                                },
+                            )
                         }
+                    }
 
-                        if (overrideCfg != null) {
-                            Spacer(Modifier.height(8.dp))
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            ) {
-                                AutoCompactStops.forEach { stopPct ->
-                                    val active = overrideCfg.percent == stopPct
-                                    Box(
-                                        modifier = Modifier
-                                            .weight(1f)
-                                            .height(30.dp)
-                                            .surfaceCard(
-                                                radius = 7.dp,
-                                                bg = if (active) vis.tint.copy(alpha = 0.18f) else CardSurface,
-                                                borderColor = if (active) vis.tint.copy(alpha = 0.6f) else Hairline,
-                                            )
-                                            .clickable(enabled = overrideCfg.enabled) {
-                                                val updated = byAgentConfig.mapValues<String, AutoCompactConfig, AutoCompactConfig?> { it.value }.toMutableMap()
-                                                updated[agId] = overrideCfg.copy(percent = stopPct)
-                                                onUpdateByAgent(updated)
-                                            },
-                                        contentAlignment = Alignment.Center,
-                                    ) {
-                                        Text(
-                                            text = "$stopPct%",
-                                            color = if (active) vis.tint else TextMuted,
-                                            fontSize = 10.5.sp,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = if (active) FontWeight.Bold else FontWeight.Normal,
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                    if (overrideCfg != null) {
+                        AutoCompactStopChips(
+                            selectedPercent = snapToAutoCompactStop(overrideCfg.percent),
+                            enabled = overrideCfg.enabled,
+                            onSelect = { pct ->
+                                onUpdateByAgent(updatedOverrides(agId, overrideCfg.copy(percent = pct)))
+                            },
+                            modifier = Modifier.padding(start = 17.dp, bottom = 8.dp),
+                        )
                     }
                 }
             }
+        }
+    }
+}
+
+/** Dãy nấc ngưỡng 50, 60, 70, 75, 80, 85, 90, 95 %: ChoiceChip 40dp, số dùng chữ số đều cột. */
+@Composable
+private fun AutoCompactStopChips(
+    selectedPercent: Int,
+    enabled: Boolean,
+    onSelect: (Int) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    Row(
+        modifier = modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState()),
+        horizontalArrangement = Arrangement.spacedBy(4.dp),
+    ) {
+        AutoCompactStops.forEach { stopPct ->
+            ChoiceChip(
+                label = "$stopPct%",
+                selected = stopPct == selectedPercent,
+                onClick = { onSelect(stopPct) },
+                enabled = enabled,
+            )
         }
     }
 }
@@ -1467,9 +1755,9 @@ fun AutoCompactSettingsCard(
 fun CompactedContextDividerRow(item: TimelineItem.CompactedNotice) {
     val tokenNote = when {
         item.beforeTokens > 0L && item.afterTokens > 0L ->
-            " (${compactTokens(item.beforeTokens)} → ${compactTokens(item.afterTokens)})"
+            " · ${formatTokenCount(item.beforeTokens)} → ${formatTokenCount(item.afterTokens)}"
         item.beforeTokens > 0L ->
-            " (${compactTokens(item.beforeTokens)})"
+            " · ${formatTokenCount(item.beforeTokens)}"
         item.detail.isNotBlank() ->
             " · ${item.detail}"
         else -> ""
@@ -1477,28 +1765,18 @@ fun CompactedContextDividerRow(item: TimelineItem.CompactedNotice) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(vertical = 6.dp),
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(Modifier.weight(1f).height(1.dp).background(Hairline))
-        Row(
-            modifier = Modifier
-                .padding(horizontal = 10.dp)
-                .clip(CircleShape)
-                .background(PanelBg)
-                .border(1.dp, ClaudeAmber.copy(alpha = 0.35f), CircleShape)
-                .padding(horizontal = 11.dp, vertical = 4.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.SPARKLES, ClaudeAmber, size = 12.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Đã thu gọn ngữ cảnh$tokenNote",
-                color = TextSecondary,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
+        Text(
+            text = "Đã thu gọn ngữ cảnh$tokenNote",
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            maxLines = 1,
+            modifier = Modifier.padding(horizontal = 12.dp),
+            style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+        )
         Box(Modifier.weight(1f).height(1.dp).background(Hairline))
     }
 }

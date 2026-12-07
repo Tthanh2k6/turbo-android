@@ -1,9 +1,6 @@
 package vn.trungthanh.turboandroid
 
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -13,16 +10,14 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -31,15 +26,10 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -51,25 +41,23 @@ fun GitHubScreen(
     onOpenJob: (job: JobStatus, title: String) -> Unit,
 ) {
     val scope = rememberCoroutineScope()
-    var status by remember {
-        mutableStateOf(
-            GitHubStatus(
-                ghInstalled = true,
-                loggedIn = false,
-                user = "",
-                gitName = "",
-                gitEmail = "",
-            ),
-        )
-    }
-    var gitNameInput by rememberSaveable { mutableStateOf("") }
-    var gitEmailInput by rememberSaveable { mutableStateOf("") }
+    // null = chưa biết (đang kiểm tra lần đầu hoặc lần đầu lỗi): không vẽ trạng thái giả (GH-1)
+    var status by remember { mutableStateOf<GitHubStatus?>(null) }
+    // null = chưa sửa, hiện giá trị đang lưu; khác null = người dùng đã gõ, tải lại không ghi đè
+    var gitNameEdit by rememberSaveable { mutableStateOf<String?>(null) }
+    var gitEmailEdit by rememberSaveable { mutableStateOf<String?>(null) }
+    var emailFocused by remember { mutableStateOf(false) }
+    var emailTouched by rememberSaveable { mutableStateOf(false) }
     var loading by remember { mutableStateOf(false) }
     var savingGit by remember { mutableStateOf(false) }
     var busyAuth by remember { mutableStateOf(false) }
     var showConfirmLogout by rememberSaveable { mutableStateOf(false) }
     var errorNotice by remember { mutableStateOf<String?>(null) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
+    var savedNotice by remember { mutableStateOf<String?>(null) }
+    // Tăng mỗi lần đặt thông báo: hai thông báo trùng chữ vẫn chạy lại bộ đếm 4 giây
+    var statusNoticeSeq by remember { mutableIntStateOf(0) }
+    var savedNoticeSeq by remember { mutableIntStateOf(0) }
 
     fun loadGitHubStatus() {
         loading = true
@@ -81,8 +69,9 @@ fun GitHubScreen(
             loading = false
             res.onSuccess { gh ->
                 status = gh
-                gitNameInput = gh.gitName
-                gitEmailInput = gh.gitEmail
+                // Ô đã sửa trùng giá trị mới thì coi như chưa sửa
+                if (gitNameEdit == gh.gitName) gitNameEdit = null
+                if (gitEmailEdit == gh.gitEmail) gitEmailEdit = null
             }.onFailure { err ->
                 errorNotice = "Không tải được trạng thái GitHub: ${err.message}"
             }
@@ -104,7 +93,7 @@ fun GitHubScreen(
             }
             busyAuth = false
             res.onSuccess { job ->
-                onOpenJob(job, "Đăng nhập GitHub (gh auth login)")
+                onOpenJob(job, "Đăng nhập GitHub")
             }.onFailure { err ->
                 errorNotice = "Không khởi chạy được đăng nhập GitHub: ${err.message}"
             }
@@ -121,7 +110,8 @@ fun GitHubScreen(
             }
             busyAuth = false
             res.onSuccess {
-                statusNotice = "Đã đăng xuất tài khoản GitHub"
+                statusNotice = "Đã đăng xuất GitHub"
+                statusNoticeSeq++
                 loadGitHubStatus()
             }.onFailure { err ->
                 errorNotice = "Đăng xuất thất bại: ${err.message}"
@@ -129,11 +119,35 @@ fun GitHubScreen(
         }
     }
 
+    val gitNameInput = gitNameEdit ?: status?.gitName.orEmpty()
+    val gitEmailInput = gitEmailEdit ?: status?.gitEmail.orEmpty()
+    val emailValid = gitEmailInput.isBlank() || GIT_EMAIL_REGEX.matches(gitEmailInput.trim())
+    val identityChanged = status != null && (
+        gitNameInput.trim() != status?.gitName.orEmpty() ||
+            gitEmailInput.trim() != status?.gitEmail.orEmpty()
+        )
+    // Kiểm tra email khi rời ô (không báo lỗi trong lúc đang gõ)
+    val emailError = if (!emailValid && emailTouched && !emailFocused) "Email chưa đúng dạng, ví dụ ten@example.com" else null
+
+    // Thông báo thành công tự tắt sau 4 giây (GH-3)
+    LaunchedEffect(statusNoticeSeq) {
+        if (statusNotice != null) {
+            delay(4000)
+            statusNotice = null
+        }
+    }
+    LaunchedEffect(savedNoticeSeq) {
+        if (savedNotice != null) {
+            delay(4000)
+            savedNotice = null
+        }
+    }
+
     fun saveGitIdentity() {
-        if (savingGit) return
+        if (savingGit || !emailValid) return
         savingGit = true
         errorNotice = null
-        statusNotice = null
+        savedNotice = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.updateGitHubConfig(
@@ -145,10 +159,15 @@ fun GitHubScreen(
             }
             savingGit = false
             res.onSuccess {
-                statusNotice = "Đã lưu cấu hình git config --global (user.name & user.email)"
+                savedNotice = "Đã lưu định danh Git"
+                savedNoticeSeq++
+                gitNameEdit = null
+                gitEmailEdit = null
+                emailTouched = false
+                status = status?.copy(gitName = gitNameInput.trim(), gitEmail = gitEmailInput.trim())
                 loadGitHubStatus()
             }.onFailure { err ->
-                errorNotice = "Không lưu được cấu hình Git: ${err.message}"
+                errorNotice = "Không lưu được định danh Git: ${err.message}"
             }
         }
     }
@@ -159,353 +178,156 @@ fun GitHubScreen(
             .background(ObsidianBg),
     ) {
         // Top Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp)
-                .background(PanelBg)
-                .padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconTile(Ic.GIT_BRANCH, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "GitHub & Định danh Git",
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "Xác thực GitHub CLI (gh auth) và git config --global cho user thanh",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable(enabled = !loading) { loadGitHubStatus() }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        ScreenTopBar(
+            title = "GitHub",
+            actions = {
                 if (loading) {
-                    SpinningRing(color = ClaudeAmber, size = 14.dp)
+                    Box(Modifier.size(40.dp), contentAlignment = Alignment.Center) {
+                        SpinningRing(color = TextMuted, size = 16.dp, stroke = 1.8.dp)
+                    }
                 } else {
-                    LineIcon(Ic.REFRESH, TextPrimary, size = 15.dp)
+                    AppIconButton(Ic.REFRESH, onClick = { loadGitHubStatus() }, contentDescription = "Kiểm tra lại trạng thái GitHub")
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Làm mới",
-                    color = TextPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-        }
+            },
+        )
         HDivider()
 
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 24.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
+                .padding(horizontal = 24.dp, vertical = 16.dp),
         ) {
-            if (errorNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 680.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = DangerRed.copy(alpha = 0.12f),
-                            borderColor = DangerRed.copy(alpha = 0.45f),
-                        )
-                        .padding(14.dp),
-                ) {
-                    Text(text = errorNotice.orEmpty(), color = DangerRed, fontSize = 13.sp)
-                }
-            }
-
-            if (statusNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 680.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = StatusGreen.copy(alpha = 0.12f),
-                            borderColor = StatusGreen.copy(alpha = 0.4f),
-                        )
-                        .padding(14.dp),
-                ) {
-                    Text(text = statusNotice.orEmpty(), color = StatusGreen, fontSize = 13.sp)
-                }
-            }
-
-            // Card 1: Trạng thái xác thực GitHub CLI
             Column(
                 modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .fillMaxWidth()
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth(),
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "TÀI KHOẢN GITHUB CLI (GH)",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.6.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    val (badgeColor, badgeLabel) = when {
-                        !status.ghInstalled -> DangerRed to "Chưa cài gh CLI"
-                        status.loggedIn -> StatusGreen to "Đã đăng nhập"
-                        else -> StatusAmber to "Chưa đăng nhập"
-                    }
-                    Row(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(badgeColor.copy(alpha = 0.14f))
-                            .border(1.dp, badgeColor.copy(alpha = 0.35f), CircleShape)
-                            .padding(horizontal = 10.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusDot(badgeColor, size = 7.dp)
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = badgeLabel,
-                            color = badgeColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(14.dp))
-
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(radius = 12.dp, bg = CodeSurface)
-                        .padding(14.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    IconTile(
-                        d = Ic.USER,
-                        color = if (status.loggedIn) StatusGreen else ClaudeAmber,
-                        boxSize = 40.dp,
-                        radius = 11.dp,
-                        iconSize = 19.dp,
-                    )
-                    Spacer(Modifier.width(12.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = when {
-                                status.loggedIn && status.user.isNotEmpty() -> "@${status.user}"
-                                status.loggedIn -> "Đã xác thực trên github.com"
-                                !status.ghInstalled -> "Không tìm thấy gói gh trong Debian chroot"
-                                else -> "Chưa kết nối tài khoản GitHub"
-                            },
-                            color = TextPrimary,
-                            fontSize = 15.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = if (status.loggedIn) {
-                                "Giao thức HTTPS · Sẵn sàng push/pull và tạo PR từ các Agent"
-                            } else {
-                                "Đăng nhập bằng mã thiết bị (device code) qua gh auth login --web"
-                            },
-                            color = TextMuted,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-
-                Spacer(Modifier.height(16.dp))
-
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    Row(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(44.dp)
-                            .clip(RoundedCornerShape(11.dp))
-                            .background(ClaudeAmber)
-                            .clickable(enabled = !busyAuth && status.ghInstalled) { startLoginJob() },
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.Center,
-                    ) {
-                        if (busyAuth) {
-                            SpinningRing(color = Color(0xFF0B0C0E), size = 16.dp)
-                        } else {
-                            LineIcon(Ic.KEY, Color(0xFF0B0C0E), size = 16.dp, stroke = 2.1.dp)
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Text(
-                            text = if (status.loggedIn) "Đăng nhập lại" else "Đăng nhập GitHub",
-                            color = Color(0xFF0B0C0E),
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-
-                    if (status.loggedIn) {
-                        Row(
-                            modifier = Modifier
-                                .height(44.dp)
-                                .surfaceCard(
-                                    radius = 11.dp,
-                                    bg = DangerRed.copy(alpha = 0.12f),
-                                    borderColor = DangerRed.copy(alpha = 0.45f),
-                                )
-                                .clickable(enabled = !busyAuth) { showConfirmLogout = true }
-                                .padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineIcon(Ic.CLOSE, DangerRed, size = 15.dp, stroke = 2.1.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Đăng xuất",
-                                color = DangerRed,
-                                fontSize = 13.5.sp,
-                                fontWeight = FontWeight.Bold,
+                if (errorNotice != null) {
+                    // Lỗi kèm bước tiếp theo: thử lại hoặc đóng (GH-2)
+                    InlineNotice(
+                        text = errorNotice.orEmpty(),
+                        kind = NoticeKind.Error,
+                        onDismiss = { errorNotice = null },
+                        action = {
+                            AppButton(
+                                label = "Thử lại",
+                                onClick = { loadGitHubStatus() },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                                enabled = !loading,
                             )
+                        },
+                    )
+                    Spacer(Modifier.height(16.dp))
+                }
+
+                // Nhóm 1: Trạng thái xác thực GitHub CLI
+                SectionHeader("Tài khoản GitHub")
+                val gh = status
+                val loggedIn = gh?.loggedIn == true
+                SettingRow(
+                    title = if (loggedIn) gh?.user.orEmpty().ifEmpty { "github.com" } else "Tài khoản",
+                    hint = when {
+                        gh == null && loading -> "Đang kiểm tra…"
+                        gh == null -> "Chưa kiểm tra được trạng thái đăng nhập."
+                        !gh.ghInstalled -> "Chưa tìm thấy GitHub CLI (gh) trong Debian."
+                        gh.loggedIn -> "Agent có thể push, pull và tạo PR."
+                        else -> "Đăng nhập bằng mã thiết bị trên trình duyệt."
+                    },
+                ) {
+                    if (gh == null) {
+                        if (loading) SpinningRing(color = TextMuted, size = 16.dp, stroke = 1.8.dp)
+                    } else {
+                        val (badgeColor, badgeLabel) = when {
+                            !gh.ghInstalled -> DangerRed to "Chưa cài gh"
+                            gh.loggedIn -> StatusGreen to "Đã đăng nhập"
+                            else -> StatusAmber to "Chưa đăng nhập"
                         }
+                        Badge(badgeLabel, color = badgeColor)
                     }
                 }
-            }
-
-            // Card 2: Cấu hình Git Global (gitName, gitEmail)
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 680.dp)
-                    .fillMaxWidth()
-                    .surfaceCard(radius = CardRadius, bg = CardSurface)
-                    .padding(18.dp),
-            ) {
-                Text(
-                    text = "ĐỊNH DANH GIT TOÀN CỤC (GIT CONFIG --GLOBAL)",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.6.sp,
-                )
-                Spacer(Modifier.height(12.dp))
-
-                Text(
-                    text = "Tên tác giả commit (user.name)",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.CenterStart,
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (gitNameInput.isEmpty()) {
-                        Text(
-                            text = "vd: Trung Thanh",
-                            color = TextMuted,
-                            fontSize = 13.5.sp,
+                    // Đã đăng nhập thì nút chính của trang nhường cho "Lưu" ở nhóm dưới
+                    AppButton(
+                        label = if (loggedIn) "Đăng nhập lại" else "Đăng nhập GitHub",
+                        onClick = { startLoginJob() },
+                        kind = if (loggedIn || gh == null) ButtonKind.Tonal else ButtonKind.Primary,
+                        icon = Ic.KEY,
+                        // Chưa biết trạng thái thì chưa cho bấm
+                        enabled = gh?.ghInstalled == true,
+                        loading = busyAuth,
+                    )
+                    if (loggedIn) {
+                        AppButton(
+                            label = "Đăng xuất",
+                            onClick = { showConfirmLogout = true },
+                            kind = ButtonKind.Danger,
+                            enabled = !busyAuth,
                         )
                     }
-                    BasicTextField(
-                        value = gitNameInput,
-                        onValueChange = { gitNameInput = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
                 }
 
-                Spacer(Modifier.height(12.dp))
-
-                Text(
-                    text = "Địa chỉ email commit (user.email)",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Spacer(Modifier.height(6.dp))
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (gitEmailInput.isEmpty()) {
-                        Text(
-                            text = "vd: thanh@example.com",
-                            color = TextMuted,
-                            fontSize = 13.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    BasicTextField(
-                        value = gitEmailInput,
-                        onValueChange = { gitEmailInput = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
+                if (statusNotice != null) {
+                    Spacer(Modifier.height(8.dp))
+                    InlineNotice(text = statusNotice.orEmpty(), kind = NoticeKind.Success)
                 }
 
+                Spacer(Modifier.height(24.dp))
+                HDivider()
                 Spacer(Modifier.height(16.dp))
 
+                // Nhóm 2: Cấu hình Git Global (gitName, gitEmail)
+                SectionHeader("Định danh Git")
+                SettingRow(title = "Tên tác giả") {
+                    AppTextField(
+                        value = gitNameInput,
+                        onValueChange = { gitNameEdit = it },
+                        modifier = Modifier.width(300.dp),
+                        placeholder = "vd: Trung Thanh",
+                        enabled = status != null,
+                    )
+                }
+                SettingRow(title = "Email") {
+                    AppTextField(
+                        value = gitEmailInput,
+                        onValueChange = { gitEmailEdit = it },
+                        modifier = Modifier
+                            .width(300.dp)
+                            .onFocusChanged { state ->
+                                if (emailFocused && !state.hasFocus) emailTouched = true
+                                emailFocused = state.hasFocus
+                            },
+                        placeholder = "vd: thanh@example.com",
+                        enabled = status != null,
+                        error = emailError,
+                    )
+                }
+                Spacer(Modifier.height(8.dp))
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(ClaudeAmber)
-                        .clickable(enabled = !savingGit) { saveGitIdentity() },
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.End),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
                 ) {
-                    if (savingGit) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 16.dp)
-                    } else {
-                        LineIcon(Ic.CHECK, Color(0xFF0B0C0E), size = 16.dp, stroke = 2.2.dp)
+                    if (savedNotice != null) {
+                        // Báo đã lưu ngay cạnh nút Lưu, tự tắt sau 4 giây
+                        InlineNotice(
+                            text = savedNotice.orEmpty(),
+                            kind = NoticeKind.Success,
+                            modifier = Modifier.weight(1f),
+                        )
                     }
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = if (savingGit) "Đang lưu…" else "Lưu cấu hình Git",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
+                    AppButton(
+                        label = if (savingGit) "Đang lưu…" else "Lưu",
+                        onClick = { saveGitIdentity() },
+                        kind = if (loggedIn) ButtonKind.Primary else ButtonKind.Tonal,
+                        // Chỉ lưu khi có thay đổi và email hợp lệ (GH-3)
+                        enabled = identityChanged && emailValid,
+                        loading = savingGit,
                     )
                 }
             }
@@ -515,7 +337,7 @@ fun GitHubScreen(
     if (showConfirmLogout) {
         ConfirmActionDialog(
             title = "Đăng xuất khỏi GitHub?",
-            message = "Lệnh gh auth logout sẽ xóa phiên đăng nhập GitHub hiện tại của user thanh.",
+            message = "Phiên đăng nhập GitHub trên máy này sẽ bị xoá.",
             confirmLabel = "Đăng xuất",
             isDanger = true,
             onConfirm = { performLogout() },
@@ -523,3 +345,6 @@ fun GitHubScreen(
         )
     }
 }
+
+/** Kiểm tra dạng email đơn giản cho user.email của git: có @ và tên miền có dấu chấm. */
+private val GIT_EMAIL_REGEX = Regex("^[^\\s@]+@[^\\s@]+\\.[^\\s@]+$")

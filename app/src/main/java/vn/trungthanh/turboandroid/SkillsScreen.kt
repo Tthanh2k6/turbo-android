@@ -1,8 +1,6 @@
 package vn.trungthanh.turboandroid
 
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,18 +10,20 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -31,16 +31,16 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -53,19 +53,32 @@ fun SkillsScreen(
 ) {
     val scope = rememberCoroutineScope()
     var skills by remember { mutableStateOf<List<SkillItem>>(emptyList()) }
-    var loading by remember { mutableStateOf(false) }
+    // Đã tải xong ít nhất một lần (thành công): phân biệt "chưa có dữ liệu" với "rỗng thật".
+    var loaded by remember { mutableStateOf(false) }
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
     var installing by remember { mutableStateOf(false) }
     var filterQuery by rememberSaveable { mutableStateOf("") }
     var filterAgent by rememberSaveable { mutableStateOf("all") }
 
     var showInstallDialog by rememberSaveable { mutableStateOf(false) }
-    var confirmDeleteSkill by remember { mutableStateOf<SkillItem?>(null) }
-    var errorNotice by remember { mutableStateOf<String?>(null) }
+    var installError by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmDeletePath by rememberSaveable { mutableStateOf<String?>(null) }
     var statusNotice by remember { mutableStateOf<String?>(null) }
+
+    // Lỗi của từng hàng (bật/tắt, xoá): hiện ngay dưới hàng đó, có "Thử lại".
+    val rowErrors = remember { mutableStateMapOf<String, String>() }
+    val rowRetries = remember { mutableStateMapOf<String, () -> Unit>() }
+
+    LaunchedEffect(statusNotice) {
+        val n = statusNotice ?: return@LaunchedEffect
+        delay(4000)
+        if (statusNotice == n) statusNotice = null
+    }
 
     fun loadSkills() {
         loading = true
-        errorNotice = null
+        loadError = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.fetchSkills(daemonUrl, daemonToken)
@@ -73,8 +86,9 @@ fun SkillsScreen(
             loading = false
             res.onSuccess { list ->
                 skills = list
+                loaded = true
             }.onFailure { err ->
-                errorNotice = "Không tải được danh sách Skill: ${err.message}"
+                loadError = "Không tải được danh sách skill: ${err.message ?: "lỗi kết nối"}"
             }
         }
     }
@@ -83,7 +97,14 @@ fun SkillsScreen(
         loadSkills()
     }
 
+    fun clearRowError(path: String) {
+        rowErrors.remove(path)
+        rowRetries.remove(path)
+    }
+
     fun toggleSkillEnabled(skill: SkillItem, newEnabled: Boolean) {
+        val previous = skill.enabled
+        clearRowError(skill.path)
         skills = skills.map {
             if (it.path == skill.path) it.copy(enabled = newEnabled) else it
         }
@@ -94,8 +115,15 @@ fun SkillsScreen(
             res.onSuccess {
                 loadSkills()
             }.onFailure { err ->
-                errorNotice = "Không đổi được trạng thái ${skill.name}: ${err.message}"
-                loadSkills()
+                // Công tắc quay lại vị trí cũ; lỗi hiện ngay dưới hàng.
+                skills = skills.map {
+                    if (it.path == skill.path) it.copy(enabled = previous) else it
+                }
+                rowErrors[skill.path] =
+                    "Không ${if (newEnabled) "bật" else "tắt"} được (${err.message ?: "lỗi kết nối"}). Đã trả lại trạng thái cũ."
+                rowRetries[skill.path] = {
+                    skills.firstOrNull { it.path == skill.path }?.let { toggleSkillEnabled(it, newEnabled) }
+                }
             }
         }
     }
@@ -104,33 +132,42 @@ fun SkillsScreen(
         val clean = gitUrl.trim()
         if (clean.isEmpty() || installing) return
         installing = true
-        errorNotice = null
+        installError = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.installSkill(daemonUrl, daemonToken, clean)
             }
             installing = false
             res.onSuccess { job ->
+                showInstallDialog = false
                 onOpenJob(job, "Cài đặt Skill từ Git")
             }.onFailure { err ->
-                errorNotice = "Không thể cài Skill từ URL: ${err.message}"
+                // Hộp vẫn mở, giữ URL đã nhập; lỗi hiện trong hộp.
+                installError = "Không cài được: ${err.message ?: "lỗi kết nối"}"
             }
         }
     }
 
     fun deleteSkillConfirmed(skill: SkillItem) {
-        confirmDeleteSkill = null
+        confirmDeletePath = null
+        clearRowError(skill.path)
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.deleteSkill(daemonUrl, daemonToken, skill.path)
             }
             res.onSuccess {
-                statusNotice = "Đã xoá Skill: ${skill.name}"
+                statusNotice = "Đã xoá skill ${skill.name}"
                 loadSkills()
             }.onFailure { err ->
-                errorNotice = "Xoá Skill thất bại: ${err.message}"
+                rowErrors[skill.path] = "Không xoá được: ${err.message ?: "lỗi kết nối"}"
+                rowRetries[skill.path] = { deleteSkillConfirmed(skill) }
             }
         }
+    }
+
+    fun openInstallDialog() {
+        installError = null
+        showInstallDialog = true
     }
 
     val filteredSkills = remember(skills, filterQuery, filterAgent) {
@@ -150,79 +187,28 @@ fun SkillsScreen(
             .fillMaxSize()
             .background(ObsidianBg),
     ) {
-        // Top Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp)
-                .background(PanelBg)
-                .padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            IconTile(Ic.SPARKLES, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Thư viện Skill (${skills.size})",
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                Text(
-                    text = "~/.claude/skills · ~/.codex/skills · ~/.gemini/antigravity-cli · ~/.turbo-android/skills",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 10.dp, bg = CardSurface)
-                    .clickable(enabled = !loading) { loadSkills() }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        ScreenTopBar(
+            title = "Skill",
+            modifier = Modifier.padding(horizontal = 12.dp),
+            subtitle = if (skills.isNotEmpty()) "${skills.size} skill đã cài" else "",
+            actions = {
                 if (loading) {
-                    SpinningRing(color = ClaudeAmber, size = 14.dp)
+                    Box(Modifier.size(44.dp), contentAlignment = Alignment.Center) {
+                        SpinningRing(color = TextSecondary, size = 16.dp)
+                    }
                 } else {
-                    LineIcon(Ic.REFRESH, TextPrimary, size = 15.dp)
+                    AppIconButton(Ic.REFRESH, onClick = { loadSkills() }, contentDescription = "Tải lại danh sách skill")
                 }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Làm mới",
-                    color = TextPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                Spacer(Modifier.width(8.dp))
+                AppButton(
+                    label = "Cài từ Git",
+                    onClick = { openInstallDialog() },
+                    kind = ButtonKind.Primary,
+                    icon = Ic.PLUS,
+                    loading = installing,
                 )
-            }
-
-            Spacer(Modifier.width(8.dp))
-
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ClaudeAmber)
-                    .clickable(enabled = !installing) { showInstallDialog = true }
-                    .padding(horizontal = 13.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 15.dp, stroke = 2.2.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Cài từ Git URL",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
+            },
+        )
         HDivider()
 
         Column(
@@ -230,275 +216,287 @@ fun SkillsScreen(
                 .fillMaxSize()
                 .verticalScroll(rememberScrollState())
                 .padding(horizontal = 24.dp, vertical = 20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
-            // Search & Filter bar
-            Row(
+            Column(
                 modifier = Modifier
-                    .widthIn(max = 820.dp)
+                    .widthIn(max = 760.dp)
                     .fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
             ) {
+                // Ô tìm và bộ lọc theo agent
+                AppTextField(
+                    value = filterQuery,
+                    onValueChange = { filterQuery = it },
+                    modifier = Modifier.fillMaxWidth(),
+                    placeholder = "Tìm theo tên, mô tả hoặc đường dẫn",
+                    icon = Ic.SEARCH,
+                )
+                Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    LineIcon(Ic.SEARCH, TextMuted, size = 15.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Box(Modifier.weight(1f)) {
-                        if (filterQuery.isEmpty()) {
-                            Text(
-                                text = "Lọc theo tên, mô tả hoặc đường dẫn SKILL.md…",
-                                color = TextMuted,
-                                fontSize = 13.sp,
-                            )
-                        }
-                        BasicTextField(
-                            value = filterQuery,
-                            onValueChange = { filterQuery = it },
-                            singleLine = true,
-                            textStyle = TextStyle(color = TextPrimary, fontSize = 13.sp),
-                            cursorBrush = SolidColor(ClaudeAmber),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
-                }
-
-                Row(
-                    modifier = Modifier.horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val filters = listOf("all" to "Tất cả", "claude" to "Claude", "codex" to "Codex", "agy" to "Antigravity", "turbo" to "Turbo")
+                    val filters = listOf(
+                        "all" to "Tất cả",
+                        "claude" to "Claude",
+                        "codex" to "Codex",
+                        "agy" to "Antigravity",
+                        "turbo" to "Turbo Android",
+                    )
                     filters.forEach { (id, label) ->
-                        val active = filterAgent == id
-                        Box(
-                            modifier = Modifier
-                                .height(40.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface)
-                                .border(
-                                    1.dp,
-                                    if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                                    RoundedCornerShape(10.dp),
-                                )
-                                .clickable { filterAgent = id }
-                                .padding(horizontal = 12.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = label,
-                                color = if (active) ClaudeAmber else TextSecondary,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
+                        val count = if (id == "all") {
+                            skills.size
+                        } else {
+                            skills.count { it.agent.equals(id, ignoreCase = true) }
                         }
+                        ChoiceChip(
+                            label = if (loaded) "$label ($count)" else label,
+                            selected = filterAgent == id,
+                            onClick = { filterAgent = id },
+                        )
                     }
                 }
-            }
 
-            if (errorNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 820.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = DangerRed.copy(alpha = 0.12f),
-                            borderColor = DangerRed.copy(alpha = 0.45f),
+                val err = loadError
+                val status = statusNotice
+                if (err != null && skills.isNotEmpty()) {
+                    // Còn danh sách cũ: giữ nguyên, báo lỗi phía trên.
+                    Spacer(Modifier.height(12.dp))
+                    InlineNotice(
+                        text = err,
+                        kind = NoticeKind.Error,
+                        onDismiss = { loadError = null },
+                        action = {
+                            AppButton(label = "Thử lại", onClick = { loadSkills() }, kind = ButtonKind.Ghost, compact = true)
+                        },
+                    )
+                }
+                if (status != null) {
+                    Spacer(Modifier.height(12.dp))
+                    InlineNotice(text = status, kind = NoticeKind.Success)
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                when {
+                    err != null && skills.isEmpty() -> EmptyState(
+                        title = "Không tải được danh sách skill",
+                        hint = err.removePrefix("Không tải được danh sách skill: "),
+                        icon = Ic.INFO,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        action = {
+                            AppButton(label = "Thử lại", onClick = { loadSkills() }, kind = ButtonKind.Tonal, icon = Ic.REFRESH)
+                        },
+                    )
+
+                    !loaded -> Unit
+
+                    skills.isEmpty() -> EmptyState(
+                        title = "Cài skill đầu tiên từ Git",
+                        hint = "Skill được clone vào ~/.claude/skills.",
+                        icon = Ic.SPARKLES,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                        action = {
+                            AppButton(
+                                label = "Cài từ Git",
+                                onClick = { openInstallDialog() },
+                                kind = ButtonKind.Tonal,
+                                icon = Ic.PLUS,
+                            )
+                        },
+                    )
+
+                    filteredSkills.isEmpty() -> EmptyState(
+                        title = "Không có skill khớp bộ lọc",
+                        icon = Ic.SEARCH,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(vertical = 32.dp),
+                    )
+
+                    else -> filteredSkills.forEachIndexed { index, skill ->
+                        if (index > 0) HDivider()
+                        SkillRow(
+                            skill = skill,
+                            rowError = rowErrors[skill.path],
+                            onRetryRowError = rowRetries[skill.path],
+                            onDismissRowError = { clearRowError(skill.path) },
+                            onToggleEnabled = { enabled -> toggleSkillEnabled(skill, enabled) },
+                            onDelete = { confirmDeletePath = skill.path },
                         )
-                        .padding(14.dp),
-                ) {
-                    Text(text = errorNotice.orEmpty(), color = DangerRed, fontSize = 13.sp)
-                }
-            }
-
-            if (statusNotice != null) {
-                Box(
-                    modifier = Modifier
-                        .widthIn(max = 820.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 12.dp,
-                            bg = StatusGreen.copy(alpha = 0.12f),
-                            borderColor = StatusGreen.copy(alpha = 0.4f),
-                        )
-                        .padding(14.dp),
-                ) {
-                    Text(text = statusNotice.orEmpty(), color = StatusGreen, fontSize = 13.sp)
-                }
-            }
-
-            if (!loading && filteredSkills.isEmpty()) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 820.dp)
-                        .fillMaxWidth()
-                        .surfaceCard(radius = CardRadius, bg = CardSurface)
-                        .padding(24.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    IconTile(Ic.SPARKLES, ClaudeAmber, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-                    Spacer(Modifier.height(10.dp))
-                    Text(
-                        text = if (skills.isEmpty()) "Chưa có Skill nào được cài đặt" else "Không tìm thấy Skill khớp bộ lọc",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Nhấn \"Cài từ Git URL\" để clone bộ kỹ năng mới vào ~/.claude/skills.",
-                        color = TextMuted,
-                        fontSize = 12.5.sp,
-                    )
-                }
-            } else {
-                filteredSkills.forEach { skill ->
-                    SkillCard(
-                        skill = skill,
-                        onToggleEnabled = { enabled -> toggleSkillEnabled(skill, enabled) },
-                        onDelete = { confirmDeleteSkill = skill },
-                    )
+                    }
                 }
             }
         }
     }
 
     if (showInstallDialog) {
-        TextPromptDialog(
-            title = "Cài đặt Skill từ Git URL",
-            subtitle = "Sẽ chạy git clone với quyền user thanh vào ~/.claude/skills/<repo>",
-            initialValue = "",
-            placeholder = "https://github.com/user/skill-repo.git",
-            confirmLabel = "Cài đặt",
-            monospace = true,
-            onConfirm = { url ->
-                showInstallDialog = false
-                installFromGitUrl(url)
+        InstallSkillDialog(
+            installing = installing,
+            error = installError,
+            onInstall = { url -> installFromGitUrl(url) },
+            onDismiss = {
+                if (!installing) {
+                    showInstallDialog = false
+                    installError = null
+                }
             },
-            onDismiss = { showInstallDialog = false },
         )
     }
 
-    if (confirmDeleteSkill != null) {
-        val target = confirmDeleteSkill!!
+    val deleting = confirmDeletePath?.let { p -> skills.firstOrNull { it.path == p } }
+    if (deleting != null) {
         ConfirmActionDialog(
-            title = "Xoá Skill \"${target.name}\"?",
-            message = "Thư mục \"${target.path}\" sẽ bị xoá vĩnh viễn khỏi thiết bị.",
-            confirmLabel = "Xoá Skill",
+            title = "Xoá skill \"${deleting.name}\"?",
+            message = "Thư mục \"${deleting.path}\" sẽ bị xoá vĩnh viễn khỏi thiết bị.",
+            confirmLabel = "Xoá skill",
             isDanger = true,
-            onConfirm = { deleteSkillConfirmed(target) },
-            onDismiss = { confirmDeleteSkill = null },
+            onConfirm = { deleteSkillConfirmed(deleting) },
+            onDismiss = { confirmDeletePath = null },
         )
     }
 }
 
+/** Hộp cài skill: giữ mở khi đang cài, lỗi hiện trong hộp, URL không mất khi lỗi. */
 @Composable
-private fun SkillCard(
+private fun InstallSkillDialog(
+    installing: Boolean,
+    error: String?,
+    onInstall: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var url by rememberSaveable { mutableStateOf("") }
+    val canInstall = url.trim().isNotEmpty() && !installing
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        delay(80L)
+        runCatching { focusRequester.requestFocus() }
+    }
+    AppDialog(
+        title = "Cài skill từ Git",
+        subtitle = "Chạy git clone vào ~/.claude/skills/<repo>.",
+        onDismiss = onDismiss,
+        maxWidth = 520.dp,
+        dismissOnOutside = false,
+        actions = {
+            AppButton("Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost, enabled = !installing)
+            AppButton(
+                label = "Cài đặt",
+                onClick = { if (canInstall) onInstall(url.trim()) },
+                kind = ButtonKind.Primary,
+                enabled = url.trim().isNotEmpty(),
+                loading = installing,
+            )
+        },
+    ) {
+        AppTextField(
+            value = url,
+            onValueChange = { url = it },
+            modifier = Modifier
+                .fillMaxWidth()
+                .focusRequester(focusRequester),
+            label = "URL Git",
+            placeholder = "https://github.com/user/skill-repo.git",
+            mono = true,
+            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Go),
+            keyboardActions = KeyboardActions(onGo = { if (canInstall) onInstall(url.trim()) }),
+        )
+        if (error != null) {
+            Spacer(Modifier.height(12.dp))
+            InlineNotice(text = error, kind = NoticeKind.Error)
+        }
+    }
+}
+
+/** Một skill: hàng phẳng, các hàng ngăn nhau bằng đường kẻ. */
+@Composable
+private fun SkillRow(
     skill: SkillItem,
+    rowError: String?,
+    onRetryRowError: (() -> Unit)?,
+    onDismissRowError: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onDelete: () -> Unit,
 ) {
     Column(
         modifier = Modifier
-            .widthIn(max = 820.dp)
             .fillMaxWidth()
-            .surfaceCard(radius = CardRadius, bg = CardSurface)
-            .padding(16.dp),
+            .padding(vertical = 12.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            IconTile(
-                d = Ic.SPARKLES,
-                color = if (skill.enabled) ClaudeAmber else TextMuted,
-                boxSize = 36.dp,
-                radius = 10.dp,
-                iconSize = 17.dp,
-            )
-            Spacer(Modifier.width(12.dp))
             Column(Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = skill.name,
                         color = if (skill.enabled) TextPrimary else TextMuted,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
+                        fontSize = TextSize.body,
+                        lineHeight = 20.sp,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(10.dp))
                     AgentTagChip(agentId = skill.agent, selected = skill.enabled)
-                    if (!skill.enabled) {
-                        Spacer(Modifier.width(6.dp))
-                        Text(
-                            text = "(.disabled)",
-                            color = TextMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
                 }
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = skill.path,
                     color = TextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontSize = TextSize.caption,
+                    lineHeight = 17.sp,
+                    fontFamily = MonoFont,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
             }
-            Spacer(Modifier.width(10.dp))
+            Spacer(Modifier.width(12.dp))
             if (skill.readOnly) {
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(CodeSurface)
-                        .border(1.dp, Hairline, RoundedCornerShape(6.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = "Chỉ đọc",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Medium,
-                    )
-                }
+                Badge("Chỉ đọc")
             } else {
+                // Nút xoá 44dp, cách công tắc 16dp để khỏi chạm nhầm.
+                AppIconButton(
+                    Ic.TRASH,
+                    onClick = onDelete,
+                    iconSize = 18.dp,
+                    contentDescription = "Xoá skill ${skill.name}",
+                )
+                Spacer(Modifier.width(16.dp))
                 AppSwitch(
                     checked = skill.enabled,
                     onCheckedChange = onToggleEnabled,
                 )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .size(34.dp)
-                        .surfaceCard(
-                            radius = 9.dp,
-                            bg = DangerRed.copy(alpha = 0.12f),
-                            borderColor = DangerRed.copy(alpha = 0.35f),
-                        )
-                        .clickable(onClick = onDelete),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.TRASH, DangerRed, size = 15.dp)
-                }
             }
         }
 
-        if (skill.description.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = skill.description,
-                color = TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
+        if (rowError != null) {
+            Spacer(Modifier.height(8.dp))
+            InlineNotice(
+                text = rowError,
+                kind = NoticeKind.Error,
+                onDismiss = onDismissRowError,
+                action = if (onRetryRowError != null) {
+                    {
+                        AppButton(label = "Thử lại", onClick = onRetryRowError, kind = ButtonKind.Ghost, compact = true)
+                    }
+                } else {
+                    null
+                },
             )
+        }
+
+        if (skill.description.isNotEmpty()) {
+            Spacer(Modifier.height(6.dp))
+            ExpandableText(text = skill.description, stateKey = skill.path)
         }
     }
 }
+

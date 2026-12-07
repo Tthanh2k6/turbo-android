@@ -24,24 +24,36 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.LocalTextStyle
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.ReadOnlyComposable
+import androidx.compose.runtime.staticCompositionLocalOf
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
@@ -51,8 +63,7 @@ data class AccentSwatch(
     val color: Color,
 )
 
-val AccentSwatches = listOf(
-    AccentSwatch("theme", "Theo theme", Color(0xFF9CA3AF)),
+private val FixedAccentSwatches = listOf(
     AccentSwatch("amber", "Đồng Claude", Color(0xFFE57C48)),
     AccentSwatch("emerald", "Lục bảo Codex", Color(0xFF34D399)),
     AccentSwatch("blue", "Lam Antigravity", Color(0xFF60A5FA)),
@@ -61,14 +72,28 @@ val AccentSwatches = listOf(
     AccentSwatch("cyan", "Xanh ngọc", Color(0xFF06B6D4)),
 )
 
-fun accentColorFor(accentId: String): Color {
-    return AccentSwatches.firstOrNull { it.id == accentId }?.color ?: Color(0xFFE57C48)
+/** Mẫu "Theo theme" vẽ đúng màu nhấn của bộ màu đang dùng (không phải một màu xám cố định). */
+val AccentSwatches: List<AccentSwatch>
+    get() = listOf(AccentSwatch("theme", "Theo theme", currentFamilyAccent())) + FixedAccentSwatches
+
+private fun currentFamilyAccent(): Color {
+    val family = themeFamilyFor(AppThemeState.settings.paletteId) ?: return Color(0xFFE57C48)
+    return if (AppThemeState.palette.isDark) family.dark.accent else family.light.accent
 }
+
+fun accentColorFor(accentId: String): Color {
+    if (accentId == "theme") return currentFamilyAccent()
+    return FixedAccentSwatches.firstOrNull { it.id == accentId }?.color ?: Color(0xFFE57C48)
+}
+
+/** Chữ nhỏ nhất là 12sp; cỡ chữ dưới 100% sẽ kéo chữ xuống dưới mức đó nên không cho phép. */
+private const val MIN_FONT_SCALE_PERCENT = 100
+private const val MAX_FONT_SCALE_PERCENT = 130
 
 data class AppThemeSettings(
     val themeMode: String = "dark", // "dark" | "light" | "system"
     val accentId: String = "amber",
-    val fontScalePercent: Int = 100, // 90..130
+    val fontScalePercent: Int = 100, // 100..130 (giá trị cũ 90/95 được nâng lên 100)
     val compactDensity: Boolean = false,
     val paletteId: String = "turbo", // "turbo" or a ThemeFamilies id
 )
@@ -88,7 +113,29 @@ data class AppPalette(
     val statusGreen: Color,
     val statusAmber: Color,
     val dangerRed: Color,
+    /** Màu nhấn dùng làm chữ (link, nhãn): đạt 4.5:1 trên mọi bề mặt. Do `ensureReadable` điền. */
+    val accentText: Color = Color.Unspecified,
+    /** Màu tô cú pháp theo bộ màu, đạt 4.5:1 trên CodeSurface và các bề mặt khác. Do `ensureReadable` điền. */
+    val syntax: SyntaxColors = SyntaxColors.Unset,
 )
+
+/** Màu tô cú pháp cho trình sửa mã và khối mã trong chat. Đọc qua `syntaxColors()` (DesignSystem.kt). */
+data class SyntaxColors(
+    val plain: Color,
+    val keyword: Color,
+    val string: Color,
+    val number: Color,
+    val comment: Color,
+    /** Thẻ, tiêu đề, kiểu dữ liệu. */
+    val tag: Color,
+) {
+    companion object {
+        val Unset = SyntaxColors(
+            Color.Unspecified, Color.Unspecified, Color.Unspecified,
+            Color.Unspecified, Color.Unspecified, Color.Unspecified,
+        )
+    }
+}
 
 fun buildPalette(isDark: Boolean, accent: Color): AppPalette {
     return if (isDark) {
@@ -175,9 +222,83 @@ fun themeFamilyFor(id: String): ThemeFamily? = ThemeFamilies.firstOrNull { it.id
 /** Palette for the chosen family ("turbo" = original Obsidian/Daylight); accentId "theme" keeps the family's own accent. */
 fun resolvePalette(paletteId: String, isDark: Boolean, accentId: String): AppPalette {
     val family = themeFamilyFor(paletteId)
-        ?: return buildPalette(isDark = isDark, accent = if (accentId == "theme") Color(0xFFE57C48) else accentColorFor(accentId))
+        ?: return ensureReadable(buildPalette(isDark = isDark, accent = if (accentId == "theme") Color(0xFFE57C48) else accentColorFor(accentId)))
     val base = if (isDark) family.dark else family.light
-    return if (accentId == "theme") base else base.copy(accent = accentColorFor(accentId))
+    return ensureReadable(if (accentId == "theme") base else base.copy(accent = accentColorFor(accentId)))
+}
+
+private fun contrastRatio(a: Color, b: Color): Float {
+    val la = a.luminance()
+    val lb = b.luminance()
+    return (maxOf(la, lb) + 0.05f) / (minOf(la, lb) + 0.05f)
+}
+
+/**
+ * Kéo màu `c` dần về `toward` (nội suy Oklab nên giữ sắc độ) cho tới khi đạt `min` trên mọi nền
+ * do `against` trả về. `against` nhận màu đang thử, để tính được cả nền pha từ chính màu đó.
+ */
+private fun reachContrast(c: Color, toward: Color, min: Float, against: (Color) -> List<Color>): Color {
+    var t = 0f
+    var out = c
+    while (t < 1f && against(out).any { contrastRatio(out, it) < min }) {
+        t = (t + 0.02f).coerceAtMost(1f)
+        out = lerp(c, toward, t)
+    }
+    return out
+}
+
+/**
+ * Mọi cặp chữ/nền thật trong app phải đọc được, ở cả 24 biến thể (WCAG 2):
+ * - textPrimary, textSecondary, textMuted: 4.5:1 trên nền, bảng, thẻ, mục đang chọn/nút Tonal
+ *   (elevatedSurface) và giếng mã (codeSurface). Chữ phụ kéo về phía chữ chính để giữ sắc của bộ màu.
+ * - Màu trạng thái dùng làm chữ (Badge, nút Danger, dòng lỗi): 4.5:1 trên nền, bảng, thẻ, giếng mã
+ *   và trên lớp pha 14% của chính nó. Kéo về trắng (tối) hoặc đen (sáng) nên vẫn giữ sắc đỏ/lục/hổ phách.
+ * - Màu nhấn (track switch bật, icon rail đang chọn, thanh tiến độ): 3:1 với các bề mặt.
+ *   `accentText` là bản đạt 4.5:1 để dùng làm chữ.
+ * - Màu cú pháp: 4.5:1 trên mọi bề mặt, kể cả codeSurface.
+ */
+private fun ensureReadable(p: AppPalette): AppPalette {
+    val extreme = if (p.isDark) Color.White else Color.Black
+    val surfaces = listOf(p.bg, p.panelBg, p.cardSurface, p.elevatedSurface, p.codeSurface)
+    val onSurfaces: (Color) -> List<Color> = { surfaces }
+    fun text(c: Color, toward: Color): Color =
+        reachContrast(reachContrast(c, toward, 4.5f, onSurfaces), extreme, 4.5f, onSurfaces)
+
+    val textPrimary = reachContrast(p.textPrimary, extreme, 4.5f, onSurfaces)
+    val textSecondary = text(p.textSecondary, textPrimary)
+    val textMuted = text(p.textMuted, textPrimary)
+
+    val statusSurfaces = listOf(p.bg, p.panelBg, p.cardSurface, p.codeSurface)
+    fun status(c: Color): Color = reachContrast(c, extreme, 4.5f) { cur ->
+        statusSurfaces + lerp(p.bg, cur, 0.14f) + lerp(p.cardSurface, cur, 0.14f)
+    }
+    val statusGreen = status(p.statusGreen)
+    val statusAmber = status(p.statusAmber)
+    val dangerRed = status(p.dangerRed)
+
+    val accent = reachContrast(p.accent, extreme, 3f) { listOf(p.bg, p.panelBg, p.cardSurface, p.elevatedSurface) }
+    val accentText = reachContrast(accent, extreme, 4.5f, onSurfaces)
+
+    val syntax = SyntaxColors(
+        plain = textPrimary,
+        keyword = reachContrast(if (p.isDark) Color(0xFFC084FC) else Color(0xFF7C3AED), extreme, 4.5f, onSurfaces),
+        string = reachContrast(statusGreen, extreme, 4.5f, onSurfaces),
+        number = reachContrast(statusAmber, extreme, 4.5f, onSurfaces),
+        comment = textMuted,
+        tag = reachContrast(if (p.isDark) Color(0xFF60A5FA) else Color(0xFF2563EB), extreme, 4.5f, onSurfaces),
+    )
+
+    return p.copy(
+        accent = accent,
+        textPrimary = textPrimary,
+        textSecondary = textSecondary,
+        textMuted = textMuted,
+        statusGreen = statusGreen,
+        statusAmber = statusAmber,
+        dangerRed = dangerRed,
+        accentText = accentText,
+        syntax = syntax,
+    )
 }
 
 object AppThemeState {
@@ -189,7 +310,7 @@ object AppThemeState {
     private const val KEY_PALETTE_ID = "palette_id"
 
     var settings by mutableStateOf(AppThemeSettings())
-    var palette by mutableStateOf(buildPalette(isDark = true, accent = Color(0xFFE57C48)))
+    var palette by mutableStateOf(resolvePalette("turbo", isDark = true, accentId = "amber"))
 
     fun load(context: Context): AppThemeSettings {
         val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -199,7 +320,7 @@ object AppThemeState {
         val accentId = prefs.getString(KEY_ACCENT_ID, "amber")?.takeIf { id ->
             AccentSwatches.any { it.id == id }
         } ?: "amber"
-        val fontScale = prefs.getInt(KEY_FONT_SCALE, 100).coerceIn(90, 130)
+        val fontScale = prefs.getInt(KEY_FONT_SCALE, 100).coerceIn(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT)
         val compact = prefs.getBoolean(KEY_COMPACT_DENSITY, false)
         val paletteId = prefs.getString(KEY_PALETTE_ID, "turbo")?.takeIf { it == "turbo" || themeFamilyFor(it) != null } ?: "turbo"
         val loaded = AppThemeSettings(
@@ -218,7 +339,7 @@ object AppThemeState {
         val clean = updated.copy(
             themeMode = if (updated.themeMode in setOf("dark", "light", "system")) updated.themeMode else "dark",
             accentId = if (AccentSwatches.any { it.id == updated.accentId }) updated.accentId else "amber",
-            fontScalePercent = updated.fontScalePercent.coerceIn(90, 130),
+            fontScalePercent = updated.fontScalePercent.coerceIn(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT),
             paletteId = if (updated.paletteId == "turbo" || themeFamilyFor(updated.paletteId) != null) updated.paletteId else "turbo",
         )
         settings = clean
@@ -232,6 +353,30 @@ object AppThemeState {
     }
 }
 
+/**
+ * Hệ số khoảng đệm theo chế độ hiển thị. Chế độ gọn chỉ thu padding/khoảng cách giữa phần tử;
+ * không thu vùng chạm (44dp), chiều cao nút hay cỡ chữ. Đọc qua `LocalSpacing.current` hoặc
+ * `12.dp.spaced` trong composable.
+ */
+@Immutable
+data class AppSpacing(val scale: Float = 1f) {
+    /** Khoảng đệm [base] sau khi áp hệ số của chế độ hiện tại. */
+    fun of(base: Dp): Dp = base * scale
+
+    companion object {
+        val Default = AppSpacing(1f)
+        val Compact = AppSpacing(0.75f)
+    }
+}
+
+val LocalSpacing = staticCompositionLocalOf { AppSpacing.Default }
+
+/** Khoảng đệm theo chế độ gọn: `padding(horizontal = 12.dp.spaced)`. Không dùng cho kích thước vùng chạm. */
+val Dp.spaced: Dp
+    @Composable
+    @ReadOnlyComposable
+    get() = LocalSpacing.current.of(this)
+
 @Composable
 fun AppTheme(
     settings: AppThemeSettings = AppThemeState.settings,
@@ -244,7 +389,9 @@ fun AppTheme(
         "system" -> systemDark
         else -> true
     }
-    val currentPalette = resolvePalette(settings.paletteId, isDark = effectiveDark, accentId = settings.accentId)
+    val currentPalette = remember(settings.paletteId, effectiveDark, settings.accentId) {
+        resolvePalette(settings.paletteId, isDark = effectiveDark, accentId = settings.accentId)
+    }
 
     // Cập nhật ngay trong quá trình composition để mọi token màu đọc từ AppThemeState.palette đều đồng bộ
     AppThemeState.palette = currentPalette
@@ -257,7 +404,7 @@ fun AppTheme(
             primary = currentPalette.accent,
             background = currentPalette.bg,
             surface = currentPalette.cardSurface,
-            onPrimary = Color(0xFF0B0C0E),
+            onPrimary = OnAccent,
             onBackground = currentPalette.textPrimary,
             onSurface = currentPalette.textPrimary,
         )
@@ -266,25 +413,31 @@ fun AppTheme(
             primary = currentPalette.accent,
             background = currentPalette.bg,
             surface = currentPalette.cardSurface,
-            onPrimary = Color(0xFF0B0C0E),
+            onPrimary = OnAccent,
             onBackground = currentPalette.textPrimary,
             onSurface = currentPalette.textPrimary,
         )
     }
 
     val baseDensity = LocalDensity.current
-    val densityMultiplier = if (settings.compactDensity) 0.90f else 1.0f
-    val fontScaleMultiplier = (settings.fontScalePercent.coerceIn(90, 130) / 100f)
+    // Density giữ nguyên: 44dp luôn là 44dp thật, nên vùng chạm không bao giờ co lại.
+    // Chế độ gọn chỉ thu khoảng đệm qua LocalSpacing (các primitive trong Ui.kt đọc nó).
+    // Cỡ chữ người dùng chọn không bao giờ dưới 100%.
+    val fontScaleMultiplier = settings.fontScalePercent.coerceIn(MIN_FONT_SCALE_PERCENT, MAX_FONT_SCALE_PERCENT) / 100f
     val customDensity = Density(
-        density = baseDensity.density * densityMultiplier,
+        density = baseDensity.density,
         fontScale = baseDensity.fontScale * fontScaleMultiplier,
     )
+    val spacing = if (settings.compactDensity) AppSpacing.Compact else AppSpacing.Default
 
-    CompositionLocalProvider(LocalDensity provides customDensity) {
-        MaterialTheme(
-            colorScheme = colorScheme,
-            content = content,
-        )
+    CompositionLocalProvider(LocalDensity provides customDensity, LocalSpacing provides spacing) {
+        MaterialTheme(colorScheme = colorScheme) {
+            // Phông và kiểu chữ gốc cho mọi Text không tự đặt phông.
+            ProvideTextStyle(
+                value = LocalTextStyle.current.merge(AppTextStyle),
+                content = content,
+            )
+        }
     }
 }
 
@@ -330,58 +483,62 @@ fun AppNavigationRail(
     modifier: Modifier = Modifier,
 ) {
     val compact = AppThemeState.settings.compactDensity
-    val railWidth = if (compact) 78.dp else 86.dp
+    val railWidth = if (compact) 72.dp else 80.dp
 
     Column(
         modifier = modifier
             .width(railWidth)
             .fillMaxHeight()
             .background(PanelBg)
-            .padding(vertical = 10.dp, horizontal = 4.dp),
+            .padding(vertical = 10.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Logo / Brand Mark + Command Palette Quick Trigger
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
+        // Dấu hiệu app: chạm để về Chat. Daemon ổn: chấm xanh nhỏ. Mất kết nối: icon cảnh báo đỏ
+        // (không chỉ báo bằng màu) và tên đọc được cho TalkBack.
+        Box(
+            modifier = Modifier
+                .size(44.dp)
+                .clip(RoundedCornerShape(Radius.md))
+                .clickable(role = Role.Button) { onNavigate("chat") }
+                .semantics {
+                    contentDescription = if (healthOk) "Về Chat" else "Về Chat · Mất kết nối daemon"
+                },
+            contentAlignment = Alignment.Center,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(38.dp)
-                    .clip(RoundedCornerShape(11.dp))
-                    .background(ClaudeAmber.copy(alpha = 0.16f))
-                    .border(1.dp, ClaudeAmber.copy(alpha = 0.4f), RoundedCornerShape(11.dp))
-                    .clickable { onNavigate("chat") },
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.TERMINAL, ClaudeAmber, size = 19.dp, stroke = 2.dp)
+            LineIcon(Ic.TERMINAL, ClaudeAmber, size = 22.dp, stroke = 1.8.dp)
+            if (healthOk) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
-                        .padding(3.dp)
+                        .padding(6.dp)
                         .size(7.dp)
                         .clip(CircleShape)
-                        .background(if (healthOk) StatusGreen else DangerRed),
+                        .background(StatusGreen),
                 )
-            }
-            if (onOpenCommandPalette != null) {
-                Spacer(Modifier.width(4.dp))
+            } else {
                 Box(
                     modifier = Modifier
-                        .size(30.dp)
-                        .clip(RoundedCornerShape(9.dp))
-                        .background(CardSurface)
-                        .border(1.dp, Hairline, RoundedCornerShape(9.dp))
-                        .clickable(onClick = onOpenCommandPalette),
+                        .align(Alignment.BottomEnd)
+                        .padding(2.dp)
+                        .size(16.dp)
+                        .clip(CircleShape)
+                        .background(PanelBg),
                     contentAlignment = Alignment.Center,
                 ) {
-                    LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp, stroke = 1.9.dp)
+                    LineIcon(Ic.INFO, DangerRed, size = 14.dp, stroke = 1.8.dp)
                 }
             }
         }
+        if (onOpenCommandPalette != null) {
+            AppIconButton(
+                Ic.SEARCH,
+                onClick = onOpenCommandPalette,
+                modifier = Modifier.semantics { contentDescription = "Tìm lệnh" },
+                size = 44.dp,
+                iconSize = 18.dp,
+            )
+        }
 
-        Spacer(Modifier.height(10.dp))
-        HDivider()
         Spacer(Modifier.height(8.dp))
 
         Column(
@@ -389,7 +546,7 @@ fun AppNavigationRail(
                 .weight(1f)
                 .verticalScroll(rememberScrollState()),
             horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(if (compact) 4.dp else 6.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             AppPrimaryDestinations.forEach { dest ->
                 val selected = currentScreen == dest.id
@@ -408,9 +565,7 @@ fun AppNavigationRail(
             }
         }
 
-        Spacer(Modifier.height(6.dp))
-        HDivider()
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
 
         val settingsSelected = currentScreen in SettingsScreenIds
         RailNavItem(
@@ -425,6 +580,17 @@ fun AppNavigationRail(
                 }
             },
         )
+        // Nhấn giữ mục đang chọn cũng ẩn thanh này; nút này là đường hiện ra cho cùng thao tác.
+        if (onLongPressActiveItem != null) {
+            Spacer(Modifier.height(4.dp))
+            AppIconButton(
+                Ic.SIDEBAR,
+                onClick = onLongPressActiveItem,
+                size = 44.dp,
+                iconSize = 18.dp,
+                contentDescription = "Ẩn thanh bên",
+            )
+        }
     }
 }
 
@@ -438,31 +604,27 @@ private fun RailNavItem(
     onClick: () -> Unit,
     onLongClick: (() -> Unit)? = null,
 ) {
-    val tint = if (selected) ClaudeAmber else TextSecondary
-    val bg = if (selected) ClaudeAmber.copy(alpha = 0.22f) else Color.Transparent
-    val border = if (selected) ClaudeAmber.copy(alpha = 0.72f) else Color.Transparent
-
+    // Đang chọn: nền xám + icon màu nhấn. Không viền, không gạch chân.
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = if (compact) 48.dp else 54.dp)
-            .clip(RoundedCornerShape(11.dp))
-            .background(bg)
-            .border(if (selected) 1.5.dp else 1.dp, border, RoundedCornerShape(11.dp))
+            .heightIn(min = if (compact) 50.dp else 58.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onLongClick,
             )
-            .padding(vertical = if (compact) 6.dp else 8.dp, horizontal = 2.dp),
+            .padding(vertical = 8.dp, horizontal = 2.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,
     ) {
         Box {
             LineIcon(
                 d = dest.icon,
-                color = tint,
-                size = 19.dp,
-                stroke = if (selected) 2.25.dp else 1.85.dp,
+                color = if (selected) ClaudeAmber else TextSecondary,
+                size = 20.dp,
+                stroke = 1.8.dp,
             )
             if (showRunningBadge) {
                 Box(
@@ -474,26 +636,17 @@ private fun RailNavItem(
                 )
             }
         }
-        Spacer(Modifier.height(3.dp))
+        Spacer(Modifier.height(4.dp))
         Text(
             text = dest.label,
             color = if (selected) TextPrimary else TextSecondary,
-            fontSize = if (compact) 10.5.sp else 11.sp,
-            fontWeight = if (selected) FontWeight.Bold else FontWeight.SemiBold,
+            fontSize = TextSize.caption,
+            lineHeight = 16.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Ellipsis,
         )
-        if (selected) {
-            Spacer(Modifier.height(3.dp))
-            Box(
-                modifier = Modifier
-                    .width(18.dp)
-                    .height(2.5.dp)
-                    .clip(RoundedCornerShape(2.dp))
-                    .background(ClaudeAmber),
-            )
-        }
     }
 }
 
@@ -511,21 +664,17 @@ fun AppCompactNavigationBar(
             .background(PanelBg)
             .horizontalScroll(rememberScrollState())
             .padding(horizontal = 8.dp, vertical = 6.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (onOpenCommandPalette != null) {
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(CardSurface)
-                    .border(1.dp, Hairline, RoundedCornerShape(10.dp))
-                    .clickable(onClick = onOpenCommandPalette)
-                    .padding(horizontal = 9.dp, vertical = 7.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp, stroke = 1.9.dp)
-            }
+            AppIconButton(
+                Ic.SEARCH,
+                onClick = onOpenCommandPalette,
+                size = 44.dp,
+                iconSize = 16.dp,
+                contentDescription = "Tìm lệnh",
+            )
         }
         AppDestinations.forEach { dest ->
             val selected = if (dest.id == "settings") {
@@ -533,36 +682,32 @@ fun AppCompactNavigationBar(
             } else {
                 currentScreen == dest.id
             }
-            val tint = if (selected) ClaudeAmber else TextSecondary
-            val bg = if (selected) ClaudeAmber.copy(alpha = 0.15f) else Color.Transparent
-            val border = if (selected) ClaudeAmber.copy(alpha = 0.42f) else Color.Transparent
-
             Row(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(bg)
-                    .border(1.dp, border, RoundedCornerShape(10.dp))
-                    .clickable { onNavigate(dest.id) }
-                    .padding(horizontal = 10.dp, vertical = 7.dp),
+                    .height(44.dp)
+                    .clip(RoundedCornerShape(Radius.md))
+                    .background(if (selected) ElevatedSurface else Color.Transparent)
+                    .clickable(role = Role.Tab) { onNavigate(dest.id) }
+                    .padding(horizontal = 12.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 LineIcon(
                     d = dest.icon,
-                    color = tint,
+                    color = if (selected) ClaudeAmber else TextSecondary,
                     size = 16.dp,
-                    stroke = if (selected) 2.1.dp else 1.75.dp,
+                    stroke = 1.8.dp,
                 )
-                Spacer(Modifier.width(6.dp))
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = dest.label,
                     color = if (selected) TextPrimary else TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                    fontSize = TextSize.body,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
                     maxLines = 1,
                     softWrap = false,
                 )
                 if (dest.id == "chat" && runningCount > 0) {
-                    Spacer(Modifier.width(5.dp))
+                    Spacer(Modifier.width(6.dp))
                     StatusDot(StatusGreen, size = 6.dp)
                 }
             }

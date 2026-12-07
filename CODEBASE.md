@@ -20,6 +20,7 @@ approval, screen, and internal-tool handlers. Request bodies must be JSON object
 | `daemon/jobs.mjs` | Jobs, PTY login, bounded UTF-8 output, URL/code extraction, input and cancellation |
 | `daemon/user-files.mjs` | Directory/skill/registry operations under user permissions |
 | `daemon/mcp-registry.mjs` | Server validation, immutable built-in server, config generation, MCP initialize/tools-list probe |
+| `daemon/browser-tools.mjs` | `browser_*` tools: CDP over the browser's abstract DevTools socket (no TCP port), deny-zone URLs, password-field refusal |
 | `daemon/adapters/*.mjs` | Claude stream, Codex RPC, Antigravity (`agy acp`) JSON-RPC 2.0, OpenCode HTTP/SSE |
 | `daemon/v3.mjs` | File/Git/terminal/usage/system/port routing, worker RPC, usage cache |
 | `daemon/v3-worker.mjs` | Fail-closed thanh entry point, long Git jobs, script/Python PTY broker |
@@ -52,6 +53,7 @@ All routes below require the app bearer token and return JSON.
 | GET | `/api/plugins` |
 | POST | `/api/plugins/install`, `/enable`, `/disable`, `/uninstall` |
 | GET, PATCH | `/api/settings` |
+| GET | `/api/browser` (`{enabled, browsers:[{name, package, tabs}], error}`) |
 
 Plugin actions take `{agent, name}`; `plugin` is accepted as a name alias.
 Installed CLI help determines available actions and the Codex `add`/`remove`
@@ -120,9 +122,18 @@ schema-backed HTTP/SSE OpenCode simulations.
 Device checks still required: Node 22 execution, chroot ownership and directory
 permissions, real vendor installs/logins and plugin command availability,
 Gemini settings precedence, and a live OpenCode turn with Android MCP tools.
-The browser flag is storage only; the CDP bridge is not implemented.
+Browser control (`daemon/browser-tools.mjs`) is covered by a fake DevTools server in
+`test/browser-tools.test.mjs` and was run against desktop Chromium; Chrome/Brave on the
+tablet (abstract socket `@chrome_devtools_remote`, root peer check) is a device check.
 
 ## 9. Documentation changelog
+
+- 2026-12-06: Browser control. `settings.browserEnabled` now gates seven `browser_*` tools
+  served by the built-in Android MCP server (`mcp__android__browser_tabs|open|read|click|type|scroll|eval`).
+  The MCP server asks the daemon (`/internal/tool` name `__tools`) whether to list them, so a
+  toggle applies to new sessions. Policy: tabs/read/scroll always allowed; open/click/type
+  follow the mode like `tap`; eval asks (denied in plan, allowed in bypass); bank/wallet
+  hosts are hard-denied in every mode.
 
 - 2026-11-19: Replaced the `gemini` (`Gemini CLI`) agent with `agy` (`Antigravity (agy)`)
   over `agy acp` (JSON-RPC 2.0 ACP) across the daemon, MCP registry, skills, usage,

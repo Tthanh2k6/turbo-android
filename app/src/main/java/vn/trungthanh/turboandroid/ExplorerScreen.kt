@@ -12,9 +12,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
@@ -22,6 +20,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -36,7 +35,6 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -44,15 +42,19 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.snapshots.SnapshotStateList
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -67,13 +69,13 @@ import androidx.compose.ui.input.key.isMetaPressed
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
-import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -83,8 +85,8 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
@@ -123,6 +125,88 @@ private data class FlatTreeNode(
 private val ImageExtensions = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg", "ico", "heic", "heif")
 private val MarkdownExtensions = setOf("md", "markdown", "mdx")
 
+/**
+ * Tổng số ký tự văn bản ghi vào trạng thái lưu của các tab (mỗi ký tự 2 byte). Bộ đệm binder 1 MB
+ * dùng chung cho cả tiến trình nên giữ cả Bundle dưới ~500 KB: phần này chỉ ~80 KB.
+ * Tab chưa lưu được ưu tiên; tab sạch vượt hạn mức sẽ tải lại từ đĩa khi quay lại màn Tệp.
+ */
+private const val TAB_TEXT_SAVE_BUDGET = 40_000
+
+/**
+ * Bản sửa chưa lưu quá lớn để nằm trong Bundle: giữ trong bộ nhớ tiến trình (sống qua đổi màn
+ * và xoay máy, không sống qua khi hệ thống giết tiến trình). Khoá là đường dẫn tệp.
+ */
+private object ExplorerOversizeEdits {
+    val byPath = HashMap<String, Pair<String, String>>() // path -> (savedText, currentText)
+}
+
+/** Giữ danh sách tab qua đổi màn (SaveableStateHolder ở MainActivity) và tạo lại Activity. */
+private val OpenTabsSaver: Saver<SnapshotStateList<OpenEditorTab>, Any> = listSaver(
+    save = { tabs ->
+        var budget = TAB_TEXT_SAVE_BUDGET
+        val keepText = HashSet<String>()
+        // Tab chưa lưu trước, rồi tới tab sạch, theo thứ tự đang mở.
+        (tabs.filter { it.isDirty } + tabs.filter { !it.isDirty }).forEach { tab ->
+            ExplorerOversizeEdits.byPath.remove(tab.path)
+            if (tab.loading || tab.isImage || tab.encoding != "utf8") return@forEach
+            val cost = if (tab.isDirty) tab.savedText.length + tab.currentText.length else tab.savedText.length
+            if (cost <= budget) {
+                budget -= cost
+                keepText += tab.path
+            } else if (tab.isDirty) {
+                ExplorerOversizeEdits.byPath[tab.path] = tab.savedText to tab.currentText
+            }
+        }
+        tabs.map { tab ->
+            val kept = tab.path in keepText
+            val mtime = tab.rawMtime.takeIf { it is Number || it is String }
+            arrayListOf<Any?>(
+                tab.path, tab.name, tab.extension, tab.isImage, tab.isMarkdown,
+                tab.encoding, tab.size, tab.mtime, mtime,
+                kept,
+                if (kept) tab.savedText else "",
+                if (kept && tab.isDirty) tab.currentText else null,
+                tab.markdownPreview, tab.forceTextEditor, tab.error,
+            )
+        }
+    },
+    restore = { saved ->
+        val list = saved.mapNotNull { item ->
+            val f = item as? List<*> ?: return@mapNotNull null
+            val path = f[0] as? String ?: return@mapNotNull null
+            val kept = f[9] as? Boolean ?: false
+            val savedText = f[10] as? String ?: ""
+            val currentText = f[11] as? String ?: savedText
+            val oversize = ExplorerOversizeEdits.byPath.remove(path)
+            val encoding = f[5] as? String ?: "utf8"
+            val isImage = f[3] as? Boolean ?: false
+            val error = f[14] as? String
+            val base = OpenEditorTab(
+                path = path,
+                name = f[1] as? String ?: path.substringAfterLast('/'),
+                extension = f[2] as? String ?: "",
+                isImage = isImage,
+                isMarkdown = f[4] as? Boolean ?: false,
+                encoding = encoding,
+                size = (f[6] as? Number)?.toLong() ?: 0L,
+                mtime = f[7] as? String ?: "",
+                rawMtime = f[8],
+                markdownPreview = f[12] as? Boolean ?: false,
+                forceTextEditor = f[13] as? Boolean ?: false,
+                error = error,
+            )
+            when {
+                oversize != null -> base.copy(savedText = oversize.first, currentText = oversize.second)
+                kept -> base.copy(savedText = savedText, currentText = currentText)
+                // Tài liệu (pdf, docx…) tự tải byte; lỗi giữ nguyên. Còn lại tải lại từ đĩa.
+                error != null || (!isImage && encoding != "utf8") -> base
+                else -> base.copy(loading = true)
+            }
+        }
+        mutableStateListOf<OpenEditorTab>().apply { addAll(list) }
+    },
+)
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun ExplorerScreen(
@@ -155,14 +239,19 @@ fun ExplorerScreen(
     var searchHits by remember { mutableStateOf<List<FileSearchHit>?>(null) }
     var searching by remember { mutableStateOf(false) }
 
-    // Trạng thái các tab đang mở
-    val openTabs = remember { mutableStateListOf<OpenEditorTab>() }
+    // Trạng thái các tab đang mở: giữ qua đổi màn (cả nội dung đang sửa chưa lưu)
+    val openTabs = rememberSaveable(saver = OpenTabsSaver) { mutableStateListOf<OpenEditorTab>() }
     var activeTabPath by rememberSaveable { mutableStateOf<String?>(null) }
     var savingTabPath by remember { mutableStateOf<String?>(null) }
+    // Tab chưa lưu đang chờ xác nhận đóng
+    var closeConfirmPath by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Thông báo & hộp thoại
-    var statusNotice by remember { mutableStateOf<String?>(null) }
+    val statusNoticeState = remember { TimedNotice() }
+    var statusNotice by statusNoticeState
     var errorNotice by remember { mutableStateOf<String?>(null) }
+    // Việc làm lại được của lỗi đang hiện (null: không có nút "Thử lại")
+    var errorRetry by remember { mutableStateOf<(() -> Unit)?>(null) }
     var showTreeOnCompact by rememberSaveable { mutableStateOf(true) }
     var showProjectSwitcher by rememberSaveable { mutableStateOf(false) }
     var showFolderPicker by rememberSaveable { mutableStateOf(false) }
@@ -178,6 +267,11 @@ fun ExplorerScreen(
     // Hộp thoại xung đột 409 khi lưu tệp
     var conflict409Tab by remember { mutableStateOf<OpenEditorTab?>(null) }
     var conflict409ServerMtime by remember { mutableStateOf<Any?>(null) }
+
+    fun showError(message: String, retry: (() -> Unit)? = null) {
+        errorNotice = message
+        errorRetry = retry
+    }
 
     fun loadDirectory(dirPath: String, forceExpand: Boolean = true) {
         val clean = dirPath.trim().ifEmpty { projectRoot }
@@ -202,7 +296,9 @@ fun ExplorerScreen(
                     }
                 }
             }.onFailure { err ->
-                errorNotice = "Không đọc được thư mục \"$clean\": ${err.message}"
+                showError("Không đọc được thư mục \"$clean\": ${err.message}") {
+                    loadDirectory(clean, forceExpand = forceExpand)
+                }
             }
         }
     }
@@ -330,6 +426,19 @@ fun ExplorerScreen(
         }
     }
 
+    // Quay lại màn Tệp: tab khôi phục chưa có nội dung (ảnh, tab sạch quá lớn, tab đang mở dở)
+    // thì tải lại, giữ nguyên tab đang chọn.
+    LaunchedEffect(Unit) {
+        val pending = openTabs.filter { it.loading }.map { it.path }
+        if (pending.isNotEmpty()) {
+            val keepActive = activeTabPath
+            val keepTree = showTreeOnCompact
+            pending.forEach { openFileInTab(it, forceReload = true) }
+            activeTabPath = keepActive
+            showTreeOnCompact = keepTree
+        }
+    }
+
     // Nhận yêu cầu mở tệp từ CommandPalette hoặc GitScreen
     LaunchedEffect(pendingOpenFilePath) {
         if (!pendingOpenFilePath.isNullOrBlank()) {
@@ -338,7 +447,23 @@ fun ExplorerScreen(
         }
     }
 
-    fun saveTab(tab: OpenEditorTab, overrideMtime: Any? = tab.rawMtime, omitExpectedMtime: Boolean = false) {
+    fun closeTab(path: String) {
+        val idx = openTabs.indexOfFirst { it.path == path }
+        if (idx >= 0) {
+            openTabs.removeAt(idx)
+            ExplorerOversizeEdits.byPath.remove(path)
+            if (activeTabPath == path) {
+                activeTabPath = openTabs.getOrNull(idx.coerceAtMost(openTabs.lastIndex))?.path
+            }
+        }
+    }
+
+    fun saveTab(
+        tab: OpenEditorTab,
+        overrideMtime: Any? = tab.rawMtime,
+        omitExpectedMtime: Boolean = false,
+        onSaved: () -> Unit = {},
+    ) {
         if (savingTabPath != null || tab.encoding != "utf8" || tab.isImage) return
         savingTabPath = tab.path
         errorNotice = null
@@ -373,9 +498,13 @@ fun ExplorerScreen(
                     }
                     statusNotice = "Đã lưu ${tab.name}"
                     refreshExpandedTree()
+                    onSaved()
                 }
             }.onFailure { err ->
-                errorNotice = "Lưu tệp \"${tab.name}\" thất bại: ${err.message}"
+                showError("Lưu tệp \"${tab.name}\" thất bại: ${err.message}") {
+                    // Lưu lại bản mới nhất của tab (có thể đã sửa thêm sau lần lỗi)
+                    openTabs.firstOrNull { it.path == tab.path }?.let { saveTab(it) }
+                }
             }
         }
     }
@@ -408,7 +537,7 @@ fun ExplorerScreen(
             res.onSuccess { hits ->
                 searchHits = hits
             }.onFailure { err ->
-                errorNotice = "Tìm kiếm thất bại: ${err.message}"
+                showError("Tìm kiếm thất bại: ${err.message}") { runSearch() }
             }
         }
     }
@@ -417,8 +546,17 @@ fun ExplorerScreen(
         try {
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
             cm?.setPrimaryClip(ClipData.newPlainText("path", path))
-            statusNotice = "Đã sao chép đường dẫn: $path"
+            statusNotice = "Đã chép đường dẫn"
         } catch (_: Exception) {
+        }
+    }
+
+    // Thông báo "Đã lưu…", "Đã chép…" tự tắt sau 4 giây, trả chỗ cho đường dẫn dự án.
+    // Khoá theo lần gán: chép đường dẫn hai lần vẫn đếm lại đủ 4 giây.
+    LaunchedEffect(statusNoticeState.nonce) {
+        if (statusNotice != null) {
+            delay(4000L)
+            statusNotice = null
         }
     }
 
@@ -511,30 +649,18 @@ fun ExplorerScreen(
             HDivider()
 
             if (errorNotice != null) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(DangerRed.copy(alpha = 0.14f))
-                        .padding(horizontal = 16.dp, vertical = 7.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 15.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = errorNotice.orEmpty(),
-                        color = DangerRed,
-                        fontSize = 12.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Text(
-                        text = "Đóng",
-                        color = TextSecondary,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.clickable { errorNotice = null },
-                    )
-                }
-                HDivider()
+                InlineNotice(
+                    text = errorNotice.orEmpty(),
+                    kind = NoticeKind.Error,
+                    onDismiss = { errorNotice = null },
+                    onRetry = errorRetry?.let { retry ->
+                        {
+                            errorNotice = null
+                            retry()
+                        }
+                    },
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                )
             }
 
             Row(
@@ -582,8 +708,49 @@ fun ExplorerScreen(
                                     openFileInTab(entry.path)
                                 }
                             },
-                            onLongPressEntry = { entry ->
+                            menuOpenPath = contextMenuTarget?.path,
+                            onOpenMenu = { entry ->
                                 contextMenuTarget = entry
+                            },
+                            onDismissMenu = { entry ->
+                                if (contextMenuTarget?.path == entry.path) contextMenuTarget = null
+                            },
+                            menuContent = { entry ->
+                                val isDir = entry.type == "dir"
+                                val baseDirForCreate = if (isDir) entry.path else entry.path.substringBeforeLast('/').ifEmpty { projectRoot }
+                                FileContextMenuItems(
+                                    entry = entry,
+                                    onNewFile = {
+                                        contextMenuTarget = null
+                                        createDialogTargetDir = baseDirForCreate
+                                        createDialogType = "file"
+                                    },
+                                    onNewFolder = {
+                                        contextMenuTarget = null
+                                        createDialogTargetDir = baseDirForCreate
+                                        createDialogType = "dir"
+                                    },
+                                    onRename = {
+                                        contextMenuTarget = null
+                                        renameTarget = entry
+                                    },
+                                    onDelete = {
+                                        contextMenuTarget = null
+                                        deleteStep1Target = entry
+                                    },
+                                    onCopyPath = {
+                                        contextMenuTarget = null
+                                        copyPathToClipboard(entry.path)
+                                    },
+                                    onOpenInTerminal = {
+                                        contextMenuTarget = null
+                                        onOpenTerminalAt(baseDirForCreate)
+                                    },
+                                    onAskAgent = {
+                                        contextMenuTarget = null
+                                        onAskAgentAboutFile(entry.path)
+                                    },
+                                )
                             },
                             onClickSearchHit = { hit ->
                                 if (hit.type == "dir") {
@@ -615,12 +782,10 @@ fun ExplorerScreen(
                         savingTabPath = savingTabPath,
                         onSelectTab = { path -> activeTabPath = path },
                         onCloseTab = { tab ->
-                            val idx = openTabs.indexOfFirst { it.path == tab.path }
-                            if (idx >= 0) {
-                                openTabs.removeAt(idx)
-                                if (activeTabPath == tab.path) {
-                                    activeTabPath = openTabs.getOrNull(idx.coerceAtMost(openTabs.lastIndex))?.path
-                                }
+                            if (tab.isDirty) {
+                                closeConfirmPath = tab.path
+                            } else {
+                                closeTab(tab.path)
                             }
                         },
                         onTextChanged = { tab, updatedText ->
@@ -677,7 +842,7 @@ fun ExplorerScreen(
             daemonUrl = daemonUrl,
             daemonToken = daemonToken,
             initialPath = projectRoot,
-            title = "Chọn thư mục dự án làm việc",
+            title = "Chọn thư mục dự án",
             confirmLabel = "Mở dự án",
             onSelectPath = { chosen ->
                 showFolderPicker = false
@@ -687,57 +852,15 @@ fun ExplorerScreen(
         )
     }
 
-    // ───────────────────────────── Menu thao tác trên tệp / thư mục ─────────────────────────────
-    if (contextMenuTarget != null) {
-        val entry = contextMenuTarget!!
-        val isDir = entry.type == "dir"
-        val baseDirForCreate = if (isDir) entry.path else entry.path.substringBeforeLast('/').ifEmpty { projectRoot }
-
-        FileContextMenuDialog(
-            entry = entry,
-            onNewFile = {
-                contextMenuTarget = null
-                createDialogTargetDir = baseDirForCreate
-                createDialogType = "file"
-            },
-            onNewFolder = {
-                contextMenuTarget = null
-                createDialogTargetDir = baseDirForCreate
-                createDialogType = "dir"
-            },
-            onRename = {
-                contextMenuTarget = null
-                renameTarget = entry
-            },
-            onDelete = {
-                contextMenuTarget = null
-                deleteStep1Target = entry
-            },
-            onCopyPath = {
-                contextMenuTarget = null
-                copyPathToClipboard(entry.path)
-            },
-            onOpenInTerminal = {
-                contextMenuTarget = null
-                onOpenTerminalAt(baseDirForCreate)
-            },
-            onAskAgent = {
-                contextMenuTarget = null
-                onAskAgentAboutFile(entry.path)
-            },
-            onDismiss = { contextMenuTarget = null },
-        )
-    }
-
     // Tạo tệp hoặc thư mục mới
     if (createDialogTargetDir != null) {
         val targetDir = createDialogTargetDir!!
         val isFolder = createDialogType == "dir"
         TextPromptDialog(
-            title = if (isFolder) "Tạo thư mục mới" else "Tạo tệp mới",
-            subtitle = "Trong thư mục: $targetDir",
+            title = if (isFolder) "Tạo thư mục" else "Tạo tệp",
+            subtitle = "Trong $targetDir",
             initialValue = "",
-            placeholder = if (isFolder) "ten-thu-muc" else " main.kt hoặc notes.md",
+            placeholder = if (isFolder) "ten-thu-muc" else "main.kt",
             confirmLabel = if (isFolder) "Tạo thư mục" else "Tạo tệp",
             monospace = true,
             onConfirm = { newName ->
@@ -756,7 +879,7 @@ fun ExplorerScreen(
                                 openFileInTab(fullPath, forceReload = true)
                             }
                         }.onFailure { err ->
-                            errorNotice = "Không tạo được \"$cleanName\": ${err.message}"
+                            showError("Không tạo được \"$cleanName\": ${err.message}")
                         }
                     }
                 }
@@ -773,7 +896,7 @@ fun ExplorerScreen(
             title = "Đổi tên ${if (target.type == "dir") "thư mục" else "tệp"}",
             subtitle = target.path,
             initialValue = target.name,
-            placeholder = "Nhập tên mới…",
+            placeholder = "Tên mới",
             confirmLabel = "Đổi tên",
             monospace = true,
             onConfirm = { newName ->
@@ -801,7 +924,7 @@ fun ExplorerScreen(
                             }
                             loadDirectory(parentDir, forceExpand = true)
                         }.onFailure { err ->
-                            errorNotice = "Đổi tên thất bại: ${err.message}"
+                            showError("Đổi tên thất bại: ${err.message}")
                         }
                     }
                 }
@@ -823,11 +946,11 @@ fun ExplorerScreen(
                         DaemonApi.deleteFileOrDir(daemonUrl, daemonToken, target.path, permanent = false, root = projectRoot)
                     }
                     res.onSuccess {
-                        statusNotice = "Đã chuyển \"${target.name}\" vào .turbo-trash"
+                        statusNotice = "Đã chuyển \"${target.name}\" vào thùng rác"
                         openTabs.removeAll { it.path == target.path || it.path.startsWith("${target.path}/") }
                         loadDirectory(parentDir, forceExpand = true)
                     }.onFailure { err ->
-                        errorNotice = "Không xoá được \"${target.name}\": ${err.message}"
+                        showError("Không xoá được \"${target.name}\": ${err.message}")
                     }
                 }
             },
@@ -844,8 +967,8 @@ fun ExplorerScreen(
         val target = deleteStep2PermanentTarget!!
         val parentDir = target.path.substringBeforeLast('/').ifEmpty { projectRoot }
         ConfirmActionDialog(
-            title = "Xác nhận lần 2: Xoá vĩnh viễn?",
-            message = "Bạn đang yêu cầu xoá vĩnh viễn \"${target.path}\" (permanent=true). Thao tác này KHÔNG đi qua .turbo-trash và không thể khôi phục.",
+            title = "Xoá vĩnh viễn \"${target.name}\"?",
+            message = "${target.path} sẽ bị xoá hẳn, không qua thùng rác và không khôi phục được.",
             confirmLabel = "Xoá vĩnh viễn",
             isDanger = true,
             onConfirm = {
@@ -859,11 +982,33 @@ fun ExplorerScreen(
                         openTabs.removeAll { it.path == target.path || it.path.startsWith("${target.path}/") }
                         loadDirectory(parentDir, forceExpand = true)
                     }.onFailure { err ->
-                        errorNotice = "Xoá vĩnh viễn thất bại: ${err.message}"
+                        showError("Xoá vĩnh viễn thất bại: ${err.message}")
                     }
                 }
             },
             onDismiss = { deleteStep2PermanentTarget = null },
+        )
+    }
+
+    // Đóng tab còn thay đổi chưa lưu: hỏi trước
+    val closeConfirmTab = closeConfirmPath?.let { p -> openTabs.firstOrNull { it.path == p } }
+    if (closeConfirmPath != null && closeConfirmTab == null) {
+        closeConfirmPath = null
+    }
+    if (closeConfirmTab != null) {
+        CloseDirtyTabDialog(
+            tab = closeConfirmTab,
+            saving = savingTabPath == closeConfirmTab.path,
+            onSaveAndClose = {
+                val path = closeConfirmTab.path
+                closeConfirmPath = null
+                saveTab(closeConfirmTab, onSaved = { closeTab(path) })
+            },
+            onDiscard = {
+                closeConfirmPath = null
+                closeTab(closeConfirmTab.path)
+            },
+            onDismiss = { closeConfirmPath = null },
         )
     }
 
@@ -903,115 +1048,82 @@ private fun ExplorerTopBar(
         modifier = Modifier
             .fillMaxWidth()
             .height(56.dp)
-            .background(PanelBg)
-            .padding(horizontal = 14.dp),
+            .background(ObsidianBg)
+            .padding(horizontal = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        HeaderSidebarToggleButton(
-            isPanelVisible = showTreePane,
-            onToggle = onToggleTreePane,
+        AppIconButton(
+            icon = Ic.SIDEBAR,
+            onClick = onToggleTreePane,
+            tint = if (showTreePane) TextPrimary else TextSecondary,
+            contentDescription = if (showTreePane) "Ẩn cây tệp" else "Hiện cây tệp",
+        )
+        Spacer(Modifier.width(4.dp))
+
+        // Dự án hiện tại (đồng bộ với Chat, Git, Terminal)
+        PickerButton(
+            label = projectName,
+            onClick = onClickProjectChip,
+            icon = Ic.FOLDER,
+            maxWidth = if (isWide) 220.dp else 160.dp,
         )
         Spacer(Modifier.width(8.dp))
 
-        // Chip Dự án hiện tại (đồng bộ với Chat, Git, Terminal)
-        Row(
-            modifier = Modifier
-                .height(36.dp)
-                .widthIn(max = 220.dp)
-                .surfaceCard(
-                    radius = 10.dp,
-                    bg = CardSurface,
-                    borderColor = ClaudeAmber.copy(alpha = 0.45f),
-                )
-                .clickable(onClick = onClickProjectChip)
-                .padding(horizontal = 11.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.FOLDER, ClaudeAmber, size = 15.dp)
+        // Thông báo vừa xong (đã lưu, đã tạo…) tạm thay cho đường dẫn dự án
+        if (statusNotice != null) {
+            LineIcon(Ic.CHECK, StatusGreen, size = 14.dp, stroke = 2.dp)
             Spacer(Modifier.width(6.dp))
             Text(
-                text = projectName,
-                color = TextPrimary,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
+                text = statusNotice,
+                color = TextSecondary,
+                fontSize = TextSize.caption,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f, fill = false),
+                modifier = Modifier.weight(1f),
             )
-            Spacer(Modifier.width(5.dp))
-            LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 13.dp)
+        } else if (isWide) {
+            Text(
+                text = projectRoot,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                fontFamily = MonoFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+        } else {
+            Spacer(Modifier.weight(1f))
         }
-
-        Spacer(Modifier.width(10.dp))
-
-        Text(
-            text = statusNotice ?: projectRoot,
-            color = if (statusNotice != null) StatusGreen else TextSecondary,
-            fontSize = 11.5.sp,
-            fontFamily = FontFamily.Monospace,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-            modifier = Modifier.weight(1f),
-        )
-
         Spacer(Modifier.width(8.dp))
 
-        // Các nút công cụ nhanh: Mới tệp, Mới thư mục, Terminal, Làm mới, Ctrl+K
-        TopBarIconButton(icon = Ic.FILE_PLUS, label = "Mới tệp", onClick = onNewFileAtRoot)
-        Spacer(Modifier.width(6.dp))
-        TopBarIconButton(icon = Ic.FOLDER_PLUS, label = "Mới thư mục", onClick = onNewFolderAtRoot)
-        Spacer(Modifier.width(6.dp))
-        TopBarIconButton(icon = Ic.TERMINAL, label = "Terminal", onClick = onOpenTerminalAtRoot)
-        Spacer(Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onRefreshTree),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.REFRESH, TextSecondary, size = 15.dp)
-        }
-        Spacer(Modifier.width(6.dp))
-        Box(
-            modifier = Modifier
-                .size(36.dp)
-                .surfaceCard(radius = 9.dp, bg = CardSurface)
-                .clickable(onClick = onOpenCommandPalette),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.SEARCH, TextSecondary, size = 15.dp)
-        }
+        // Thao tác nhanh ở gốc dự án: tệp mới, thư mục mới, Terminal, làm mới, tìm (Ctrl+K)
+        AppIconButton(Ic.FILE_PLUS, onClick = onNewFileAtRoot, contentDescription = "Tạo tệp")
+        AppIconButton(Ic.FOLDER_PLUS, onClick = onNewFolderAtRoot, contentDescription = "Tạo thư mục")
+        AppIconButton(Ic.TERMINAL, onClick = onOpenTerminalAtRoot, contentDescription = "Mở Terminal ở gốc dự án")
+        AppIconButton(Ic.REFRESH, onClick = onRefreshTree, contentDescription = "Tải lại cây tệp")
+        AppIconButton(Ic.SEARCH, onClick = onOpenCommandPalette, contentDescription = "Tìm nhanh (Ctrl+K)")
     }
 }
 
+/** Dòng "đang làm gì đó": vòng quay nhỏ + một câu ngắn. */
 @Composable
-private fun TopBarIconButton(
-    icon: String,
-    label: String,
-    onClick: () -> Unit,
-) {
+private fun InlineProgress(text: String, modifier: Modifier = Modifier) {
     Row(
-        modifier = Modifier
-            .height(36.dp)
-            .surfaceCard(radius = 9.dp, bg = CardSurface)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 10.dp),
+        modifier = modifier.padding(horizontal = 10.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LineIcon(icon, ClaudeAmber, size = 14.dp)
-        Spacer(Modifier.width(5.dp))
+        SpinningRing(size = 14.dp, stroke = 1.8.dp)
+        Spacer(Modifier.width(10.dp))
         Text(
-            text = label,
-            color = TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
+            text = text,
+            color = TextSecondary,
+            fontSize = TextSize.body,
             maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
         )
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ExplorerTreePane(
     projectRoot: String,
@@ -1027,361 +1139,299 @@ private fun ExplorerTreePane(
     onRunSearch: () -> Unit,
     onClearSearch: () -> Unit,
     onClickEntry: (FileTreeEntry) -> Unit,
-    onLongPressEntry: (FileTreeEntry) -> Unit,
+    menuOpenPath: String?,
+    onOpenMenu: (FileTreeEntry) -> Unit,
+    onDismissMenu: (FileTreeEntry) -> Unit,
+    menuContent: @Composable ColumnScope.(FileTreeEntry) -> Unit,
     onClickSearchHit: (FileSearchHit) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Column(
         modifier = modifier
             .background(PanelBg)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(12.dp),
     ) {
         // Ô tìm kiếm tệp (theo tên hoặc nội dung rg)
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(36.dp)
-                .surfaceCard(
-                    radius = 9.dp,
-                    bg = CodeSurface,
-                    borderColor = if (searchQuery.isNotEmpty()) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                )
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.SEARCH, TextMuted, size = 14.dp)
-            Spacer(Modifier.width(7.dp))
-            Box(Modifier.weight(1f)) {
-                if (searchQuery.isEmpty()) {
-                    Text(
-                        text = if (searchMode == "name") "Tìm tên tệp (Enter)…" else "Tìm trong nội dung (rg)…",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
+        AppTextField(
+            value = searchQuery,
+            onValueChange = onSearchQueryChange,
+            placeholder = if (searchMode == "name") "Tìm theo tên tệp" else "Tìm trong nội dung",
+            icon = Ic.SEARCH,
+            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+            keyboardActions = KeyboardActions(onSearch = { onRunSearch() }),
+            trailing = {
+                if (searchQuery.isNotEmpty()) {
+                    AppIconButton(
+                        icon = Ic.CLOSE,
+                        onClick = onClearSearch,
+                        tint = TextMuted,
+                        size = 40.dp,
+                        iconSize = 14.dp,
+                        contentDescription = "Xoá ô tìm",
                     )
                 }
-                BasicTextField(
-                    value = searchQuery,
-                    onValueChange = onSearchQueryChange,
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { onRunSearch() }),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-            if (searchQuery.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .size(20.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onClearSearch),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextMuted, size = 12.dp)
-                }
-            }
-        }
+            },
+            modifier = Modifier.fillMaxWidth(),
+        )
 
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(8.dp))
 
         // Chế độ tìm kiếm: Tên tệp vs Nội dung
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            listOf("name" to "Theo tên", "content" to "Theo nội dung").forEach { (modeId, label) ->
-                val active = searchMode == modeId
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(32.dp)
-                        .surfaceCard(
-                            radius = 8.dp,
-                            bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                            borderColor = if (active) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                        )
-                        .clickable { onSearchModeChange(modeId) },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = label,
-                        color = if (active) ClaudeAmber else TextSecondary,
-                        fontSize = 11.5.sp,
-                        fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                    )
-                }
-            }
-            Box(
-                modifier = Modifier
-                    .height(32.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(ClaudeAmber)
-                    .clickable(onClick = onRunSearch)
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Text(
-                    text = "Tìm",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            ChoiceChip(
+                label = "Theo tên",
+                selected = searchMode == "name",
+                onClick = { onSearchModeChange("name") },
+            )
+            Spacer(Modifier.width(4.dp))
+            ChoiceChip(
+                label = "Theo nội dung",
+                selected = searchMode == "content",
+                onClick = { onSearchModeChange("content") },
+            )
+            Spacer(Modifier.weight(1f))
+            AppButton(label = "Tìm", onClick = onRunSearch, compact = true)
         }
 
         Spacer(Modifier.height(8.dp))
-        HDivider()
-        Spacer(Modifier.height(6.dp))
 
         if (searching) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                SpinningRing(color = ClaudeAmber, size = 14.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Đang tìm kiếm trong dự án…",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                )
-            }
+            InlineProgress("Đang tìm…")
         } else if (searchHits != null) {
             val hits = searchHits
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 4.dp, vertical = 3.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = "KẾT QUẢ TÌM (${hits.size})",
-                    color = ClaudeAmber,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "Quay lại cây tệp",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.clickable(onClick = onClearSearch),
-                )
-            }
-            if (hits.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 28.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Không tìm thấy kết quả phù hợp",
-                        color = TextMuted,
-                        fontSize = 12.sp,
+            SectionHeader(
+                text = "${hits.size} kết quả",
+                modifier = Modifier.padding(start = 10.dp),
+                trailing = {
+                    AppButton(
+                        label = "Về cây tệp",
+                        onClick = onClearSearch,
+                        kind = ButtonKind.Ghost,
+                        compact = true,
                     )
-                }
+                },
+            )
+            if (hits.isEmpty()) {
+                EmptyState(
+                    title = "Không tìm thấy kết quả",
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                    action = {
+                        val other = if (searchMode == "name") "content" else "name"
+                        AppButton(
+                            label = if (other == "content") "Tìm theo nội dung" else "Tìm theo tên",
+                            onClick = { onSearchModeChange(other) },
+                            kind = ButtonKind.Ghost,
+                        )
+                    },
+                )
             } else {
                 LazyColumn(
                     modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    contentPadding = PaddingValues(bottom = 12.dp),
                 ) {
                     items(hits, key = { "${it.path}:${it.line ?: 0}:${it.column ?: 0}:${it.preview.take(20)}" }) { hit ->
-                        val relPath = hit.path.removePrefix(projectRoot).trimStart('/').ifEmpty { hit.name }
-                        Column(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .surfaceCard(radius = 8.dp, bg = CardSurface)
-                                .clickable { onClickSearchHit(hit) }
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                        ) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                val (ic, tint) = fileIconAndTintFor(hit.name, hit.type)
-                                LineIcon(ic, tint, size = 14.dp)
-                                Spacer(Modifier.width(6.dp))
-                                Text(
-                                    text = relPath,
-                                    color = TextPrimary,
-                                    fontSize = 12.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                    modifier = Modifier.weight(1f),
-                                )
-                                if (hit.line != null) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = ":${hit.line}",
-                                        color = ClaudeAmber,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                            }
-                            if (hit.preview.isNotEmpty()) {
-                                Spacer(Modifier.height(3.dp))
-                                Text(
-                                    text = hit.preview,
-                                    color = TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 2,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
+                        SearchHitRow(
+                            hit = hit,
+                            relPath = hit.path.removePrefix(projectRoot).trimStart('/').ifEmpty { hit.name },
+                            onClick = { onClickSearchHit(hit) },
+                        )
                     }
                 }
             }
         } else {
             if (rootLoading && flatNodes.isEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    SpinningRing(color = ClaudeAmber, size = 15.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Đang tải cây thư mục…",
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                    )
-                }
+                InlineProgress("Đang tải cây thư mục…")
             } else if (flatNodes.isEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxWidth(),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Thư mục trống",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                    )
-                }
+                EmptyState(
+                    title = "Thư mục trống",
+                    modifier = Modifier.weight(1f).fillMaxWidth(),
+                )
             } else {
                 LazyColumn(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth(),
                     contentPadding = PaddingValues(bottom = 12.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     items(flatNodes, key = { it.entry.path }) { node ->
-                        val entry = node.entry
-                        val isSelected = entry.path == activeFilePath
-                        val isHidden = entry.name.startsWith(".")
-                        val (icon, tint) = fileIconAndTintFor(entry.name, entry.type)
-                        val gitBadge = gitBadgeVisualFor(entry.gitStatus)
-
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .heightIn(min = 36.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (isSelected) ElevatedSurface else Color.Transparent)
-                                .border(
-                                    1.dp,
-                                    if (isSelected) ClaudeAmber.copy(alpha = 0.45f) else Color.Transparent,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .combinedClickable(
-                                    onClick = { onClickEntry(entry) },
-                                    onLongClick = { onLongPressEntry(entry) },
-                                )
-                                .padding(
-                                    start = (6 + node.depth * 14).dp,
-                                    end = 4.dp,
-                                    top = 5.dp,
-                                    bottom = 5.dp,
-                                ),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            if (entry.type == "dir") {
-                                if (node.isLoading) {
-                                    SpinningRing(color = ClaudeAmber, size = 12.dp, stroke = 1.6.dp)
-                                } else {
-                                    LineIcon(
-                                        d = if (node.isExpanded) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
-                                        color = TextSecondary,
-                                        size = 12.dp,
-                                    )
-                                }
-                                Spacer(Modifier.width(4.dp))
-                            } else {
-                                Spacer(Modifier.width(16.dp))
-                            }
-
-                            LineIcon(
-                                d = icon,
-                                color = if (isHidden && entry.type != "dir") TextSecondary else tint,
-                                size = 15.dp,
-                            )
-                            Spacer(Modifier.width(7.dp))
-
-                            Text(
-                                text = if (entry.type == "symlink") "${entry.name} →" else entry.name,
-                                color = when {
-                                    gitBadge != null -> gitBadge.second
-                                    isSelected -> TextPrimary
-                                    isHidden -> TextSecondary
-                                    else -> TextPrimary
-                                },
-                                fontSize = 12.5.sp,
-                                fontWeight = if (entry.type == "dir" || isSelected) FontWeight.SemiBold else FontWeight.Normal,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
-
-                            if (gitBadge != null) {
-                                Spacer(Modifier.width(6.dp))
-                                Box(
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(5.dp))
-                                        .background(gitBadge.second.copy(alpha = 0.16f))
-                                        .padding(horizontal = 5.dp, vertical = 1.dp),
-                                ) {
-                                    Text(
-                                        text = gitBadge.first,
-                                        color = gitBadge.second,
-                                        fontSize = 10.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                    )
-                                }
-                            }
-
-                            Spacer(Modifier.width(2.dp))
-                            Box(
-                                modifier = Modifier
-                                    .size(28.dp)
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .clickable { onLongPressEntry(entry) },
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                LineIcon(Ic.MORE_VERT, TextSecondary, size = 13.dp, stroke = 2.2.dp)
-                            }
-                        }
+                        TreeRow(
+                            node = node,
+                            selected = node.entry.path == activeFilePath,
+                            onClick = { onClickEntry(node.entry) },
+                            menuOpen = node.entry.path == menuOpenPath,
+                            onOpenMenu = { onOpenMenu(node.entry) },
+                            onDismissMenu = { onDismissMenu(node.entry) },
+                            menuContent = { menuContent(node.entry) },
+                        )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * Một dòng trong cây tệp: thụt theo độ sâu, mũi tên cho thư mục. Chạm giữ hoặc ⋮ mở cùng một
+ * `AppMenu` neo vào nút ⋮ của dòng.
+ */
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun TreeRow(
+    node: FlatTreeNode,
+    selected: Boolean,
+    onClick: () -> Unit,
+    menuOpen: Boolean,
+    onOpenMenu: () -> Unit,
+    onDismissMenu: () -> Unit,
+    menuContent: @Composable ColumnScope.() -> Unit,
+) {
+    // Dòng cuộn khỏi màn khi menu đang mở: đóng menu, để khi cuộn lại không tự bật lên
+    if (menuOpen) {
+        val dismiss by rememberUpdatedState(onDismissMenu)
+        DisposableEffect(Unit) { onDispose { dismiss() } }
+    }
+    val entry = node.entry
+    val isDir = entry.type == "dir"
+    val isHidden = entry.name.startsWith(".")
+    val (icon, _) = fileIconAndTintFor(entry.name, entry.type)
+    val gitBadge = gitBadgeVisualFor(entry.gitStatus)
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onOpenMenu,
+            )
+            .padding(start = (6 + node.depth * 14).dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Box(Modifier.size(16.dp), contentAlignment = Alignment.Center) {
+            if (isDir) {
+                if (node.isLoading) {
+                    SpinningRing(size = 12.dp, stroke = 1.6.dp)
+                } else {
+                    LineIcon(
+                        d = if (node.isExpanded) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
+                        color = TextMuted,
+                        size = 14.dp,
+                    )
+                }
+            }
+        }
+        Spacer(Modifier.width(4.dp))
+
+        LineIcon(
+            d = icon,
+            color = when {
+                selected -> TextPrimary
+                isHidden -> TextMuted
+                else -> TextSecondary
+            },
+            size = 16.dp,
+        )
+        Spacer(Modifier.width(8.dp))
+
+        Text(
+            text = if (entry.type == "symlink") "${entry.name} →" else entry.name,
+            color = if (isHidden && !selected) TextSecondary else TextPrimary,
+            fontSize = TextSize.body,
+            lineHeight = 20.sp,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+
+        if (gitBadge != null) {
+            Spacer(Modifier.width(6.dp))
+            Badge(text = gitBadge.first, color = gitBadge.second, mono = true)
+        }
+
+        Box {
+            AppIconButton(
+                icon = Ic.MORE_VERT,
+                onClick = onOpenMenu,
+                tint = TextMuted,
+                size = 40.dp,
+                iconSize = 16.dp,
+                contentDescription = "Thao tác với ${entry.name}",
+            )
+            AppMenu(expanded = menuOpen, onDismiss = onDismissMenu, content = menuContent)
+        }
+    }
+}
+
+/** Một kết quả tìm: tên tệp, đường dẫn tương đối, và dòng khớp nếu tìm theo nội dung. */
+@Composable
+private fun SearchHitRow(
+    hit: FileSearchHit,
+    relPath: String,
+    onClick: () -> Unit,
+) {
+    val (icon, _) = fileIconAndTintFor(hit.name, hit.type)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+    ) {
+        Box(Modifier.height(20.dp), contentAlignment = Alignment.Center) {
+            LineIcon(icon, TextSecondary, size = 16.dp)
+        }
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = hit.name,
+                    color = TextPrimary,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+                if (hit.line != null) {
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = ":${hit.line}",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                    )
+                }
+            }
+            if (relPath != hit.name) {
+                Text(
+                    text = relPath,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (hit.preview.isNotEmpty()) {
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = hit.preview,
+                    color = TextSecondary,
+                    fontSize = TextSize.caption,
+                    lineHeight = 17.sp,
+                    fontFamily = MonoFont,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }
@@ -1408,34 +1458,11 @@ private fun ExplorerEditorPane(
 ) {
     Column(modifier = modifier.background(ObsidianBg)) {
         if (openTabs.isEmpty() || activeTab == null) {
-            Box(
-                modifier = Modifier.fillMaxSize().padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 460.dp)
-                        .surfaceCard(bg = CardSurface)
-                        .padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    IconTile(Ic.CODE, ClaudeAmber, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "Chọn một tệp từ cây thư mục bên trái",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Hỗ trợ sửa mã nguồn có đánh số dòng & tô màu cú pháp, xem trước Markdown, xem ảnh trực tiếp, phát hiện xung đột 409 khi lưu, và chạm giữ tệp để hỏi trực tiếp Agent (@path).",
-                        color = TextSecondary,
-                        fontSize = 12.5.sp,
-                        lineHeight = 18.sp,
-                    )
-                }
-            }
+            EmptyState(
+                title = "Chọn một tệp để xem",
+                icon = Ic.FILE,
+                modifier = Modifier.fillMaxSize(),
+            )
             return
         }
 
@@ -1443,234 +1470,128 @@ private fun ExplorerEditorPane(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(40.dp)
-                .background(PanelBg)
+                .height(44.dp)
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 8.dp, vertical = 4.dp),
-            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                .padding(horizontal = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             openTabs.forEach { tab ->
-                val selected = tab.path == activeTab.path
-                val (ic, tint) = fileIconAndTintFor(tab.name, "file")
-                Row(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (selected) ElevatedSurface else CardSurface)
-                        .border(
-                            1.dp,
-                            if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                            RoundedCornerShape(8.dp),
-                        )
-                        .clickable { onSelectTab(tab.path) }
-                        .padding(start = 10.dp, end = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(ic, tint, size = 13.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = tab.name,
-                        color = if (selected) TextPrimary else TextSecondary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        maxLines = 1,
-                    )
-                    if (tab.isDirty) {
-                        Spacer(Modifier.width(5.dp))
-                        StatusDot(ClaudeAmber, size = 7.dp)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Box(
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clip(CircleShape)
-                            .clickable { onCloseTab(tab) },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LineIcon(Ic.CLOSE, TextMuted, size = 11.dp)
-                    }
-                }
-            }
-        }
-        HDivider()
-
-        // Thanh hành động của tệp đang mở (Breadcrumb + Xem trước MD + Hỏi Agent + Lưu Ctrl+S)
-        val relPath = activeTab.path.removePrefix(projectRoot).trimStart('/').ifEmpty { activeTab.path }
-        val isSaving = savingTabPath == activeTab.path
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardSurface)
-                .padding(horizontal = 14.dp, vertical = 7.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = relPath,
-                color = TextSecondary,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-
-            Spacer(Modifier.width(8.dp))
-
-            Text(
-                text = formatByteSize(activeTab.size),
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-            )
-
-            if (activeTab.isMarkdown && activeTab.encoding == "utf8") {
-                Spacer(Modifier.width(8.dp))
-                Row(
-                    modifier = Modifier
-                        .height(30.dp)
-                        .surfaceCard(
-                            radius = 8.dp,
-                            bg = if (activeTab.markdownPreview) ClaudeAmber.copy(alpha = 0.16f) else PanelBg,
-                            borderColor = if (activeTab.markdownPreview) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                        )
-                        .clickable { onToggleMarkdownPreview(activeTab) }
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(
-                        d = if (activeTab.markdownPreview) Ic.EDIT else Ic.EYE,
-                        color = if (activeTab.markdownPreview) ClaudeAmber else TextSecondary,
-                        size = 14.dp,
-                    )
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (activeTab.markdownPreview) "Sửa mã" else "Xem trước",
-                        color = if (activeTab.markdownPreview) ClaudeAmber else TextPrimary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-
-            Spacer(Modifier.width(6.dp))
-            Row(
-                modifier = Modifier
-                    .height(30.dp)
-                    .surfaceCard(radius = 8.dp, bg = PanelBg)
-                    .clickable { onAskAgent(activeTab) }
-                    .padding(horizontal = 9.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.CHAT, ClaudeAmber, size = 13.dp)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Hỏi Agent",
-                    color = TextPrimary,
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.SemiBold,
+                EditorTabChip(
+                    name = tab.name,
+                    selected = tab.path == activeTab.path,
+                    dirty = tab.isDirty,
+                    onSelect = { onSelectTab(tab.path) },
+                    onClose = { onCloseTab(tab) },
                 )
             }
-
-            if ((activeTab.extension == "csv" || activeTab.extension == "tsv") && activeTab.forceTextEditor) {
-                Spacer(Modifier.width(6.dp))
-                Row(
-                    modifier = Modifier
-                        .height(30.dp)
-                        .surfaceCard(
-                            radius = 8.dp,
-                            bg = ClaudeAmber.copy(alpha = 0.16f),
-                            borderColor = ClaudeAmber.copy(alpha = 0.5f),
-                        )
-                        .clickable { onToggleForceTextEditor(activeTab) }
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.EYE, ClaudeAmber, size = 14.dp)
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Xem dạng bảng",
-                        color = ClaudeAmber,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-
-            if (activeTab.encoding == "utf8" && !activeTab.isImage && !activeTab.isRichDocument) {
-                Spacer(Modifier.width(6.dp))
-                val canSave = activeTab.isDirty && !isSaving
-                Row(
-                    modifier = Modifier
-                        .height(30.dp)
-                        .clip(RoundedCornerShape(8.dp))
-                        .background(if (canSave) ClaudeAmber else PanelBg)
-                        .border(1.dp, if (canSave) ClaudeAmber else Hairline, RoundedCornerShape(8.dp))
-                        .clickable(enabled = canSave) { onSaveTab(activeTab) }
-                        .padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (isSaving) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 13.dp, stroke = 1.8.dp)
-                    } else {
-                        LineIcon(
-                            d = Ic.SAVE,
-                            color = if (canSave) Color(0xFF0B0C0E) else TextMuted,
-                            size = 13.dp,
-                        )
-                    }
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = if (isSaving) "Đang lưu…" else "Lưu",
-                        color = if (canSave) Color(0xFF0B0C0E) else TextMuted,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
         }
-        HDivider()
+
+        // Tài liệu rich đã tải: thanh công cụ của trình xem thay cho đầu tệp (nút "Hỏi agent" qua extraControls)
+        if (!activeTab.isRichDocument || activeTab.loading || activeTab.error != null) {
+            // Đầu tệp đang mở: tên + đường dẫn, xem trước MD, hỏi agent, Lưu (Ctrl+S)
+            val relPath = activeTab.path.removePrefix(projectRoot).trimStart('/').ifEmpty { activeTab.path }
+            val isSaving = savingTabPath == activeTab.path
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 16.dp, end = 12.dp, top = 2.dp, bottom = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = activeTab.name,
+                            color = TextPrimary,
+                            fontSize = TextSize.body,
+                            lineHeight = 20.sp,
+                            fontWeight = FontWeight.Medium,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        if (activeTab.isDirty) {
+                            Spacer(Modifier.width(8.dp))
+                            Badge(text = "Chưa lưu", color = StatusAmber)
+                        }
+                    }
+                    Text(
+                        text = "$relPath · ${formatByteSize(activeTab.size)}",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+
+                Spacer(Modifier.width(8.dp))
+
+                if ((activeTab.extension == "csv" || activeTab.extension == "tsv") && activeTab.forceTextEditor) {
+                    AppButton(
+                        label = "Xem dạng bảng",
+                        onClick = { onToggleForceTextEditor(activeTab) },
+                        kind = ButtonKind.Ghost,
+                        compact = true,
+                    )
+                }
+
+                if (activeTab.isMarkdown && activeTab.encoding == "utf8") {
+                    AppIconButton(
+                        icon = Ic.EYE,
+                        onClick = { onToggleMarkdownPreview(activeTab) },
+                        size = 40.dp,
+                        selected = activeTab.markdownPreview,
+                        contentDescription = if (activeTab.markdownPreview) "Sửa Markdown" else "Xem trước Markdown",
+                    )
+                }
+
+                AppButton(
+                    label = "Hỏi agent",
+                    onClick = { onAskAgent(activeTab) },
+                    kind = ButtonKind.Ghost,
+                    icon = Ic.CHAT,
+                    compact = true,
+                )
+
+                if (activeTab.encoding == "utf8" && !activeTab.isImage && !activeTab.isRichDocument) {
+                    Spacer(Modifier.width(6.dp))
+                    AppButton(
+                        label = "Lưu",
+                        onClick = { onSaveTab(activeTab) },
+                        kind = ButtonKind.Primary,
+                        enabled = activeTab.isDirty,
+                        compact = true,
+                        loading = isSaving,
+                    )
+                }
+            }
+            HDivider()
+        }
 
         // Nội dung Tab
         when {
             activeTab.loading -> {
                 Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        SpinningRing(color = ClaudeAmber, size = 18.dp)
-                        Spacer(Modifier.width(10.dp))
-                        Text("Đang nạp ${activeTab.name}…", color = TextSecondary, fontSize = 13.sp)
-                    }
+                    InlineProgress("Đang mở ${activeTab.name}…")
                 }
             }
 
             activeTab.error != null -> {
-                Box(Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
-                    Column(
-                        modifier = Modifier
-                            .widthIn(max = 420.dp)
-                            .surfaceCard(bg = CardSurface, borderColor = DangerRed.copy(alpha = 0.45f))
-                            .padding(20.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally,
-                    ) {
-                        LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 24.dp)
-                        Spacer(Modifier.height(10.dp))
-                        Text(activeTab.error, color = DangerRed, fontSize = 13.sp)
-                        Spacer(Modifier.height(12.dp))
-                        Box(
-                            modifier = Modifier
-                                .height(36.dp)
-                                .clip(RoundedCornerShape(9.dp))
-                                .background(ClaudeAmber)
-                                .clickable { onReloadTab(activeTab) }
-                                .padding(horizontal = 14.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text("Thử tải lại", color = Color(0xFF0B0C0E), fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                        }
-                    }
-                }
+                EmptyState(
+                    title = "Không mở được ${activeTab.name}",
+                    hint = activeTab.error,
+                    icon = Ic.ALERT,
+                    modifier = Modifier.fillMaxSize(),
+                    action = {
+                        AppButton(
+                            label = "Thử lại",
+                            onClick = { onReloadTab(activeTab) },
+                            icon = Ic.REFRESH,
+                        )
+                    },
+                )
             }
 
             activeTab.isRichDocument -> {
@@ -1684,6 +1605,15 @@ private fun ExplorerEditorPane(
                         { onToggleForceTextEditor(activeTab) }
                     } else {
                         null
+                    },
+                    extraControls = {
+                        AppButton(
+                            label = "Hỏi agent",
+                            onClick = { onAskAgent(activeTab) },
+                            kind = ButtonKind.Ghost,
+                            icon = Ic.CHAT,
+                            compact = true,
+                        )
                     },
                 )
             }
@@ -1707,6 +1637,49 @@ private fun ExplorerEditorPane(
                 )
             }
         }
+    }
+}
+
+/** Tab của một tệp đang mở: tên, chấm báo chưa lưu (TalkBack đọc "Chưa lưu"), nút đóng. */
+@Composable
+private fun EditorTabChip(
+    name: String,
+    selected: Boolean,
+    dirty: Boolean,
+    onSelect: () -> Unit,
+    onClose: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .height(40.dp)
+            .clip(RoundedCornerShape(Radius.sm))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
+            .clickable(onClick = onSelect)
+            // Chấm vàng chỉ là hình: TalkBack đọc thêm "Chưa lưu"
+            .semantics { if (dirty) stateDescription = "Chưa lưu" }
+            .padding(start = 11.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = name,
+            color = if (selected) TextPrimary else TextSecondary,
+            fontSize = TextSize.body,
+            fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+            maxLines = 1,
+            softWrap = false,
+        )
+        if (dirty) {
+            Spacer(Modifier.width(6.dp))
+            StatusDot(StatusAmber, size = 6.dp)
+        }
+        AppIconButton(
+            icon = Ic.CLOSE,
+            onClick = onClose,
+            tint = TextMuted,
+            size = 40.dp,
+            iconSize = 14.dp,
+            contentDescription = if (dirty) "Đóng $name (chưa lưu)" else "Đóng $name",
+        )
     }
 }
 
@@ -1737,8 +1710,15 @@ private fun MonospaceCodeEditor(
         sb.toString()
     }
 
-    val syntaxVisualTransformation = remember(tab.extension, palette.isDark) {
-        SimpleSyntaxVisualTransformation(tab.extension, palette.isDark)
+    // Màu cú pháp theo bộ màu đang dùng; tô trực tiếp khi gõ chỉ tới 20k ký tự để gõ không giật.
+    val syntax = syntaxColors(palette)
+    val syntaxVisualTransformation = remember(tab.extension, syntax) {
+        SimpleSyntaxVisualTransformation(
+            ext = tab.extension,
+            isDark = palette.isDark,
+            colors = syntax,
+            maxChars = LIVE_HIGHLIGHT_MAX_CHARS,
+        )
     }
 
     Row(
@@ -1751,7 +1731,6 @@ private fun MonospaceCodeEditor(
             modifier = Modifier
                 .width(52.dp)
                 .fillMaxHeight()
-                .background(PanelBg)
                 .verticalScroll(verticalScroll)
                 .padding(vertical = 12.dp, horizontal = 8.dp),
             contentAlignment = Alignment.TopEnd,
@@ -1759,14 +1738,12 @@ private fun MonospaceCodeEditor(
             Text(
                 text = lineNumbersString,
                 color = TextMuted,
-                fontSize = 13.sp,
+                fontSize = TextSize.body,
                 lineHeight = 20.sp,
-                fontFamily = FontFamily.Monospace,
-                style = TextStyle(fontFeatureSettings = "tnum"),
+                fontFamily = MonoFont,
+                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
             )
         }
-
-        VDivider()
 
         // Vùng soạn thảo mã nguồn
         Box(
@@ -1775,17 +1752,17 @@ private fun MonospaceCodeEditor(
                 .fillMaxHeight()
                 .verticalScroll(verticalScroll)
                 .horizontalScroll(horizontalScroll)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(start = 8.dp, end = 16.dp, top = 12.dp, bottom = 12.dp),
         ) {
             BasicTextField(
                 value = tab.currentText,
                 onValueChange = onTextChanged,
                 visualTransformation = syntaxVisualTransformation,
-                textStyle = TextStyle(
+                textStyle = AppTextStyle.copy(
                     color = TextPrimary,
-                    fontSize = 13.sp,
+                    fontSize = TextSize.body,
                     lineHeight = 20.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontFamily = MonoFont,
                 ),
                 cursorBrush = SolidColor(ClaudeAmber),
                 modifier = Modifier
@@ -1803,7 +1780,7 @@ private fun MarkdownPreviewContent(markdown: String) {
             .fillMaxSize()
             .background(ObsidianBg)
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 24.dp, vertical = 18.dp),
+            .padding(horizontal = 24.dp, vertical = 16.dp),
     ) {
         MarkdownText(
             markdown = markdown,
@@ -1813,179 +1790,76 @@ private fun MarkdownPreviewContent(markdown: String) {
 }
 
 @Composable
-private fun ImageViewerContent(tab: OpenEditorTab) {
-    var scaleFactor by rememberSaveable(tab.path) { mutableFloatStateOf(1f) }
-    Column(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(CodeSurface)
-            .padding(16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween,
-        ) {
-            val dimLabel = tab.imageBitmap?.let { "${it.width} × ${it.height} px · " }.orEmpty() +
-                formatByteSize(tab.size)
-            Text(
-                text = dimLabel,
-                color = TextMuted,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(0.75f to "75%", 1f to "100%", 1.5f to "150%", 2f to "200%").forEach { (factor, label) ->
-                    val active = scaleFactor == factor
-                    Box(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .surfaceCard(
-                                radius = 7.dp,
-                                bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                                borderColor = if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                            )
-                            .clickable { scaleFactor = factor }
-                            .padding(horizontal = 9.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) ClaudeAmber else TextSecondary,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
-                        )
-                    }
-                }
-            }
-        }
-
-        Spacer(Modifier.height(12.dp))
-
-        Box(
-            modifier = Modifier
-                .weight(1f)
-                .fillMaxWidth()
-                .surfaceCard(radius = 14.dp, bg = ObsidianBg)
-                .padding(16.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (tab.imageBitmap != null) {
-                val bmp = tab.imageBitmap
-                Image(
-                    bitmap = bmp,
-                    contentDescription = tab.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier
-                        .size(
-                            width = (bmp.width.coerceAtLeast(120) * scaleFactor * 0.5f).dp,
-                            height = (bmp.height.coerceAtLeast(120) * scaleFactor * 0.5f).dp,
-                        ),
-                )
-            } else if (!tab.svgRawText.isNullOrBlank()) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .verticalScroll(rememberScrollState()),
-                ) {
-                    Text(
-                        text = "Tệp vector SVG (${formatByteSize(tab.size)})",
-                        color = ClaudeAmber,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = tab.svgRawText,
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            } else {
-                Text(
-                    text = "Không hiển thị được ảnh (${tab.name})",
-                    color = TextMuted,
-                    fontSize = 13.sp,
-                )
-            }
-        }
-    }
-}
-
-@Composable
 private fun BinaryFilePlaceholder(
     tab: OpenEditorTab,
     onOpenTerminalHere: () -> Unit,
     onAskAgent: () -> Unit,
 ) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 440.dp)
-                .surfaceCard(bg = CardSurface)
-                .padding(22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            IconTile(Ic.FILE, StatusAmber, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "${tab.name} — không mở được",
-                color = TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "Kích thước: ${formatByteSize(tab.size)} · Tệp nhị phân hoặc vượt quá giới hạn 2 MB cho trình soạn thảo văn bản.",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            Spacer(Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                        .clickable(onClick = onOpenTerminalHere)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.TERMINAL, ClaudeAmber, size = 15.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Mở trong Terminal", color = TextPrimary, fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ClaudeAmber)
-                        .clickable(onClick = onAskAgent)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.CHAT, Color(0xFF0B0C0E), size = 15.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text("Hỏi Agent về tệp này", color = Color(0xFF0B0C0E), fontSize = 12.5.sp, fontWeight = FontWeight.Bold)
-                }
+    EmptyState(
+        title = "Không xem được ${tab.name}",
+        hint = "Tệp nhị phân hoặc lớn hơn 2 MB · ${formatByteSize(tab.size)}",
+        icon = Ic.FILE,
+        modifier = Modifier.fillMaxSize(),
+        action = {
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AppButton(
+                    label = "Mở trong Terminal",
+                    onClick = onOpenTerminalHere,
+                    kind = ButtonKind.Ghost,
+                )
+                AppButton(
+                    label = "Hỏi agent",
+                    onClick = onAskAgent,
+                    icon = Ic.CHAT,
+                )
             }
-        }
-    }
+        },
+    )
 }
 
 // ───────────────────────────── Các hộp thoại của Tệp ─────────────────────────────
 
+/**
+ * Đường dẫn nằm sát dưới tiêu đề hộp thoại. AppDialog để sẵn 16dp sau tiêu đề,
+ * nên dòng này tự kéo lên 12dp; `badge` là nhãn trạng thái đứng trước đường dẫn.
+ */
 @Composable
-private fun FileContextMenuDialog(
+private fun DialogPathLine(
+    path: String,
+    badge: (@Composable () -> Unit)? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .layout { measurable, constraints ->
+                val placeable = measurable.measure(constraints)
+                val lift = 12.dp.roundToPx()
+                layout(placeable.width, (placeable.height - lift).coerceAtLeast(0)) {
+                    placeable.place(0, -lift)
+                }
+            },
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        if (badge != null) {
+            badge()
+            Spacer(Modifier.width(8.dp))
+        }
+        Text(
+            text = path,
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            lineHeight = 16.sp,
+            fontFamily = MonoFont,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
+}
+
+/** Các mục trong menu ⋮ của một tệp/thư mục (nằm trong `AppMenu` của `TreeRow`). */
+@Composable
+private fun FileContextMenuItems(
     entry: FileTreeEntry,
     onNewFile: () -> Unit,
     onNewFolder: () -> Unit,
@@ -1994,78 +1868,18 @@ private fun FileContextMenuDialog(
     onCopyPath: () -> Unit,
     onOpenInTerminal: () -> Unit,
     onAskAgent: () -> Unit,
-    onDismiss: () -> Unit,
 ) {
-    val (ic, tint) = fileIconAndTintFor(entry.name, entry.type)
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(7.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(ic, tint, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = entry.name,
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = entry.path,
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            ExplorerContextRow(Ic.FILE_PLUS, "Mới tệp", ClaudeAmber, onNewFile)
-            ExplorerContextRow(Ic.FOLDER_PLUS, "Mới thư mục", ClaudeAmber, onNewFolder)
-            ExplorerContextRow(Ic.EDIT, "Đổi tên", TextPrimary, onRename)
-            ExplorerContextRow(Ic.COPY, "Sao chép đường dẫn", TextPrimary, onCopyPath)
-            ExplorerContextRow(Ic.TERMINAL, "Mở trong Terminal", CodexGreen, onOpenInTerminal)
-            ExplorerContextRow(Ic.CHAT, "Hỏi agent về tệp này (@path)", GeminiBlue, onAskAgent)
-            ExplorerContextRow(Ic.TRASH, "Xoá", DangerRed, onDelete)
-        }
-    }
-}
-
-@Composable
-private fun ExplorerContextRow(
-    icon: String,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = 10.dp, bg = CardSurface)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(icon, tint, size = 16.dp)
-        Spacer(Modifier.width(11.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 13.5.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
+    MenuRow("Tạo tệp", onClick = onNewFile, icon = Ic.FILE_PLUS)
+    MenuRow("Tạo thư mục", onClick = onNewFolder, icon = Ic.FOLDER_PLUS)
+    MenuRow("Đổi tên", onClick = onRename, icon = Ic.EDIT)
+    MenuRow("Chép đường dẫn", onClick = onCopyPath, icon = Ic.COPY)
+    MenuRow("Mở trong Terminal", onClick = onOpenInTerminal, icon = Ic.TERMINAL)
+    MenuRow(
+        label = if (entry.type == "dir") "Hỏi agent về thư mục này" else "Hỏi agent về tệp này",
+        onClick = onAskAgent,
+        icon = Ic.CHAT,
+    )
+    MenuRow("Xoá", onClick = onDelete, icon = Ic.TRASH, tint = DangerRed)
 }
 
 @Composable
@@ -2075,85 +1889,58 @@ private fun DeleteFileStep1Dialog(
     onRequestPermanentDelete: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(20.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.TRASH, DangerRed, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(12.dp))
-                Text(
-                    text = "Xoá \"${entry.name}\"?",
-                    color = TextPrimary,
-                    fontSize = 16.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.weight(1f),
-                )
-            }
-            Spacer(Modifier.height(10.dp))
-            Text(
-                text = "Theo mặc định, tệp được chuyển an toàn vào thư mục <project>/.turbo-trash/. Bạn cũng có thể chọn xoá vĩnh viễn (sẽ yêu cầu xác nhận lần 2).",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            Spacer(Modifier.height(16.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(ClaudeAmber)
-                        .clickable(onClick = onMoveToTrash),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Chuyển vào thùng rác (.turbo-trash)",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .surfaceCard(
-                            radius = 11.dp,
-                            bg = DangerRed.copy(alpha = 0.14f),
-                            borderColor = DangerRed.copy(alpha = 0.45f),
-                        )
-                        .clickable(onClick = onRequestPermanentDelete),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Xoá vĩnh viễn (Hỏi xác nhận lần 2)…",
-                        color = DangerRed,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .surfaceCard(radius = 11.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Huỷ",
-                        color = TextSecondary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
+    AppDialog(
+        title = "Xoá \"${entry.name}\"?",
+        onDismiss = onDismiss,
+        actions = {
+            AppButton("Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton("Chuyển vào thùng rác", onClick = onMoveToTrash, kind = ButtonKind.Primary)
+        },
+    ) {
+        DialogPathLine(entry.path)
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "Thùng rác là thư mục .turbo-trash của dự án, có thể lấy lại từ đó.",
+            color = TextSecondary,
+            fontSize = TextSize.body,
+            lineHeight = 21.sp,
+        )
+        Spacer(Modifier.height(8.dp))
+        // Đường xoá hẳn: nút chữ phụ, tách khỏi hàng nút chính (vẫn hỏi lại lần nữa)
+        AppButton(
+            label = "Xoá vĩnh viễn…",
+            onClick = onRequestPermanentDelete,
+            kind = ButtonKind.Ghost,
+            compact = true,
+        )
+    }
+}
+
+@Composable
+private fun CloseDirtyTabDialog(
+    tab: OpenEditorTab,
+    saving: Boolean,
+    onSaveAndClose: () -> Unit,
+    onDiscard: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    AppDialog(
+        title = "Đóng \"${tab.name}\" khi chưa lưu?",
+        onDismiss = onDismiss,
+        actions = {
+            AppButton("Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton("Bỏ thay đổi", onClick = onDiscard, kind = ButtonKind.Danger)
+            AppButton("Lưu rồi đóng", onClick = onSaveAndClose, kind = ButtonKind.Primary, loading = saving)
+        },
+    ) {
+        DialogPathLine(tab.path, badge = { Badge(text = "Chưa lưu", color = StatusAmber) })
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "Bỏ thay đổi sẽ mất phần bạn vừa sửa trong tệp này.",
+            color = TextSecondary,
+            fontSize = TextSize.body,
+            lineHeight = 21.sp,
+        )
     }
 }
 
@@ -2164,94 +1951,24 @@ private fun FileConflict409Dialog(
     onForceOverwrite: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(20.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.SHIELD_ALERT, StatusAmber, boxSize = 38.dp, radius = 10.dp, iconSize = 19.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Xung đột tệp trên đĩa (HTTP 409)",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = tab.path,
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Tệp \"${tab.name}\" đã bị thay đổi trên đĩa (bởi Agent hoặc tiến trình khác) kể từ lúc bạn mở trong trình soạn thảo. Hãy chọn cách xử lý:",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            Spacer(Modifier.height(16.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(ClaudeAmber)
-                        .clickable(onClick = onReloadFromDisk),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Tải lại bản mới trên đĩa (Bỏ sửa đổi hiện tại)",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .surfaceCard(
-                            radius = 11.dp,
-                            bg = DangerRed.copy(alpha = 0.14f),
-                            borderColor = DangerRed.copy(alpha = 0.45f),
-                        )
-                        .clickable(onClick = onForceOverwrite),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Ghi đè bản đang sửa lên đĩa",
-                        color = DangerRed,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(40.dp)
-                        .surfaceCard(radius = 11.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Huỷ (Giữ nguyên màn hình để sao chép)",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-        }
+    AppDialog(
+        title = "Tệp đã đổi trên đĩa",
+        onDismiss = onDismiss,
+        actions = {
+            AppButton("Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton("Ghi đè", onClick = onForceOverwrite, kind = ButtonKind.Danger)
+            AppButton("Tải lại từ đĩa", onClick = onReloadFromDisk, kind = ButtonKind.Primary)
+        },
+    ) {
+        DialogPathLine(tab.path, badge = { Badge(text = "Xung đột", color = StatusAmber) })
+        Spacer(Modifier.height(12.dp))
+        Text(
+            text = "\"${tab.name}\" đã bị agent hoặc tiến trình khác sửa sau khi bạn mở. " +
+                "Tải lại sẽ bỏ phần bạn đang sửa; ghi đè sẽ thay bản trên đĩa bằng bản đang sửa.",
+            color = TextSecondary,
+            fontSize = TextSize.body,
+            lineHeight = 21.sp,
+        )
     }
 }
 
@@ -2263,91 +1980,82 @@ fun ProjectQuickSwitchDialog(
     onBrowseFolder: () -> Unit,
     onDismiss: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(
+        title = "Chuyển dự án",
+        onDismiss = onDismiss,
+        subtitle = "Áp dụng cho Chat, Tệp, Git và Terminal",
+    ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .heightIn(max = 364.dp)
+                .verticalScroll(rememberScrollState()),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.FOLDER, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Chuyển dự án làm việc",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Đồng bộ giữa Chat, Tệp, Git và Terminal",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            projects.forEach { proj ->
-                val selected = proj.path == currentProjectPath
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 10.dp,
-                            bg = if (selected) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                            borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                        )
-                        .clickable { onSelectProject(proj.path) }
-                        .padding(horizontal = 12.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.FOLDER, if (selected) ClaudeAmber else TextSecondary, size = 16.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = proj.name,
-                            color = TextPrimary,
-                            fontSize = 13.5.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = proj.path,
-                            color = TextMuted,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (selected) {
-                        LineIcon(Ic.CHECK, ClaudeAmber, size = 16.dp, stroke = 2.2.dp)
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                    .clickable(onClick = onBrowseFolder)
-                    .padding(horizontal = 12.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.Center,
-            ) {
-                LineIcon(Ic.FOLDER_PLUS, ClaudeAmber, size = 16.dp)
-                Spacer(Modifier.width(8.dp))
+            if (projects.isEmpty()) {
                 Text(
-                    text = "Duyệt chọn thư mục khác…",
-                    color = ClaudeAmber,
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = "Chưa có dự án đã lưu",
+                    color = TextMuted,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
                 )
             }
+            projects.forEach { proj ->
+                ProjectPathRow(
+                    name = proj.name,
+                    path = proj.path,
+                    selected = proj.path == currentProjectPath,
+                    onClick = { onSelectProject(proj.path) },
+                )
+            }
+        }
+        ListRow(
+            title = "Chọn thư mục khác…",
+            onClick = onBrowseFolder,
+            icon = Ic.FOLDER_PLUS,
+        )
+    }
+}
+
+/** Một dự án trong danh sách chuyển nhanh: tên ở trên, đường dẫn (mono) ở dưới. */
+@Composable
+private fun ProjectPathRow(
+    name: String,
+    path: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 52.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LineIcon(Ic.FOLDER, if (selected) TextPrimary else TextSecondary, size = 18.dp, stroke = 1.8.dp)
+        Spacer(Modifier.width(10.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = name,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+            Text(
+                text = path,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                lineHeight = 16.sp,
+                fontFamily = MonoFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
         }
     }
 }
@@ -2383,28 +2091,42 @@ fun normalizeSyntaxExtension(rawLangOrExt: String): String {
     }
 }
 
+/** Giới hạn tô màu trực tiếp trong trình sửa (mỗi phím gõ tô lại cả tệp). Khối mã tĩnh trong chat dùng 60k. */
+private const val LIVE_HIGHLIGHT_MAX_CHARS = 20_000
+private const val STATIC_HIGHLIGHT_MAX_CHARS = 60_000
+
+/**
+ * Tô màu khối mã (chat, xem trước). Màu lấy từ `syntaxColors()` của bộ màu đang dùng;
+ * `isDark` giữ lại cho tương thích, không còn quyết định màu.
+ */
 fun highlightCodeSyntax(
     raw: String,
     extOrLanguage: String,
     isDark: Boolean = AppThemeState.palette.isDark,
 ): AnnotatedString {
-    if (raw.isEmpty() || raw.length > 60_000) {
+    if (raw.isEmpty() || raw.length > STATIC_HIGHLIGHT_MAX_CHARS) {
         return AnnotatedString(raw)
     }
     val ext = normalizeSyntaxExtension(extOrLanguage)
     return SimpleSyntaxVisualTransformation(ext, isDark).highlightToAnnotatedString(raw)
 }
 
+/**
+ * Tô màu cú pháp đơn giản theo dòng. `colors` mặc định theo bộ màu hiện tại (đạt 4.5:1 trên
+ * CodeSurface ở mọi biến thể). Văn bản dài hơn `maxChars` để chữ trơn.
+ */
 internal class SimpleSyntaxVisualTransformation(
     private val ext: String,
-    private val isDark: Boolean,
+    @Suppress("unused") private val isDark: Boolean,
+    colors: SyntaxColors = syntaxColors(),
+    private val maxChars: Int = STATIC_HIGHLIGHT_MAX_CHARS,
 ) : VisualTransformation {
 
-    private val keywordColor = if (isDark) Color(0xFFC084FC) else Color(0xFF7C3AED)
-    private val stringColor = if (isDark) Color(0xFF34D399) else Color(0xFF059669)
-    private val commentColor = if (isDark) Color(0xFF6B7280) else Color(0xFF9CA3AF)
-    private val numberColor = if (isDark) Color(0xFFFBBF24) else Color(0xFFD97706)
-    private val headingOrTagColor = if (isDark) Color(0xFF60A5FA) else Color(0xFF2563EB)
+    private val keywordColor = colors.keyword
+    private val stringColor = colors.string
+    private val commentColor = colors.comment
+    private val numberColor = colors.number
+    private val headingOrTagColor = colors.tag
 
     private val keywords: Set<String> = when (ext) {
         "kt", "kts", "java" -> setOf(
@@ -2478,7 +2200,7 @@ internal class SimpleSyntaxVisualTransformation(
 
     override fun filter(text: AnnotatedString): TransformedText {
         val raw = text.text
-        if (raw.isEmpty() || raw.length > 60_000) {
+        if (raw.isEmpty() || raw.length > maxChars) {
             return TransformedText(text, OffsetMapping.Identity)
         }
         return TransformedText(highlightToAnnotatedString(raw), OffsetMapping.Identity)
@@ -2500,7 +2222,7 @@ internal class SimpleSyntaxVisualTransformation(
             var firstNonSpace = start
             while (firstNonSpace < end && raw[firstNonSpace] == ' ') firstNonSpace++
             if (firstNonSpace < end && raw[firstNonSpace] == '#') {
-                addStyle(SpanStyle(color = headingOrTagColor, fontWeight = FontWeight.Bold), start, end)
+                addStyle(SpanStyle(color = headingOrTagColor, fontWeight = FontWeight.SemiBold), start, end)
                 return
             }
         }
@@ -2541,7 +2263,7 @@ internal class SimpleSyntaxVisualTransformation(
                 addStyle(
                     SpanStyle(
                         color = if (isJsonKey) headingOrTagColor else stringColor,
-                        fontWeight = if (isJsonKey) FontWeight.SemiBold else FontWeight.Normal,
+                        fontWeight = if (isJsonKey) FontWeight.Medium else FontWeight.Normal,
                     ),
                     qStart,
                     i,
@@ -2576,7 +2298,7 @@ internal class SimpleSyntaxVisualTransformation(
                 if (word.startsWith("@")) {
                     addStyle(SpanStyle(color = numberColor), wStart, i)
                 } else if (word in keywords || (isJson && word in setOf("true", "false", "null"))) {
-                    addStyle(SpanStyle(color = keywordColor, fontWeight = FontWeight.SemiBold), wStart, i)
+                    addStyle(SpanStyle(color = keywordColor, fontWeight = FontWeight.Medium), wStart, i)
                 }
                 continue
             }
@@ -2605,32 +2327,30 @@ internal class SimpleSyntaxVisualTransformation(
 }
 
 fun fileIconAndTintFor(name: String, type: String): Pair<String, Color> {
-    if (type == "dir") return Ic.FOLDER to Color(0xFFE57C48)
+    // Loại tệp phân biệt bằng hình icon; màu luôn là TextSecondary (icon đứng trần, không tô màu).
+    if (type == "dir") return Ic.FOLDER to TextSecondary
     val ext = name.substringAfterLast('.', "").lowercase()
-    return when (ext) {
-        "kt", "kts" -> Ic.CODE to Color(0xFFA78BFA)
-        "js", "mjs", "cjs", "ts", "tsx", "jsx" -> Ic.CODE to Color(0xFFFBBF24)
-        "py" -> Ic.CODE to Color(0xFF60A5FA)
-        "json", "yml", "yaml", "toml" -> Ic.FILE to Color(0xFF34D399)
-        "md", "markdown", "txt" -> Ic.FILE to Color(0xFF93C5FD)
-        "sh", "bash", "zsh" -> Ic.TERMINAL to Color(0xFF2FD159)
-        "html", "htm", "css", "scss", "xml" -> Ic.CODE to Color(0xFFF43F5E)
-        in ImageExtensions -> Ic.IMAGE to Color(0xFF06B6D4)
-        else -> Ic.FILE to Color(0xFFC2C7D0)
+    val icon = when (ext) {
+        "kt", "kts", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py",
+        "html", "htm", "css", "scss", "xml" -> Ic.CODE
+        "sh", "bash", "zsh" -> Ic.TERMINAL
+        in ImageExtensions -> Ic.IMAGE
+        else -> Ic.FILE
     }
+    return icon to TextSecondary
 }
 
 fun gitBadgeVisualFor(rawStatus: String): Pair<String, Color>? {
     val clean = rawStatus.trim().uppercase()
     if (clean.isEmpty()) return null
     return when {
-        clean.contains("C") || clean.contains("!") || clean == "UU" -> "C" to Color(0xFFFF3B30)
-        clean.contains("A") -> "A" to Color(0xFF2FD159)
-        clean.contains("D") -> "D" to Color(0xFFFF3B30)
-        clean.contains("U") || clean.contains("?") -> "U" to Color(0xFF60A5FA)
-        clean.contains("R") -> "R" to Color(0xFFA78BFA)
-        clean.contains("M") -> "M" to Color(0xFFFFB020)
-        else -> clean.take(1) to Color(0xFFFFB020)
+        clean.contains("C") || clean.contains("!") || clean == "UU" -> "C" to DangerRed
+        clean.contains("A") -> "A" to StatusGreen
+        clean.contains("D") -> "D" to DangerRed
+        clean.contains("U") || clean.contains("?") -> "U" to StatusGreen
+        clean.contains("R") -> "R" to TextSecondary
+        clean.contains("M") -> "M" to StatusAmber
+        else -> clean.take(1) to StatusAmber
     }
 }
 
@@ -2638,8 +2358,8 @@ fun formatByteSize(bytes: Long): String {
     if (bytes <= 0L) return "0 B"
     return when {
         bytes < 1024L -> "$bytes B"
-        bytes < 1024L * 1024L -> String.format(Locale.US, "%.1f KB", bytes / 1024.0)
-        bytes < 1024L * 1024L * 1024L -> String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
-        else -> String.format(Locale.US, "%.2f GB", bytes / (1024.0 * 1024.0 * 1024.0))
+        bytes < 1024L * 1024L -> "${formatDecimalVi(bytes / 1024.0, 1)} KB"
+        bytes < 1024L * 1024L * 1024L -> "${formatDecimalVi(bytes / (1024.0 * 1024.0), 2)} MB"
+        else -> "${formatDecimalVi(bytes / (1024.0 * 1024.0 * 1024.0), 2)} GB"
     }
 }

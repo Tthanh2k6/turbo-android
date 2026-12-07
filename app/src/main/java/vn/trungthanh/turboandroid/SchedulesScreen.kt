@@ -2,14 +2,13 @@ package vn.trungthanh.turboandroid
 
 import android.app.DatePickerDialog
 import android.app.TimePickerDialog
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -22,16 +21,16 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.relocation.BringIntoViewRequester
+import androidx.compose.foundation.relocation.bringIntoViewRequester
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -41,21 +40,22 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -65,15 +65,31 @@ import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
+/** Kiểu chữ cho ngày giờ và số: chữ số đều bề ngang. */
+private val ScheduleTnum = AppTextStyle.copy(fontFeatureSettings = "tnum")
+
 private val HoChiMinhZone: ZoneId = runCatching { ZoneId.of("Asia/Ho_Chi_Minh") }.getOrElse { ZoneId.systemDefault() }
 
 /**
- * Màn hình "Lịch chạy" (SPEC_V5 Mục 8):
- * - Mở từ Trung tâm Cài đặt (Settings Hub) hoặc biểu tượng đồng hồ trên thanh tiêu đề Chat.
- * - Liệt kê các lịch hẹn giờ (ISO `at` hoặc `cron` 5 trường theo giờ Asia/Ho_Chi_Minh).
- * - Tạo / Sửa lịch với bộ chọn Ngày & Giờ (DatePicker / TimePicker) và các mẫu nhanh:
- *   "Mỗi đêm 02:00" (`0 2 * * *`) và "Khi hạn mức reset" (tự lấy giờ reset từ snapshot hạn mức + cổng `onlyIfLimitBelow`).
- * - Bật / tắt (`enabled`), Chạy ngay (`POST /api/schedules/:id/run`), Xoá, và xem Kết quả lần chạy cuối kèm liên kết mở phiên.
+ * Thông báo sau thao tác. `scheduleId` != null thì hiện ngay dưới hàng lịch đó, còn lại ở đầu danh sách.
+ * `retry` có thì kèm nút "Thử lại".
+ */
+private data class ScheduleNotice(
+    val text: String,
+    val kind: NoticeKind,
+    val scheduleId: String? = null,
+    val retry: (() -> Unit)? = null,
+)
+
+/**
+ * Màn hình "Lịch chạy" (SPEC_V5 Mục 8), một mục của Trung tâm Cài đặt:
+ * - Liệt kê các lịch hẹn giờ (ISO `at` hoặc `cron` 5 trường theo giờ Asia/Ho_Chi_Minh) thành các hàng phẳng.
+ * - Tạo / Sửa lịch trong hộp biểu mẫu (lỗi hiện ngay trong hộp, dưới ô liên quan) với bộ chọn Ngày & Giờ
+ *   và các mẫu nhanh: "Mỗi đêm 02:00" (`0 2 * * *`), "Khi hạn mức đặt lại" (giờ reset từ snapshot hạn mức
+ *   + cổng `onlyIfLimitBelow`), "Mỗi sáng 08:00", "Sau 1 giờ".
+ * - Bật / tắt (`enabled`), Chạy ngay (`POST /api/schedules/:id/run`), Xoá, kết quả lần chạy cuối kèm nút mở phiên.
+ *
+ * `onBackToChat` giữ trong chữ ký cho chỗ gọi cũ; điều hướng do hub cài đặt lo nên màn không có nút quay lại.
  */
 @Composable
 fun SchedulesScreen(
@@ -86,27 +102,28 @@ fun SchedulesScreen(
     projects: List<ProjectItem> = emptyList(),
     agentDetails: List<AgentDetail> = DaemonApi.defaultAgentDetails,
     onOpenSession: (sessionId: String) -> Unit = {},
-    onBackToChat: (() -> Unit)? = null,
+    @Suppress("UNUSED_PARAMETER") onBackToChat: (() -> Unit)? = null,
 ) {
     val scope = rememberCoroutineScope()
     val schedules = remember { mutableStateListOf<ScheduleItem>() }
-    var loading by remember { mutableStateOf(false) }
-    var runningScheduleId by remember { mutableStateOf<String?>(null) }
-    var togglingScheduleId by remember { mutableStateOf<String?>(null) }
-    var statusNotice by remember { mutableStateOf<String?>(null) }
-    var errorNotice by remember { mutableStateOf<String?>(null) }
+    // Bắt đầu ở trạng thái đang tải để không nháy EmptyState trước lần tải đầu.
+    var loading by remember { mutableStateOf(true) }
+    var loadError by remember { mutableStateOf<String?>(null) }
+    val runningIds = remember { mutableStateListOf<String>() }
+    val togglingIds = remember { mutableStateListOf<String>() }
+    var notice by remember { mutableStateOf<ScheduleNotice?>(null) }
 
-    var showCreateDialog by rememberSaveable { mutableStateOf(false) }
-    var initialPresetForDialog by rememberSaveable { mutableStateOf("") } // "" | "nightly_2am" | "on_limit_reset"
-    var editingSchedule by remember { mutableStateOf<ScheduleItem?>(null) }
-    var confirmDeleteTarget by remember { mutableStateOf<ScheduleItem?>(null) }
+    // Hộp biểu mẫu và hộp xoá giữ qua xoay màn / đổi màn (chỉ lưu id, dữ liệu lấy lại từ danh sách).
+    var showForm by rememberSaveable { mutableStateOf(false) }
+    var editingId by rememberSaveable { mutableStateOf<String?>(null) }
+    var confirmDeleteId by rememberSaveable { mutableStateOf<String?>(null) }
 
     // Lưu thông tin hạn mức & thời điểm reset mới nhất của từng agent (claude, codex) để phục vụ preset "Khi hạn mức reset"
     val agentLimitsMap = remember { mutableStateMapOf<String, List<UsageLimitBar>>() }
 
     fun loadSchedulesAndLimits() {
         loading = true
-        errorNotice = null
+        loadError = null
         scope.launch {
             val schedRes = withContext(Dispatchers.IO) {
                 DaemonApi.fetchSchedules(daemonUrl, daemonToken)
@@ -119,7 +136,7 @@ fun SchedulesScreen(
                 schedules.clear()
                 schedules.addAll(list)
             }.onFailure { err ->
-                errorNotice = "Không tải được danh sách lịch chạy: ${err.message}"
+                loadError = "Không tải được danh sách lịch chạy: ${err.message}"
             }
             usageRes.onSuccess { usage ->
                 usage.agents.forEach { card ->
@@ -135,10 +152,19 @@ fun SchedulesScreen(
         loadSchedulesAndLimits()
     }
 
+    // Thông báo thành công tự ẩn sau 4 giây; lỗi ở lại tới khi đóng hoặc thử lại.
+    LaunchedEffect(notice) {
+        val shown = notice
+        if (shown != null && shown.kind == NoticeKind.Success) {
+            delay(4000)
+            if (notice === shown) notice = null
+        }
+    }
+
     fun handleToggleEnabled(item: ScheduleItem, nextEnabled: Boolean) {
-        if (togglingScheduleId != null) return
-        togglingScheduleId = item.id
-        errorNotice = null
+        if (item.id in togglingIds) return
+        togglingIds.add(item.id)
+        if (notice?.scheduleId == item.id) notice = null
         val idx = schedules.indexOfFirst { it.id == item.id }
         if (idx >= 0) {
             schedules[idx] = schedules[idx].copy(enabled = nextEnabled)
@@ -152,57 +178,84 @@ fun SchedulesScreen(
                     enabled = nextEnabled,
                 )
             }
-            togglingScheduleId = null
+            togglingIds.remove(item.id)
             res.onSuccess { updated ->
                 val curIdx = schedules.indexOfFirst { it.id == item.id }
                 if (curIdx >= 0) {
                     schedules[curIdx] = schedules[curIdx].copy(enabled = updated.enabled)
                 }
-                statusNotice = if (nextEnabled) "Đã bật lịch chạy" else "Đã tạm tắt lịch chạy"
             }.onFailure { err ->
-                errorNotice = "Cập nhật lịch chạy thất bại: ${err.message}"
+                // Công tắc quay lại ngay, rồi tải lại để khớp với daemon.
+                val curIdx = schedules.indexOfFirst { it.id == item.id }
+                if (curIdx >= 0) {
+                    schedules[curIdx] = schedules[curIdx].copy(enabled = !nextEnabled)
+                }
+                notice = ScheduleNotice(
+                    text = if (nextEnabled) "Không bật được lịch: ${err.message}" else "Không tắt được lịch: ${err.message}",
+                    kind = NoticeKind.Error,
+                    scheduleId = item.id,
+                    retry = { handleToggleEnabled(item, nextEnabled) },
+                )
                 loadSchedulesAndLimits()
             }
         }
     }
 
     fun handleRunNow(item: ScheduleItem) {
-        if (runningScheduleId != null) return
-        runningScheduleId = item.id
-        errorNotice = null
-        statusNotice = "Đang kích hoạt chạy ngay lịch \"${item.text.take(36)}\"…"
+        if (item.id in runningIds) return
+        runningIds.add(item.id)
+        if (notice?.scheduleId == item.id) notice = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.runScheduleNow(daemonUrl, daemonToken, item.id)
             }
-            runningScheduleId = null
+            runningIds.remove(item.id)
             res.onSuccess { runRes ->
-                statusNotice = buildString {
-                    append("Đã chạy lịch thành công")
-                    if (runRes.message.isNotBlank()) append(" · ${runRes.message}")
-                }
+                notice = ScheduleNotice(
+                    text = buildString {
+                        append("Đã chạy lịch")
+                        if (runRes.message.isNotBlank()) append(" · ${runRes.message}")
+                    },
+                    kind = NoticeKind.Success,
+                    scheduleId = item.id,
+                )
                 loadSchedulesAndLimits()
             }.onFailure { err ->
-                errorNotice = "Chạy lịch thất bại: ${err.message}"
+                notice = ScheduleNotice(
+                    text = "Chạy lịch thất bại: ${err.message}",
+                    kind = NoticeKind.Error,
+                    scheduleId = item.id,
+                    retry = { handleRunNow(item) },
+                )
                 loadSchedulesAndLimits()
             }
         }
     }
 
     fun handleDeleteConfirmed(item: ScheduleItem) {
-        confirmDeleteTarget = null
-        errorNotice = null
+        confirmDeleteId = null
+        if (notice?.scheduleId == item.id) notice = null
         scope.launch {
             val res = withContext(Dispatchers.IO) {
                 DaemonApi.deleteSchedule(daemonUrl, daemonToken, item.id)
             }
             res.onSuccess {
                 schedules.removeAll { it.id == item.id }
-                statusNotice = "Đã xoá lịch chạy"
+                notice = ScheduleNotice(text = "Đã xoá lịch chạy", kind = NoticeKind.Success)
             }.onFailure { err ->
-                errorNotice = "Xoá lịch chạy thất bại: ${err.message}"
+                notice = ScheduleNotice(
+                    text = "Xoá lịch chạy thất bại: ${err.message}",
+                    kind = NoticeKind.Error,
+                    scheduleId = item.id,
+                    retry = { handleDeleteConfirmed(item) },
+                )
             }
         }
+    }
+
+    fun openCreateForm() {
+        editingId = null
+        showForm = true
     }
 
     Column(
@@ -210,732 +263,483 @@ fun SchedulesScreen(
             .fillMaxSize()
             .background(ObsidianBg),
     ) {
-        // Thanh tiêu đề Lịch chạy
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(58.dp)
-                .background(PanelBg)
-                .padding(horizontal = 20.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            if (onBackToChat != null) {
-                Row(
-                    modifier = Modifier
-                        .height(36.dp)
-                        .surfaceCard(radius = 9.dp, bg = CardSurface)
-                        .clickable(onClick = onBackToChat)
-                        .padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.BACK, TextPrimary, size = 15.dp)
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Chat",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Spacer(Modifier.width(10.dp))
-            }
-
-            IconTile(Ic.CLOCK, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text(
-                    text = "Lịch chạy tự động",
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    fontWeight = FontWeight.Bold,
-                    maxLines = 1,
-                )
-                Text(
-                    text = "Hẹn giờ hoặc Cron 5 trường (Asia/Ho_Chi_Minh) · Kiểm tra hạn mức gói",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
-            }
-
-            Spacer(Modifier.width(8.dp))
-
-            // Nút Làm mới
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(enabled = !loading) { loadSchedulesAndLimits() }
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
+        ScreenTopBar(
+            title = "Lịch chạy",
+            modifier = Modifier.padding(horizontal = 12.dp),
+            subtitle = "Giờ Việt Nam (GMT+7)",
+            actions = {
+                // Ô cố định 44dp: vòng quay và nút làm mới cùng cỡ nên nút Primary không xê dịch.
                 if (loading) {
-                    SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
-                } else {
-                    LineIcon(Ic.REFRESH, ClaudeAmber, size = 14.dp)
-                }
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Làm mới",
-                    color = TextPrimary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            Spacer(Modifier.width(8.dp))
-
-            // Nút + Tạo lịch chạy
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(RoundedCornerShape(9.dp))
-                    .background(ClaudeAmber)
-                    .clickable {
-                        editingSchedule = null
-                        initialPresetForDialog = ""
-                        showCreateDialog = true
-                    }
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.2.dp)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Tạo lịch chạy",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
-        HDivider()
-
-        // Dải mẫu nhanh (Presets: "Mỗi đêm 02:00" & "Khi hạn mức reset")
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(CardSurface)
-                .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 18.dp, vertical = 9.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Text(
-                text = "MẪU NHANH:",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-            )
-
-            SchedulePresetQuickButton(
-                title = "Mỗi đêm 02:00",
-                subtitle = "cron 0 2 * * *",
-                icon = Ic.CLOCK,
-                tint = ClaudeAmber,
-                onClick = {
-                    editingSchedule = null
-                    initialPresetForDialog = "nightly_2am"
-                    showCreateDialog = true
-                },
-            )
-
-            SchedulePresetQuickButton(
-                title = "Khi hạn mức reset",
-                subtitle = "Theo giờ đặt lại gói / < %",
-                icon = Ic.CHART,
-                tint = CodexGreen,
-                onClick = {
-                    editingSchedule = null
-                    initialPresetForDialog = "on_limit_reset"
-                    showCreateDialog = true
-                },
-            )
-        }
-        HDivider()
-
-        if (statusNotice != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(StatusGreen.copy(alpha = 0.13f))
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.CHECK, StatusGreen, size = 15.dp, stroke = 2.1.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = statusNotice.orEmpty(),
-                    color = StatusGreen,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "Đóng",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { statusNotice = null },
-                )
-            }
-            HDivider()
-        }
-
-        if (errorNotice != null) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .background(DangerRed.copy(alpha = 0.14f))
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 15.dp)
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = errorNotice.orEmpty(),
-                    color = DangerRed,
-                    fontSize = 12.5.sp,
-                    modifier = Modifier.weight(1f),
-                )
-                Text(
-                    text = "Đóng",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    modifier = Modifier.clickable { errorNotice = null },
-                )
-            }
-            HDivider()
-        }
-
-        if (schedules.isEmpty() && !loading) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .padding(24.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(
-                    modifier = Modifier
-                        .widthIn(max = 480.dp)
-                        .surfaceCard(bg = CardSurface)
-                        .padding(22.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                ) {
-                    IconTile(Ic.CLOCK, ClaudeAmber, boxSize = 46.dp, radius = 13.dp, iconSize = 22.dp)
-                    Spacer(Modifier.height(12.dp))
-                    Text(
-                        text = "Chưa có lịch chạy tự động nào",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = "Đặt lịch cho Agent tự chạy lệnh vào ban đêm (02:00 sáng) hoặc ngay khi hạn mức gói 5 giờ / tuần vừa đặt lại. Lịch được lưu bền vững trên daemon qua các lần khởi động lại.",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        lineHeight = 19.sp,
-                    )
-                    Spacer(Modifier.height(16.dp))
-                    Row(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    Box(
+                        modifier = Modifier
+                            .size(44.dp)
+                            .semantics { contentDescription = "Đang tải lịch chạy" },
+                        contentAlignment = Alignment.Center,
                     ) {
-                        Row(
-                            modifier = Modifier
-                                .height(38.dp)
-                                .surfaceCard(
-                                    radius = 10.dp,
-                                    bg = ClaudeAmber.copy(alpha = 0.16f),
-                                    borderColor = ClaudeAmber.copy(alpha = 0.5f),
-                                )
-                                .clickable {
-                                    editingSchedule = null
-                                    initialPresetForDialog = "nightly_2am"
-                                    showCreateDialog = true
-                                }
-                                .padding(horizontal = 13.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineIcon(Ic.CLOCK, ClaudeAmber, size = 14.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Mỗi đêm 02:00",
-                                color = ClaudeAmber,
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-
-                        Row(
-                            modifier = Modifier
-                                .height(38.dp)
-                                .clip(RoundedCornerShape(10.dp))
-                                .background(ClaudeAmber)
-                                .clickable {
-                                    editingSchedule = null
-                                    initialPresetForDialog = ""
-                                    showCreateDialog = true
-                                }
-                                .padding(horizontal = 14.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.2.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "Tạo lịch mới",
-                                color = Color(0xFF0B0C0E),
-                                fontSize = 12.5.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
+                        SpinningRing(color = TextSecondary, size = 16.dp, stroke = 1.8.dp)
                     }
-                }
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier.fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                items(schedules, key = { it.id }) { item ->
-                    ScheduleItemCard(
-                        item = item,
-                        sessions = sessions,
-                        isRunningNow = runningScheduleId == item.id,
-                        isToggling = togglingScheduleId == item.id,
-                        onToggleEnabled = { next -> handleToggleEnabled(item, next) },
-                        onRunNow = { handleRunNow(item) },
-                        onEdit = {
-                            editingSchedule = item
-                            initialPresetForDialog = ""
-                            showCreateDialog = true
-                        },
-                        onDelete = { confirmDeleteTarget = item },
-                        onOpenSession = onOpenSession,
+                } else {
+                    AppIconButton(
+                        icon = Ic.REFRESH,
+                        onClick = { loadSchedulesAndLimits() },
+                        contentDescription = "Tải lại",
                     )
                 }
-            }
-        }
-    }
-
-    if (showCreateDialog) {
-        ScheduleFormDialog(
-            daemonUrl = daemonUrl,
-            daemonToken = daemonToken,
-            existing = editingSchedule,
-            initialPreset = initialPresetForDialog,
-            defaultProjectPath = selectedProjectPath,
-            defaultAgentId = selectedAgentId,
-            activeSessionId = activeSessionId,
-            sessions = sessions,
-            projects = projects,
-            agentDetails = agentDetails,
-            agentLimitsMap = agentLimitsMap,
-            onSaved = { savedItem, isEdit ->
-                showCreateDialog = false
-                editingSchedule = null
-                statusNotice = if (isEdit) "Đã cập nhật lịch chạy" else "Đã tạo lịch chạy mới"
-                loadSchedulesAndLimits()
-            },
-            onError = { errMsg ->
-                errorNotice = errMsg
-            },
-            onDismiss = {
-                showCreateDialog = false
-                editingSchedule = null
+                Spacer(Modifier.width(8.dp))
+                AppButton(
+                    label = "Tạo lịch",
+                    onClick = { openCreateForm() },
+                    kind = ButtonKind.Primary,
+                    icon = Ic.PLUS,
+                )
             },
         )
+        HDivider()
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = 20.dp),
+        ) {
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth(),
+            ) {
+                val currentLoadError = loadError
+                if (currentLoadError != null) {
+                    InlineNotice(
+                        text = currentLoadError,
+                        kind = NoticeKind.Error,
+                        onDismiss = { loadError = null },
+                        onRetry = { loadSchedulesAndLimits() },
+                    )
+                    Spacer(Modifier.height(12.dp))
+                }
+
+                // Thông báo không gắn với hàng nào (hoặc hàng đã biến mất) hiện ở đầu danh sách.
+                val topNotice = notice?.takeIf { n ->
+                    n.scheduleId == null || schedules.none { it.id == n.scheduleId }
+                }
+                if (topNotice != null) {
+                    ScheduleNoticeView(topNotice, onDismiss = { notice = null })
+                    Spacer(Modifier.height(12.dp))
+                }
+
+                if (schedules.isEmpty()) {
+                    if (!loading && currentLoadError == null) {
+                        EmptyState(
+                            title = "Tạo lịch chạy đầu tiên",
+                            hint = "Agent tự chạy vào giờ đã hẹn hoặc khi hạn mức gói đặt lại.",
+                            icon = Ic.CLOCK,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 48.dp),
+                            action = {
+                                AppButton(
+                                    label = "Tạo lịch",
+                                    onClick = { openCreateForm() },
+                                    kind = ButtonKind.Tonal,
+                                    icon = Ic.PLUS,
+                                )
+                            },
+                        )
+                    }
+                } else {
+                    schedules.forEachIndexed { index, item ->
+                        key(item.id) {
+                            if (index > 0) HDivider()
+                            ScheduleRow(
+                                item = item,
+                                sessions = sessions,
+                                isRunningNow = item.id in runningIds,
+                                isToggling = item.id in togglingIds,
+                                notice = notice?.takeIf { it.scheduleId == item.id },
+                                onDismissNotice = { notice = null },
+                                onToggleEnabled = { next -> handleToggleEnabled(item, next) },
+                                onRunNow = { handleRunNow(item) },
+                                onEdit = {
+                                    editingId = item.id
+                                    showForm = true
+                                },
+                                onDelete = { confirmDeleteId = item.id },
+                                onOpenSession = onOpenSession,
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 
-    if (confirmDeleteTarget != null) {
-        val target = confirmDeleteTarget!!
+    if (showForm) {
+        val editing = editingId?.let { id -> schedules.firstOrNull { it.id == id } }
+        // Sửa lịch sau khi xoay màn: chờ danh sách tải lại rồi mới dựng hộp (các ô vẫn giữ chữ đã nhập).
+        if (editingId == null || editing != null) {
+            ScheduleFormDialog(
+                daemonUrl = daemonUrl,
+                daemonToken = daemonToken,
+                existing = editing,
+                defaultProjectPath = selectedProjectPath,
+                defaultAgentId = selectedAgentId,
+                activeSessionId = activeSessionId,
+                sessions = sessions,
+                projects = projects,
+                agentDetails = agentDetails,
+                agentLimitsMap = agentLimitsMap,
+                onSaved = { savedItem, isEdit ->
+                    showForm = false
+                    editingId = null
+                    notice = ScheduleNotice(
+                        text = if (isEdit) "Đã cập nhật lịch chạy" else "Đã tạo lịch chạy mới",
+                        kind = NoticeKind.Success,
+                        scheduleId = if (isEdit) savedItem.id else null,
+                    )
+                    loadSchedulesAndLimits()
+                },
+                onDismiss = {
+                    showForm = false
+                    editingId = null
+                },
+            )
+        }
+    }
+    // Lịch đang sửa không còn trên daemon (bị xoá ở nơi khác): đóng hộp.
+    LaunchedEffect(showForm, editingId, loading, schedules.size) {
+        if (showForm && editingId != null && !loading && schedules.none { it.id == editingId }) {
+            showForm = false
+            editingId = null
+        }
+    }
+
+    val deleteTarget = confirmDeleteId?.let { id -> schedules.firstOrNull { it.id == id } }
+    if (deleteTarget != null) {
         ConfirmActionDialog(
-            title = "Xoá lịch chạy tự động?",
-            message = "Lịch chạy \"${target.text.take(80)}\" sẽ bị xoá khỏi daemon.",
+            title = "Xoá lịch chạy?",
+            message = "Lịch chạy \"${deleteTarget.text.take(80)}\" sẽ bị xoá khỏi daemon.",
             confirmLabel = "Xoá lịch",
             isDanger = true,
-            onConfirm = { handleDeleteConfirmed(target) },
-            onDismiss = { confirmDeleteTarget = null },
+            onConfirm = { handleDeleteConfirmed(deleteTarget) },
+            onDismiss = { confirmDeleteId = null },
         )
     }
 }
 
 @Composable
-private fun SchedulePresetQuickButton(
-    title: String,
-    subtitle: String,
-    icon: String,
-    tint: Color,
-    onClick: () -> Unit,
+private fun ScheduleNoticeView(
+    notice: ScheduleNotice,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
 ) {
-    Row(
-        modifier = Modifier
-            .height(34.dp)
-            .surfaceCard(
-                radius = 9.dp,
-                bg = tint.copy(alpha = 0.13f),
-                borderColor = tint.copy(alpha = 0.42f),
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(icon, tint, size = 14.dp)
-        Spacer(Modifier.width(7.dp))
-        Text(
-            text = title,
-            color = TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.Bold,
-        )
-        Spacer(Modifier.width(6.dp))
-        Text(
-            text = "· $subtitle",
-            color = tint,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-        )
-    }
+    val retry = notice.retry
+    InlineNotice(
+        text = notice.text,
+        modifier = modifier,
+        kind = notice.kind,
+        onDismiss = if (notice.kind == NoticeKind.Error) onDismiss else null,
+        onRetry = if (retry != null) {
+            {
+                onDismiss()
+                retry()
+            }
+        } else {
+            null
+        },
+    )
 }
 
+/** Một lịch chạy: hàng phẳng (không thẻ), ngăn với hàng khác bằng HDivider ở nơi gọi. */
 @Composable
-private fun ScheduleItemCard(
+private fun ScheduleRow(
     item: ScheduleItem,
     sessions: List<SessionSummary>,
     isRunningNow: Boolean,
     isToggling: Boolean,
+    notice: ScheduleNotice?,
+    onDismissNotice: () -> Unit,
     onToggleEnabled: (Boolean) -> Unit,
     onRunNow: () -> Unit,
     onEdit: () -> Unit,
     onDelete: () -> Unit,
     onOpenSession: (String) -> Unit,
 ) {
-    val targetAgentId = item.newSession?.agent?.ifEmpty {
-        sessions.find { it.id == item.sessionId }?.agent.orEmpty()
-    } ?: sessions.find { it.id == item.sessionId }?.agent ?: "claude"
-    val vis = agentVisualFor(targetAgentId)
+    val matchedSession = sessions.find { it.id == item.sessionId }
+    val targetAgentId = item.newSession?.agent?.ifEmpty { matchedSession?.agent.orEmpty() }
+        ?: matchedSession?.agent ?: "claude"
+    val agentVisual = agentVisualFor(targetAgentId.ifEmpty { "claude" })
 
-    val timingBadgeText = remember(item.cron, item.at) {
-        when {
-            item.cron.isNotBlank() -> "CRON · ${item.cron} (${describeCronVietnamese(item.cron)})"
-            item.at.isNotBlank() -> "HẸN GIỜ · ${formatScheduleIsoVietnamese(item.at)}"
-            else -> "LỊCH CHẠY"
-        }
-    }
+    var menuOpen by remember(item.id) { mutableStateOf(false) }
+    val last = item.lastRun
+    // Phiên của lần chạy cuối; lịch gửi vào phiên có sẵn thì chính là phiên đích.
+    val lastSessionId = if (last != null) last.sessionId.ifEmpty { item.sessionId } else ""
 
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .surfaceCard(
-                radius = CardRadius,
-                bg = CardSurface,
-                borderColor = if (item.enabled) vis.tint.copy(alpha = 0.4f) else Hairline,
-            )
-            .padding(15.dp),
+            .padding(vertical = 14.dp),
     ) {
-        // Hàng 1: Nhãn thời gian + Cổng hạn mức + Công tắc Bật/Tắt
         Row(
             modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalAlignment = Alignment.Top,
         ) {
-            Box(
+            Column(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(if (item.enabled) ClaudeAmber.copy(alpha = 0.16f) else CodeSurface)
-                    .border(
-                        1.dp,
-                        if (item.enabled) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                        RoundedCornerShape(7.dp),
-                    )
-                    .padding(horizontal = 9.dp, vertical = 4.dp),
+                    .weight(1f)
+                    .padding(top = 2.dp),
             ) {
                 Text(
-                    text = timingBadgeText,
-                    color = if (item.enabled) ClaudeAmber else TextMuted,
-                    fontSize = 11.5.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    text = item.text,
+                    color = if (item.enabled) TextPrimary else TextSecondary,
+                    fontSize = TextSize.body,
+                    lineHeight = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 3,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            }
+                Spacer(Modifier.height(4.dp))
 
-            if (item.onlyIfLimitBelow != null) {
-                Spacer(Modifier.width(7.dp))
-                val gate = item.onlyIfLimitBelow
-                val gateVis = agentVisualFor(gate.agent)
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(gateVis.tint.copy(alpha = 0.14f))
-                        .border(1.dp, gateVis.tint.copy(alpha = 0.4f), RoundedCornerShape(7.dp))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
-                ) {
-                    Text(
-                        text = "Hạn mức ${gateVis.shortBadge} < ${gate.percent}%",
-                        color = gateVis.tint,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
-                    )
-                }
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            Text(
-                text = if (item.enabled) "Đang bật" else "Tắt",
-                color = if (item.enabled) StatusGreen else TextMuted,
-                fontSize = 11.5.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-            Spacer(Modifier.width(8.dp))
-            AppSwitch(
-                checked = item.enabled,
-                onCheckedChange = onToggleEnabled,
-                enabled = !isToggling,
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Nội dung câu lệnh (Prompt)
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                .padding(horizontal = 12.dp, vertical = 10.dp),
-        ) {
-            Text(
-                text = item.text,
-                color = if (item.enabled) TextPrimary else TextSecondary,
-                fontSize = 13.5.sp,
-                lineHeight = 19.sp,
-                fontWeight = FontWeight.Medium,
-            )
-        }
-
-        Spacer(Modifier.height(9.dp))
-
-        // Đích chạy: Phiên có sẵn hoặc Phiên mới (agent + cwd + model)
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            AgentTagChip(agentId = targetAgentId, selected = item.enabled)
-            Spacer(Modifier.width(8.dp))
-            val targetDesc = if (item.sessionId.isNotBlank()) {
-                val matched = sessions.find { it.id == item.sessionId }
-                "Phiên có sẵn: ${matched?.title ?: "#${item.sessionId.take(8)}"}"
-            } else {
-                val ns = item.newSession
-                buildString {
-                    append("Phiên mới tại ${ns?.cwd ?: "/home/thanh"}")
-                    if (!ns?.model.isNullOrBlank()) append(" · ${ns?.model}")
-                }
-            }
-            Text(
-                text = targetDesc,
-                color = TextSecondary,
-                fontSize = 11.5.sp,
-                fontFamily = FontFamily.Monospace,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        // Kết quả lần chạy gần nhất (Last Result) kèm nút mở phiên
-        val last = item.lastRun
-        if (last != null) {
-            Spacer(Modifier.height(10.dp))
-            val statusLower = last.status.lowercase()
-            val (statusColor, statusLabel) = when {
-                statusLower.contains("skip") -> StatusAmber to "Đã bỏ qua (Hạn mức cao)"
-                statusLower in setOf("error", "failed", "fail") -> DangerRed to "Lỗi khi chạy"
-                statusLower == "running" -> ClaudeAmber to "Đang chạy"
-                else -> StatusGreen to "Thành công"
-            }
-
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(
-                        radius = 10.dp,
-                        bg = statusColor.copy(alpha = 0.11f),
-                        borderColor = statusColor.copy(alpha = 0.38f),
-                    )
-                    .padding(horizontal = 11.dp, vertical = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(statusColor, size = 7.dp)
-                Spacer(Modifier.width(8.dp))
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text(
-                            text = "Lần chạy cuối: $statusLabel",
-                            color = statusColor,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        if (last.ranAt.isNotBlank()) {
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "· ${formatScheduleIsoVietnamese(last.ranAt)}",
-                                color = TextMuted,
-                                fontSize = 11.sp,
-                                fontFamily = FontFamily.Monospace,
-                                style = TextStyle(fontFeatureSettings = "tnum"),
-                            )
+                // Thời điểm chạy + điều kiện hạn mức
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    val timing = buildAnnotatedString {
+                        if (item.cron.isNotBlank()) {
+                            append(describeCronVietnamese(item.cron))
+                            append(" · ")
+                            withStyle(SpanStyle(fontFamily = MonoFont)) { append(item.cron) }
+                        } else if (item.at.isNotBlank()) {
+                            val zoned = parseToHoChiMinhZoned(item.at)
+                            append("Một lần · ")
+                            append(if (zoned != null) formatRunAtVietnamese(zoned) else item.at)
                         }
                     }
-                    if (last.summary.isNotBlank()) {
-                        Spacer(Modifier.height(2.dp))
+                    Text(
+                        text = timing,
+                        color = TextSecondary,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        style = ScheduleTnum,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                    val gate = item.onlyIfLimitBelow
+                    if (gate != null) {
+                        Spacer(Modifier.width(8.dp))
+                        Badge(text = "Hạn mức ${agentVisualFor(gate.agent).shortBadge} < ${gate.percent}%")
+                    }
+                }
+                Spacer(Modifier.height(4.dp))
+
+                // Đích chạy: chấm + tên agent (không chỉ dựa vào màu), rồi phiên.
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    StatusDot(agentVisual.tint, size = 7.dp)
+                    Spacer(Modifier.width(8.dp))
+                    val targetDesc = buildAnnotatedString {
+                        append(agentVisual.shortBadge)
+                        append(" · ")
+                        if (item.sessionId.isNotBlank()) {
+                            append("Phiên ")
+                            if (matchedSession != null && matchedSession.title.isNotBlank()) {
+                                append(matchedSession.title)
+                            } else {
+                                withStyle(SpanStyle(fontFamily = MonoFont)) { append("#${item.sessionId.take(8)}") }
+                            }
+                        } else {
+                            val ns = item.newSession
+                            append("Phiên mới tại ")
+                            withStyle(SpanStyle(fontFamily = MonoFont)) { append(ns?.cwd?.ifBlank { null } ?: "/home/thanh") }
+                            if (!ns?.model.isNullOrBlank()) {
+                                append(" (")
+                                append(modelDisplay(ns?.agent.orEmpty(), ns?.model.orEmpty()).name)
+                                append(")")
+                            }
+                        }
+                    }
+                    Text(
+                        text = targetDesc,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+
+                // Kết quả lần chạy gần nhất
+                Row(
+                    modifier = Modifier.heightIn(min = 36.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (last != null) {
+                        val statusLower = last.status.lowercase()
+                        val (statusColor, statusLabel) = when {
+                            statusLower.contains("skip") -> StatusAmber to "Bỏ qua vì hạn mức cao"
+                            statusLower in setOf("error", "failed", "fail") -> DangerRed to "Lỗi"
+                            statusLower == "running" -> TextSecondary to "Đang chạy"
+                            else -> StatusGreen to "Thành công"
+                        }
                         Text(
-                            text = last.summary,
-                            color = TextSecondary,
-                            fontSize = 11.5.sp,
-                            maxLines = 2,
-                            overflow = TextOverflow.Ellipsis,
+                            text = "Lần chạy cuối",
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Badge(text = statusLabel, color = statusColor)
+                        if (last.ranAt.isNotBlank()) {
+                            Spacer(Modifier.width(8.dp))
+                            Text(
+                                text = formatScheduleIsoVietnamese(last.ranAt),
+                                color = TextMuted,
+                                fontSize = TextSize.caption,
+                                lineHeight = 16.sp,
+                                style = ScheduleTnum,
+                                maxLines = 1,
+                            )
+                        }
+                        if (lastSessionId.isNotBlank()) {
+                            Spacer(Modifier.width(4.dp))
+                            AppButton(
+                                label = "Mở phiên",
+                                onClick = { onOpenSession(lastSessionId) },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                            )
+                        }
+                    } else {
+                        Text(
+                            text = "Chưa chạy lần nào",
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
                         )
                     }
                 }
+                if (last != null && last.summary.isNotBlank()) {
+                    Text(
+                        text = last.summary,
+                        color = TextSecondary,
+                        fontSize = TextSize.caption,
+                        lineHeight = 17.sp,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+            }
 
-                val linkSessionId = last.sessionId.ifEmpty { item.sessionId }
-                if (linkSessionId.isNotBlank()) {
-                    Spacer(Modifier.width(8.dp))
-                    Row(
-                        modifier = Modifier
-                            .height(28.dp)
-                            .clip(RoundedCornerShape(7.dp))
-                            .background(ClaudeAmber.copy(alpha = 0.18f))
-                            .border(1.dp, ClaudeAmber.copy(alpha = 0.5f), RoundedCornerShape(7.dp))
-                            .clickable { onOpenSession(linkSessionId) }
-                            .padding(horizontal = 9.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Text(
-                            text = "Mở phiên →",
-                            color = ClaudeAmber,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
+            Spacer(Modifier.width(12.dp))
+
+            // Chạy ngay, công tắc bật/tắt (hiệu lực ngay), menu ⋮
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                AppButton(
+                    label = if (isRunningNow) "Đang chạy…" else "Chạy ngay",
+                    onClick = onRunNow,
+                    kind = ButtonKind.Ghost,
+                    icon = Ic.PLAY,
+                    compact = true,
+                    loading = isRunningNow,
+                )
+                Spacer(Modifier.width(4.dp))
+                AppSwitch(
+                    checked = item.enabled,
+                    onCheckedChange = onToggleEnabled,
+                    enabled = !isToggling,
+                    modifier = Modifier.semantics {
+                        contentDescription = if (item.enabled) "Tắt lịch" else "Bật lịch"
+                    },
+                )
+                Box {
+                    AppIconButton(
+                        icon = Ic.MORE_VERT,
+                        onClick = { menuOpen = true },
+                        contentDescription = "Tuỳ chọn lịch",
+                    )
+                    AppMenu(expanded = menuOpen, onDismiss = { menuOpen = false }) {
+                        if (item.sessionId.isNotBlank() && item.sessionId != lastSessionId) {
+                            MenuRow(
+                                label = "Mở phiên đích",
+                                onClick = {
+                                    menuOpen = false
+                                    onOpenSession(item.sessionId)
+                                },
+                                icon = Ic.CHAT,
+                            )
+                        }
+                        MenuRow(
+                            label = "Sửa",
+                            onClick = {
+                                menuOpen = false
+                                onEdit()
+                            },
+                            icon = Ic.EDIT,
+                        )
+                        MenuRow(
+                            label = "Xoá",
+                            onClick = {
+                                menuOpen = false
+                                onDelete()
+                            },
+                            icon = Ic.TRASH,
+                            tint = DangerRed,
                         )
                     }
                 }
             }
         }
 
-        Spacer(Modifier.height(10.dp))
-        HDivider()
-        Spacer(Modifier.height(8.dp))
-
-        // Hàng nút thao tác: Chạy ngay | Sửa | Xoá
-        Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Row(
-                modifier = Modifier
-                    .height(34.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = StatusGreen.copy(alpha = 0.15f),
-                        borderColor = StatusGreen.copy(alpha = 0.45f),
-                    )
-                    .clickable(enabled = !isRunningNow, onClick = onRunNow)
-                    .padding(horizontal = 12.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                if (isRunningNow) {
-                    SpinningRing(color = StatusGreen, size = 13.dp, stroke = 1.8.dp)
-                } else {
-                    LineIcon(Ic.PLAY, StatusGreen, size = 13.dp, fill = true)
-                }
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = if (isRunningNow) "Đang chạy…" else "Chạy ngay",
-                    color = StatusGreen,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-
-            if (item.sessionId.isNotBlank()) {
-                Row(
-                    modifier = Modifier
-                        .height(34.dp)
-                        .surfaceCard(radius = 9.dp, bg = ElevatedSurface)
-                        .clickable { onOpenSession(item.sessionId) }
-                        .padding(horizontal = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.CHAT, ClaudeAmber, size = 13.dp)
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Tới phiên #${item.sessionId.take(6)}",
-                        color = TextPrimary,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            Row(
-                modifier = Modifier
-                    .height(34.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(onClick = onEdit)
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.EDIT, TextSecondary, size = 13.dp)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Sửa",
-                    color = TextSecondary,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
-
-            Row(
-                modifier = Modifier
-                    .height(34.dp)
-                    .surfaceCard(
-                        radius = 9.dp,
-                        bg = DangerRed.copy(alpha = 0.12f),
-                        borderColor = DangerRed.copy(alpha = 0.38f),
-                    )
-                    .clickable(onClick = onDelete)
-                    .padding(horizontal = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.TRASH, DangerRed, size = 13.dp)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = "Xoá",
-                    color = DangerRed,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+        if (notice != null) {
+            Spacer(Modifier.height(8.dp))
+            ScheduleNoticeView(notice, onDismiss = onDismissNotice)
         }
     }
 }
 
+/** Nhãn trên một nhóm điều khiển trong biểu mẫu, cùng kiểu với nhãn của `AppTextField`. */
+@Composable
+private fun ScheduleFieldLabel(text: String) {
+    Text(
+        text = text,
+        color = TextSecondary,
+        fontSize = TextSize.body,
+        lineHeight = 19.sp,
+        fontWeight = FontWeight.Medium,
+        maxLines = 1,
+        overflow = TextOverflow.Ellipsis,
+    )
+    Spacer(Modifier.height(6.dp))
+}
+
+@Composable
+private fun ScheduleFieldError(text: String?) {
+    if (text.isNullOrEmpty()) return
+    Spacer(Modifier.height(4.dp))
+    Text(
+        text = text,
+        color = DangerRed,
+        fontSize = TextSize.caption,
+        lineHeight = 16.sp,
+    )
+}
+
+private fun parseDateInput(raw: String): LocalDate? =
+    runCatching { LocalDate.parse(raw.trim()) }.getOrNull()
+
+private fun parseTimeInput(raw: String): LocalTime? {
+    val match = Regex("""^(\d{1,2}):(\d{2})$""").matchEntire(raw.trim()) ?: return null
+    val h = match.groupValues[1].toIntOrNull() ?: return null
+    val m = match.groupValues[2].toIntOrNull() ?: return null
+    if (h !in 0..23 || m !in 0..59) return null
+    return LocalTime.of(h, m)
+}
+
+@OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
 private fun ScheduleFormDialog(
     daemonUrl: String,
     daemonToken: String,
     existing: ScheduleItem?,
-    initialPreset: String,
     defaultProjectPath: String,
     defaultAgentId: String,
     activeSessionId: String?,
@@ -944,7 +748,6 @@ private fun ScheduleFormDialog(
     agentDetails: List<AgentDetail>,
     agentLimitsMap: Map<String, List<UsageLimitBar>>,
     onSaved: (ScheduleItem, Boolean) -> Unit,
-    onError: (String) -> Unit,
     onDismiss: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -956,20 +759,18 @@ private fun ScheduleFormDialog(
         parseToHoChiMinhZoned(existing?.at.orEmpty()) ?: nowZoned
     }
 
-    var promptText by rememberSaveable(existing?.id) {
-        mutableStateOf(existing?.text.orEmpty())
-    }
-    var timingMode by rememberSaveable(existing?.id, initialPreset) {
+    // Nháp dài: Bundle chỉ giữ 8k ký tự đầu, phần đủ ở bộ nhớ tiến trình
+    var promptText by rememberSaveableDraft(existing?.id) { existing?.text.orEmpty() }
+    var timingMode by rememberSaveable(existing?.id) {
         mutableStateOf(
             when {
-                initialPreset == "nightly_2am" -> "cron"
                 existing != null && existing.cron.isNotBlank() -> "cron"
                 existing != null && existing.at.isNotBlank() -> "at"
                 else -> "cron"
             },
         )
     }
-    var cronInput by rememberSaveable(existing?.id, initialPreset) {
+    var cronInput by rememberSaveable(existing?.id) {
         mutableStateOf(
             when {
                 existing != null && existing.cron.isNotBlank() -> existing.cron
@@ -1002,8 +803,8 @@ private fun ScheduleFormDialog(
         mutableStateOf(existing?.newSession?.model?.ifEmpty { currentAgentDetail?.defaultModel.orEmpty() } ?: currentAgentDetail?.defaultModel.orEmpty())
     }
 
-    var limitGateEnabled by rememberSaveable(existing?.id, initialPreset) {
-        mutableStateOf(existing?.onlyIfLimitBelow != null || initialPreset == "on_limit_reset")
+    var limitGateEnabled by rememberSaveable(existing?.id) {
+        mutableStateOf(existing?.onlyIfLimitBelow != null)
     }
     var limitGateAgent by rememberSaveable(existing?.id) {
         mutableStateOf(
@@ -1018,17 +819,40 @@ private fun ScheduleFormDialog(
         mutableStateOf(existing?.enabled ?: true)
     }
 
+    // Lỗi kiểm tra và lỗi lưu hiện ngay trong hộp, dưới ô liên quan.
+    var dateError by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+    var timeError by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+    var cronError by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+    var sessionError by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+    var gateError by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+    var saveError by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+
     var showFolderPicker by rememberSaveable { mutableStateOf(false) }
+    var showSessionPicker by rememberSaveable { mutableStateOf(false) }
+    var cwdMenuOpen by remember { mutableStateOf(false) }
     var saving by remember { mutableStateOf(false) }
-    var presetHint by remember { mutableStateOf<String?>(null) }
+    var presetHint by rememberSaveable(existing?.id) { mutableStateOf<String?>(null) }
+
+    val timingRequester = remember { BringIntoViewRequester() }
+    val targetRequester = remember { BringIntoViewRequester() }
+    val gateRequester = remember { BringIntoViewRequester() }
+
+    fun clearTimingErrors() {
+        dateError = null
+        timeError = null
+        cronError = null
+    }
 
     fun applyNightly2AmPreset() {
+        clearTimingErrors()
         timingMode = "cron"
         cronInput = "0 2 * * *"
-        presetHint = "Đã áp dụng mẫu: Chạy mỗi đêm lúc 02:00 sáng (giờ Asia/Ho_Chi_Minh)."
+        presetHint = "Đã đặt: chạy mỗi đêm lúc 02:00."
     }
 
     fun applyWhenLimitResetsPreset() {
+        clearTimingErrors()
+        gateError = null
         val gateAg = if (chosenAgent.lowercase() in setOf("claude", "codex")) chosenAgent.lowercase() else "claude"
         limitGateEnabled = true
         limitGateAgent = gateAg
@@ -1046,29 +870,25 @@ private fun ScheduleFormDialog(
             dateInput = targetZoned.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
             timeInput = String.format(Locale.US, "%02d:%02d", targetZoned.hour, targetZoned.minute)
             limitGatePercentInput = "50"
-            presetHint = "Đã lấy giờ đặt lại hạn mức của ${agentVisualFor(gateAg).displayName} (${dateInput} ${timeInput}) kèm điều kiện hạn mức < 50%."
+            presetHint = "Đã đặt: chạy lúc ${formatRunAtVietnamese(targetZoned)}, ngay sau khi hạn mức " +
+                "${agentVisualFor(gateAg).shortBadge} đặt lại, chỉ khi hạn mức dưới 50%."
         } else {
             timingMode = "cron"
             cronInput = "5 * * * *"
             limitGatePercentInput = "25"
-            presetHint = "Đã bật kiểm tra mỗi giờ (phút 05) và chỉ chạy khi hạn mức ${agentVisualFor(gateAg).displayName} đã reset xuống < 25%."
-        }
-    }
-
-    LaunchedEffect(initialPreset) {
-        when (initialPreset) {
-            "nightly_2am" -> applyNightly2AmPreset()
-            "on_limit_reset" -> applyWhenLimitResetsPreset()
+            presetHint = "Chưa biết giờ đặt lại hạn mức: đã đặt kiểm tra mỗi giờ (phút 05), chỉ chạy khi hạn mức " +
+                "${agentVisualFor(gateAg).shortBadge} dưới 25%."
         }
     }
 
     fun openAndroidDatePicker() {
-        val parsedDate = runCatching { LocalDate.parse(dateInput.trim()) }.getOrElse { LocalDate.now(HoChiMinhZone) }
+        val parsedDate = parseDateInput(dateInput) ?: LocalDate.now(HoChiMinhZone)
         try {
             DatePickerDialog(
                 context,
                 { _, year, monthZeroBased, dayOfMonth ->
                     dateInput = String.format(Locale.US, "%04d-%02d-%02d", year, monthZeroBased + 1, dayOfMonth)
+                    dateError = null
                 },
                 parsedDate.year,
                 parsedDate.monthValue - 1,
@@ -1079,52 +899,68 @@ private fun ScheduleFormDialog(
     }
 
     fun openAndroidTimePicker() {
-        val parts = timeInput.trim().split(":")
-        val hour = parts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: 2
-        val minute = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+        val parsed = parseTimeInput(timeInput)
         try {
             TimePickerDialog(
                 context,
                 { _, pickedHour, pickedMinute ->
                     timeInput = String.format(Locale.US, "%02d:%02d", pickedHour, pickedMinute)
+                    timeError = null
                 },
-                hour,
-                minute,
+                parsed?.hour ?: 2,
+                parsed?.minute ?: 0,
                 true,
             ).show()
         } catch (_: Exception) {
         }
     }
 
-    fun buildIsoAtString(): String? {
-        return try {
-            val d = LocalDate.parse(dateInput.trim())
-            val parts = timeInput.trim().split(":")
-            val h = (parts.getOrNull(0)?.toIntOrNull() ?: 0).coerceIn(0, 23)
-            val m = (parts.getOrNull(1)?.toIntOrNull() ?: 0).coerceIn(0, 59)
-            val zdt = ZonedDateTime.of(LocalDateTime.of(d, LocalTime.of(h, m)), HoChiMinhZone)
-            zdt.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME)
-        } catch (_: Exception) {
-            null
-        }
+    fun buildAtZoned(): ZonedDateTime? {
+        val d = parseDateInput(dateInput) ?: return null
+        val t = parseTimeInput(timeInput) ?: return null
+        return ZonedDateTime.of(LocalDateTime.of(d, t), HoChiMinhZone)
     }
 
     fun submitForm() {
         val cleanText = promptText.trim()
         if (cleanText.isEmpty() || saving) return
+        saveError = null
 
-        val atVal = if (timingMode == "at") buildIsoAtString() else null
+        // Kiểm tra từng ô; lỗi nằm dưới đúng ô, hộp giữ nguyên chữ đã nhập.
         val cronVal = if (timingMode == "cron") cronInput.trim() else null
+        if (timingMode == "at") {
+            dateError = if (parseDateInput(dateInput) == null) "Ngày cần dạng YYYY-MM-DD, ví dụ 2026-12-06" else null
+            timeError = if (parseTimeInput(timeInput) == null) "Giờ cần dạng HH:mm, ví dụ 02:00" else null
+            cronError = null
+        } else {
+            cronError = if (cronVal.isNullOrBlank() || cronVal.split(Regex("\\s+")).size != 5) {
+                "Cron cần đúng 5 trường: phút giờ ngày tháng thứ, ví dụ 0 2 * * *"
+            } else {
+                null
+            }
+            dateError = null
+            timeError = null
+        }
+        sessionError = if (targetMode == "session" && chosenSessionId.isBlank()) {
+            "Chọn một phiên, hoặc chuyển sang Phiên mới"
+        } else {
+            null
+        }
+        val gatePct = limitGatePercentInput.trim().toIntOrNull()
+        gateError = if (limitGateEnabled && (gatePct == null || gatePct !in 1..100)) "Nhập số từ 1 đến 100" else null
 
-        if (timingMode == "at" && atVal == null) {
-            onError("Ngày hoặc giờ không hợp lệ (định dạng YYYY-MM-DD và HH:mm)")
+        val firstInvalid = when {
+            dateError != null || timeError != null || cronError != null -> timingRequester
+            sessionError != null -> targetRequester
+            gateError != null -> gateRequester
+            else -> null
+        }
+        if (firstInvalid != null) {
+            scope.launch { firstInvalid.bringIntoView() }
             return
         }
-        if (timingMode == "cron" && (cronVal.isNullOrBlank() || cronVal.split(Regex("\\s+")).size != 5)) {
-            onError("Biểu thức Cron phải gồm đúng 5 trường (phút giờ ngày tháng thứ, vd: 0 2 * * *)")
-            return
-        }
 
+        val atVal = if (timingMode == "at") buildAtZoned()?.format(DateTimeFormatter.ISO_OFFSET_DATE_TIME) else null
         val sessionIdVal = if (targetMode == "session") chosenSessionId.trim().takeIf { it.isNotEmpty() } else null
         val newSessionVal = if (targetMode == "new" || sessionIdVal == null) {
             ScheduleNewSessionSpec(
@@ -1136,9 +972,8 @@ private fun ScheduleFormDialog(
             null
         }
 
-        val gatePct = limitGatePercentInput.trim().toIntOrNull()?.coerceIn(1, 100) ?: 50
         val limitGateVal = if (limitGateEnabled) {
-            ScheduleLimitGate(agent = limitGateAgent.trim().ifEmpty { "claude" }, percent = gatePct)
+            ScheduleLimitGate(agent = limitGateAgent.trim().ifEmpty { "claude" }, percent = (gatePct ?: 50).coerceIn(1, 100))
         } else {
             null
         }
@@ -1178,629 +1013,401 @@ private fun ScheduleFormDialog(
             res.onSuccess { item ->
                 onSaved(item, isEdit)
             }.onFailure { err ->
-                onError("Lưu lịch chạy thất bại: ${err.message}")
+                saveError = "Không lưu được lịch chạy: ${err.message}"
             }
         }
     }
 
-    Dialog(onDismissRequest = onDismiss) {
+    AppDialog(
+        title = if (isEdit) "Sửa lịch chạy" else "Tạo lịch chạy",
+        onDismiss = onDismiss,
+        subtitle = "Giờ Việt Nam (GMT+7)",
+        maxWidth = 600.dp,
+        dismissOnOutside = false,
+        actions = {
+            AppButton(label = "Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(
+                label = if (isEdit) "Lưu thay đổi" else "Tạo lịch",
+                onClick = { submitForm() },
+                kind = ButtonKind.Primary,
+                enabled = promptText.trim().isNotEmpty(),
+                loading = saving,
+            )
+        },
+    ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 580.dp)
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
+                .weight(1f, fill = false)
+                .verticalScroll(rememberScrollState()),
         ) {
-            // Header hộp thoại
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.CLOCK, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = if (isEdit) "Chỉnh sửa lịch chạy" else "Tạo lịch chạy mới",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Múi giờ máy chủ: Asia/Ho_Chi_Minh (GMT+7)",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextMuted, size = 16.dp)
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // 1. Mẫu cài đặt nhanh (Presets)
-            Text(
-                text = "1. MẪU NHANH (PRESETS)",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
+            // Nội dung yêu cầu
+            AppTextField(
+                value = promptText,
+                onValueChange = {
+                    promptText = it
+                    saveError = null
+                },
+                modifier = Modifier.fillMaxWidth(),
+                label = "Yêu cầu gửi cho agent",
+                placeholder = "Ví dụ: Chạy bộ kiểm thử, kiểm tra lỗi và tóm tắt báo cáo",
+                singleLine = false,
+                minHeight = 88.dp,
             )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
+
+            Spacer(Modifier.height(20.dp))
+
+            // Mẫu nhanh: là hành động, kết quả hiện ở các ô bên dưới.
+            SectionHeader("Mẫu nhanh")
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
             ) {
-                PresetChip(
+                AppButton(
                     label = "Mỗi đêm 02:00",
-                    active = timingMode == "cron" && cronInput.trim() == "0 2 * * *",
-                    tint = ClaudeAmber,
                     onClick = { applyNightly2AmPreset() },
+                    kind = ButtonKind.Ghost,
+                    icon = Ic.CLOCK,
+                    compact = true,
                 )
-                PresetChip(
-                    label = "Khi hạn mức reset",
-                    active = limitGateEnabled,
-                    tint = CodexGreen,
+                AppButton(
+                    label = "Khi hạn mức đặt lại",
                     onClick = { applyWhenLimitResetsPreset() },
+                    kind = ButtonKind.Ghost,
+                    icon = Ic.CHART,
+                    compact = true,
                 )
-                PresetChip(
+                AppButton(
                     label = "Mỗi sáng 08:00",
-                    active = timingMode == "cron" && cronInput.trim() == "0 8 * * *",
-                    tint = GeminiBlue,
                     onClick = {
+                        clearTimingErrors()
                         timingMode = "cron"
                         cronInput = "0 8 * * *"
-                        presetHint = "Đã đặt Cron 0 8 * * * (08:00 sáng mỗi ngày)."
+                        presetHint = "Đã đặt: chạy mỗi sáng lúc 08:00."
                     },
+                    kind = ButtonKind.Ghost,
+                    icon = Ic.CLOCK,
+                    compact = true,
                 )
-                PresetChip(
+                AppButton(
                     label = "Sau 1 giờ",
-                    active = false,
-                    tint = TextSecondary,
                     onClick = {
-                        val t = ZonedDateTime.now(HoChiMinhZone).plusHours(1)
+                        clearTimingErrors()
+                        val t = ZonedDateTime.now(HoChiMinhZone).plusHours(1).withSecond(0).withNano(0)
                         timingMode = "at"
                         dateInput = t.toLocalDate().format(DateTimeFormatter.ISO_LOCAL_DATE)
                         timeInput = String.format(Locale.US, "%02d:%02d", t.hour, t.minute)
-                        presetHint = "Đã đặt hẹn giờ 1 lần lúc $dateInput $timeInput."
+                        presetHint = "Đã đặt: chạy một lần lúc ${formatRunAtVietnamese(t)}."
                     },
+                    kind = ButtonKind.Ghost,
+                    icon = Ic.PLAY,
+                    compact = true,
                 )
             }
-
-            if (presetHint != null) {
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = presetHint.orEmpty(),
-                    color = ClaudeAmber,
-                    fontSize = 11.5.sp,
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // 2. Nội dung câu lệnh (Prompt)
-            Text(
-                text = "2. YÊU CẦU GỬI CHO AGENT (PROMPT)",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-            )
-            Spacer(Modifier.height(6.dp))
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 82.dp, max = 160.dp)
-                    .surfaceCard(
-                        radius = 11.dp,
-                        bg = CodeSurface,
-                        borderColor = if (promptText.isNotBlank()) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                    )
-                    .padding(12.dp),
-            ) {
-                if (promptText.isEmpty()) {
-                    Text(
-                        text = "Nhập yêu cầu sẽ tự động chạy (vd: Chạy bộ kiểm thử, kiểm tra lỗi và tóm tắt báo cáo)…",
-                        color = TextMuted,
-                        fontSize = 13.sp,
-                        lineHeight = 18.sp,
-                    )
-                }
-                BasicTextField(
-                    value = promptText,
-                    onValueChange = { promptText = it },
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 13.5.sp,
-                        lineHeight = 19.sp,
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            // 3. Thời điểm thực thi (Date/Time Picker hoặc Cron 5 trường)
-            Text(
-                text = "3. THỜI ĐIỂM CHẠY (HẸN GIỜ NGÀY/GIỜ HOẶC CRON)",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf(
-                    "cron" to "Lặp lại (Cron 5 trường)",
-                    "at" to "Hẹn giờ 1 lần (Ngày & Giờ)",
-                ).forEach { (modeId, label) ->
-                    val active = timingMode == modeId
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(36.dp)
-                            .surfaceCard(
-                                radius = 9.dp,
-                                bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                                borderColor = if (active) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                            )
-                            .clickable { timingMode = modeId },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) ClaudeAmber else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            if (timingMode == "at") {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    // Ô Ngày + nút mở DatePickerDialog
-                    Column(Modifier.weight(1.2f)) {
-                        Text("Ngày (YYYY-MM-DD)", color = TextMuted, fontSize = 11.sp)
-                        Spacer(Modifier.height(4.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(40.dp)
-                                .surfaceCard(radius = 9.dp, bg = CodeSurface)
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            BasicTextField(
-                                value = dateInput,
-                                onValueChange = { dateInput = it },
-                                singleLine = true,
-                                textStyle = TextStyle(
-                                    color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                cursorBrush = SolidColor(ClaudeAmber),
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "Chọn lịch",
-                                color = ClaudeAmber,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable { openAndroidDatePicker() },
-                            )
-                        }
-                    }
-
-                    // Ô Giờ + nút mở TimePickerDialog
-                    Column(Modifier.weight(0.9f)) {
-                        Text("Giờ (HH:mm)", color = TextMuted, fontSize = 11.sp)
-                        Spacer(Modifier.height(4.dp))
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(40.dp)
-                                .surfaceCard(radius = 9.dp, bg = CodeSurface)
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            BasicTextField(
-                                value = timeInput,
-                                onValueChange = { timeInput = it },
-                                singleLine = true,
-                                textStyle = TextStyle(
-                                    color = TextPrimary,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                cursorBrush = SolidColor(ClaudeAmber),
-                                modifier = Modifier.weight(1f),
-                            )
-                            Text(
-                                text = "Chọn giờ",
-                                color = ClaudeAmber,
-                                fontSize = 11.5.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier = Modifier.clickable { openAndroidTimePicker() },
-                            )
-                        }
-                    }
-                }
-                val previewIso = buildIsoAtString()
-                if (previewIso != null) {
-                    Spacer(Modifier.height(5.dp))
-                    Text(
-                        text = "ISO gửi lên daemon: $previewIso",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            } else {
-                // Ô nhập Cron 5 trường
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(42.dp)
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (cronInput.isEmpty()) {
-                        Text(
-                            text = "0 2 * * * (phút giờ ngày tháng thứ)",
-                            color = TextMuted,
-                            fontSize = 12.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
-                    }
-                    BasicTextField(
-                        value = cronInput,
-                        onValueChange = { cronInput = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 13.5.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.Bold,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
+            val hint = presetHint
+            if (hint != null) {
                 Spacer(Modifier.height(4.dp))
                 Text(
-                    text = "Diễn giải: ${describeCronVietnamese(cronInput)}",
-                    color = ClaudeAmber,
-                    fontSize = 11.5.sp,
+                    text = hint,
+                    color = TextSecondary,
+                    fontSize = TextSize.caption,
+                    lineHeight = 17.sp,
                 )
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(20.dp))
 
-            // 4. Chọn Phiên đích (Tạo phiên mới vs Phiên có sẵn)
-            Text(
-                text = "4. ĐÍCH CHẠY (PHIÊN MỚI HOẶC PHIÊN HIỆN CÓ)",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-            )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                listOf(
-                    "new" to "Tạo phiên mới",
-                    "session" to "Gửi vào phiên có sẵn",
-                ).forEach { (id, label) ->
-                    val active = targetMode == id
-                    Box(
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(35.dp)
-                            .surfaceCard(
-                                radius = 9.dp,
-                                bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                                borderColor = if (active) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                            )
-                            .clickable { targetMode = id },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) ClaudeAmber else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        )
-                    }
-                }
-            }
-
-            Spacer(Modifier.height(8.dp))
-
-            if (targetMode == "session" && sessions.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    sessions.take(15).forEach { sess ->
-                        val active = sess.id == chosenSessionId
-                        val vis = agentVisualFor(sess.agent)
-                        Row(
-                            modifier = Modifier
-                                .height(32.dp)
-                                .surfaceCard(
-                                    radius = 8.dp,
-                                    bg = if (active) vis.tint.copy(alpha = 0.16f) else CardSurface,
-                                    borderColor = if (active) vis.tint.copy(alpha = 0.55f) else Hairline,
-                                )
-                                .clickable { chosenSessionId = sess.id }
-                                .padding(horizontal = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            StatusDot(vis.tint, size = 6.dp)
-                            Spacer(Modifier.width(6.dp))
-                            Text(
-                                text = "${sess.title.take(24)} (#${sess.id.take(5)})",
-                                color = if (active) TextPrimary else TextSecondary,
-                                fontSize = 11.5.sp,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            )
-                        }
-                    }
-                }
-            } else {
-                // Cấu hình newSession: {agent, cwd, model}
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                ) {
-                    val agList = agentDetails.ifEmpty { DaemonApi.defaultAgentDetails }
-                    agList.forEach { ag ->
-                        val active = ag.id.equals(chosenAgent, ignoreCase = true)
-                        AgentTagChip(
-                            agentId = ag.id,
-                            selected = active,
+            // Thời điểm chạy: bộ chọn ngày giờ hoặc cron 5 trường
+            Column(Modifier.bringIntoViewRequester(timingRequester)) {
+                SectionHeader("Thời điểm chạy")
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    listOf(
+                        "cron" to "Lặp lại theo cron",
+                        "at" to "Hẹn giờ một lần",
+                    ).forEach { (modeId, label) ->
+                        ChoiceChip(
+                            label = label,
+                            selected = timingMode == modeId,
                             onClick = {
-                                chosenAgent = ag.id
-                                chosenModel = ag.defaultModel
+                                timingMode = modeId
+                                clearTimingErrors()
                             },
                         )
                     }
                 }
-                Spacer(Modifier.height(7.dp))
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .clickable { showFolderPicker = true }
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    LineIcon(Ic.FOLDER, ClaudeAmber, size = 15.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = chosenCwd,
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f),
+
+                Spacer(Modifier.height(12.dp))
+
+                if (timingMode == "at") {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        AppTextField(
+                            value = dateInput,
+                            onValueChange = {
+                                dateInput = it
+                                dateError = null
+                            },
+                            modifier = Modifier.weight(1.1f),
+                            label = "Ngày",
+                            placeholder = "YYYY-MM-DD",
+                            error = dateError,
+                            trailing = {
+                                AppButton(
+                                    label = "Chọn ngày",
+                                    onClick = { openAndroidDatePicker() },
+                                    kind = ButtonKind.Ghost,
+                                    compact = true,
+                                )
+                            },
+                        )
+                        AppTextField(
+                            value = timeInput,
+                            onValueChange = {
+                                timeInput = it
+                                timeError = null
+                            },
+                            modifier = Modifier.weight(0.9f),
+                            label = "Giờ",
+                            placeholder = "HH:mm",
+                            error = timeError,
+                            trailing = {
+                                AppButton(
+                                    label = "Chọn giờ",
+                                    onClick = { openAndroidTimePicker() },
+                                    kind = ButtonKind.Ghost,
+                                    compact = true,
+                                )
+                            },
+                        )
+                    }
+                    val preview = buildAtZoned()
+                    if (preview != null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = "Chạy lúc ${formatRunAtVietnamese(preview)}",
+                            color = TextSecondary,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            style = ScheduleTnum,
+                        )
+                    }
+                } else {
+                    AppTextField(
+                        value = cronInput,
+                        onValueChange = {
+                            cronInput = it
+                            cronError = null
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        label = "Biểu thức cron",
+                        placeholder = "0 2 * * *",
+                        mono = true,
+                        error = cronError,
                     )
-                    Text(
-                        text = "Chọn thư mục…",
-                        color = ClaudeAmber,
-                        fontSize = 11.5.sp,
-                        fontWeight = FontWeight.Bold,
+                    if (cronError == null) {
+                        Spacer(Modifier.height(6.dp))
+                        Text(
+                            text = describeCronVietnamese(cronInput),
+                            color = TextSecondary,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                        )
+                    }
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
+
+            // Đích chạy: phiên mới hoặc phiên có sẵn
+            Column(Modifier.bringIntoViewRequester(targetRequester)) {
+                SectionHeader("Đích chạy")
+                Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                    ChoiceChip(
+                        label = "Phiên mới",
+                        selected = targetMode == "new",
+                        onClick = {
+                            targetMode = "new"
+                            sessionError = null
+                        },
+                    )
+                    ChoiceChip(
+                        label = "Phiên có sẵn",
+                        selected = targetMode == "session",
+                        onClick = { targetMode = "session" },
+                        // Không có phiên nào để chọn thì khoá, trừ khi lịch đang sửa đã gắn phiên.
+                        enabled = sessions.isNotEmpty() || targetMode == "session",
                     )
                 }
-                if (projects.size > 1) {
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+
+                Spacer(Modifier.height(12.dp))
+
+                if (targetMode == "session") {
+                    val matched = sessions.find { it.id == chosenSessionId }
+                    ScheduleFieldLabel("Phiên")
+                    PickerButton(
+                        label = when {
+                            matched != null -> matched.title.ifBlank { "Phiên #${matched.id.take(8)}" }
+                            chosenSessionId.isNotBlank() -> "Phiên #${chosenSessionId.take(8)}"
+                            else -> "Chọn phiên…"
+                        },
+                        onClick = { showSessionPicker = true },
+                        icon = if (matched == null) Ic.CHAT else null,
+                        dot = matched?.let { agentVisualFor(it.agent).tint },
+                        maxWidth = 520.dp,
+                        enabled = sessions.isNotEmpty(),
+                    )
+                    if (matched != null) {
+                        Text(
+                            text = "${agentVisualFor(matched.agent).shortBadge} · ${matched.cwd}",
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.padding(start = 8.dp),
+                        )
+                    }
+                    ScheduleFieldError(sessionError)
+                } else {
+                    ScheduleFieldLabel("Agent")
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp),
                     ) {
-                        projects.forEach { p ->
-                            val active = p.path == chosenCwd
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(7.dp))
-                                    .background(if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface)
-                                    .border(1.dp, if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline, RoundedCornerShape(7.dp))
-                                    .clickable { chosenCwd = p.path }
-                                    .padding(horizontal = 8.dp, vertical = 4.dp),
-                            ) {
-                                Text(
-                                    text = p.name,
-                                    color = if (active) ClaudeAmber else TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                        val agList = agentDetails.ifEmpty { DaemonApi.defaultAgentDetails }
+                        agList.forEach { ag ->
+                            val visual = agentVisualFor(ag.id)
+                            ChoiceChip(
+                                label = visual.displayName,
+                                selected = ag.id.equals(chosenAgent, ignoreCase = true),
+                                onClick = {
+                                    chosenAgent = ag.id
+                                    chosenModel = ag.defaultModel
+                                },
+                                dot = visual.tint,
+                            )
+                        }
+                    }
+
+                    Spacer(Modifier.height(12.dp))
+                    ScheduleFieldLabel("Thư mục làm việc")
+                    Box {
+                        PickerButton(
+                            label = chosenCwd,
+                            onClick = {
+                                if (projects.isEmpty()) showFolderPicker = true else cwdMenuOpen = true
+                            },
+                            icon = Ic.FOLDER,
+                            mono = true,
+                            maxWidth = 520.dp,
+                        )
+                        AppMenu(expanded = cwdMenuOpen, onDismiss = { cwdMenuOpen = false }) {
+                            projects.forEach { p ->
+                                MenuRow(
+                                    label = p.name,
+                                    onClick = {
+                                        chosenCwd = p.path
+                                        cwdMenuOpen = false
+                                    },
+                                    icon = if (p.path == chosenCwd) Ic.CHECK else Ic.FOLDER,
                                 )
                             }
+                            HDivider(Modifier.padding(vertical = 4.dp))
+                            MenuRow(
+                                label = "Chọn thư mục khác…",
+                                onClick = {
+                                    cwdMenuOpen = false
+                                    showFolderPicker = true
+                                },
+                                icon = Ic.FOLDER_PLUS,
+                            )
                         }
                     }
                 }
             }
 
-            Spacer(Modifier.height(14.dp))
+            Spacer(Modifier.height(20.dp))
+            HDivider()
+            Spacer(Modifier.height(12.dp))
 
-            // 5. Điều kiện hạn mức (onlyIfLimitBelow)
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 11.dp, bg = CardSurface)
-                    .padding(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text(
-                            text = "Chỉ chạy khi hạn mức dưới ngưỡng (onlyIfLimitBelow)",
-                            color = TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            text = "Tự động bỏ qua lượt chạy nếu snapshot hạn mức Claude/Codex vượt ngưỡng %",
-                            color = TextMuted,
-                            fontSize = 11.sp,
-                        )
-                    }
-                    Spacer(Modifier.width(8.dp))
-                    AppSwitch(
-                        checked = limitGateEnabled,
-                        onCheckedChange = { limitGateEnabled = it },
-                    )
-                }
+            // Điều kiện hạn mức (onlyIfLimitBelow): chỉ áp dụng khi bấm lưu nên dùng ô đánh dấu.
+            Column(Modifier.bringIntoViewRequester(gateRequester)) {
+                AppCheckbox(
+                    checked = limitGateEnabled,
+                    onCheckedChange = {
+                        limitGateEnabled = it
+                        gateError = null
+                    },
+                    label = "Chỉ chạy khi hạn mức dưới ngưỡng",
+                    hint = "Bỏ qua lượt chạy nếu hạn mức Claude hoặc Codex đã dùng vượt ngưỡng.",
+                )
 
                 if (limitGateEnabled) {
-                    Spacer(Modifier.height(10.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        listOf("claude", "codex").forEach { ag ->
-                            AgentTagChip(
-                                agentId = ag,
-                                selected = limitGateAgent.equals(ag, ignoreCase = true),
-                                onClick = { limitGateAgent = ag },
-                            )
+                    Column(Modifier.padding(start = 36.dp, top = 8.dp)) {
+                        ScheduleFieldLabel("Theo hạn mức của")
+                        Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            listOf("claude", "codex").forEach { ag ->
+                                val visual = agentVisualFor(ag)
+                                ChoiceChip(
+                                    label = visual.shortBadge,
+                                    selected = limitGateAgent.equals(ag, ignoreCase = true),
+                                    onClick = { limitGateAgent = ag },
+                                    dot = visual.tint,
+                                )
+                            }
                         }
-                        Spacer(Modifier.width(4.dp))
-                        Text("Dưới:", color = TextSecondary, fontSize = 12.sp)
-                        Box(
-                            modifier = Modifier
-                                .width(64.dp)
-                                .height(34.dp)
-                                .surfaceCard(radius = 8.dp, bg = CodeSurface)
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.CenterStart,
-                        ) {
-                            BasicTextField(
+
+                        Spacer(Modifier.height(12.dp))
+                        ScheduleFieldLabel("Ngưỡng hạn mức đã dùng")
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            AppTextField(
                                 value = limitGatePercentInput,
                                 onValueChange = { raw ->
                                     limitGatePercentInput = raw.filter { it.isDigit() }.take(3)
+                                    gateError = null
                                 },
-                                singleLine = true,
+                                modifier = Modifier.width(104.dp),
+                                prefix = "< ",
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                textStyle = TextStyle(
-                                    color = ClaudeAmber,
-                                    fontSize = 13.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                ),
-                                cursorBrush = SolidColor(ClaudeAmber),
+                                trailing = {
+                                    Text("%", color = TextSecondary, fontSize = TextSize.body)
+                                },
                             )
-                        }
-                        Text("%", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Bold)
-                    }
-
-                    Spacer(Modifier.height(7.dp))
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    ) {
-                        listOf(20, 35, 50, 75, 90).forEach { pct ->
-                            val active = limitGatePercentInput == pct.toString()
-                            Box(
-                                modifier = Modifier
-                                    .clip(RoundedCornerShape(6.dp))
-                                    .background(if (active) ClaudeAmber.copy(alpha = 0.16f) else CodeSurface)
-                                    .border(1.dp, if (active) ClaudeAmber else Hairline, RoundedCornerShape(6.dp))
-                                    .clickable { limitGatePercentInput = pct.toString() }
-                                    .padding(horizontal = 8.dp, vertical = 3.dp),
+                            Spacer(Modifier.width(8.dp))
+                            FlowRow(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
                             ) {
-                                Text(
-                                    text = "< $pct%",
-                                    color = if (active) ClaudeAmber else TextSecondary,
-                                    fontSize = 11.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.Bold,
-                                )
+                                listOf(20, 35, 50, 75, 90).forEach { pct ->
+                                    ChoiceChip(
+                                        label = "$pct%",
+                                        selected = limitGatePercentInput == pct.toString(),
+                                        onClick = {
+                                            limitGatePercentInput = pct.toString()
+                                            gateError = null
+                                        },
+                                    )
+                                }
                             }
                         }
+                        ScheduleFieldError(gateError)
                     }
                 }
             }
+        }
 
-            Spacer(Modifier.height(16.dp))
-
-            // Nút Huỷ / Lưu lịch chạy
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .surfaceCard(radius = 11.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Huỷ",
-                        color = TextSecondary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                val canSubmit = promptText.trim().isNotEmpty() && !saving
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(if (canSubmit) ClaudeAmber else CardSurface)
-                        .clickable(enabled = canSubmit) { submitForm() },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    if (saving) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 15.dp, stroke = 2.dp)
-                        Spacer(Modifier.width(7.dp))
-                    }
-                    Text(
-                        text = if (isEdit) "Lưu thay đổi" else "Tạo lịch chạy",
-                        color = if (canSubmit) Color(0xFF0B0C0E) else TextMuted,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
+        // Lỗi lưu: hiện ngay trên hàng nút, hộp giữ nguyên chữ đã nhập.
+        val currentSaveError = saveError
+        if (currentSaveError != null) {
+            Spacer(Modifier.height(12.dp))
+            InlineNotice(
+                text = currentSaveError,
+                kind = NoticeKind.Error,
+                onDismiss = { saveError = null },
+                onRetry = { submitForm() },
+            )
         }
     }
 
@@ -1818,34 +1425,105 @@ private fun ScheduleFormDialog(
             onDismiss = { showFolderPicker = false },
         )
     }
-}
 
-@Composable
-private fun PresetChip(
-    label: String,
-    active: Boolean,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .height(32.dp)
-            .surfaceCard(
-                radius = 8.dp,
-                bg = if (active) tint.copy(alpha = 0.16f) else CardSurface,
-                borderColor = if (active) tint.copy(alpha = 0.55f) else Hairline,
-            )
-            .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Text(
-            text = label,
-            color = if (active) tint else TextPrimary,
-            fontSize = 12.sp,
-            fontWeight = if (active) FontWeight.Bold else FontWeight.SemiBold,
+    if (showSessionPicker) {
+        ScheduleSessionPickerDialog(
+            sessions = sessions,
+            selectedId = chosenSessionId,
+            onPick = { id ->
+                chosenSessionId = id
+                sessionError = null
+                showSessionPicker = false
+            },
+            onDismiss = { showSessionPicker = false },
         )
     }
+}
+
+/** Chọn phiên đích: tìm theo tên, thư mục hoặc mã phiên; danh sách đầy đủ (không cắt 15 mục). */
+@Composable
+private fun ScheduleSessionPickerDialog(
+    sessions: List<SessionSummary>,
+    selectedId: String,
+    onPick: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var query by rememberSaveable { mutableStateOf("") }
+    val filtered = remember(sessions, query) {
+        val q = query.trim().lowercase()
+        if (q.isEmpty()) {
+            sessions
+        } else {
+            sessions.filter {
+                it.title.lowercase().contains(q) || it.cwd.lowercase().contains(q) || it.id.lowercase().startsWith(q)
+            }
+        }
+    }
+    AppDialog(
+        title = "Chọn phiên",
+        onDismiss = onDismiss,
+        maxWidth = 520.dp,
+        actions = {
+            AppButton(label = "Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+        },
+    ) {
+        AppTextField(
+            value = query,
+            onValueChange = { query = it },
+            modifier = Modifier.fillMaxWidth(),
+            placeholder = "Tìm theo tên, thư mục hoặc mã phiên",
+            icon = Ic.SEARCH,
+        )
+        Spacer(Modifier.height(8.dp))
+        if (filtered.isEmpty()) {
+            Text(
+                text = if (sessions.isEmpty()) "Chưa có phiên nào" else "Không có phiên khớp \"${query.trim()}\"",
+                color = TextMuted,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                modifier = Modifier.padding(vertical = 12.dp, horizontal = 10.dp),
+            )
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+            ) {
+                items(filtered, key = { it.id }) { sess ->
+                    val visual = agentVisualFor(sess.agent)
+                    val age = formatRelativeAge(sess.updatedAt.ifBlank { sess.createdAt })
+                    ListRow(
+                        title = sess.title.ifBlank { "Phiên #${sess.id.take(8)}" },
+                        subtitle = listOf(visual.shortBadge, sess.cwd, age).filter { it.isNotBlank() }.take(2).joinToString(" · "),
+                        dot = visual.tint,
+                        selected = sess.id == selectedId,
+                        onClick = { onPick(sess.id) },
+                    )
+                }
+            }
+        }
+    }
+}
+
+/** "02:00, thứ Bảy 06/12" (thêm năm nếu khác năm nay), theo giờ Asia/Ho_Chi_Minh. */
+private fun formatRunAtVietnamese(zdt: ZonedDateTime): String {
+    val local = zdt.withZoneSameInstant(HoChiMinhZone)
+    val dow = when (local.dayOfWeek) {
+        DayOfWeek.MONDAY -> "thứ Hai"
+        DayOfWeek.TUESDAY -> "thứ Ba"
+        DayOfWeek.WEDNESDAY -> "thứ Tư"
+        DayOfWeek.THURSDAY -> "thứ Năm"
+        DayOfWeek.FRIDAY -> "thứ Sáu"
+        DayOfWeek.SATURDAY -> "thứ Bảy"
+        else -> "Chủ nhật"
+    }
+    val sameYear = local.year == ZonedDateTime.now(HoChiMinhZone).year
+    val date = if (sameYear) {
+        String.format(Locale.US, "%02d/%02d", local.dayOfMonth, local.monthValue)
+    } else {
+        String.format(Locale.US, "%02d/%02d/%04d", local.dayOfMonth, local.monthValue, local.year)
+    }
+    return String.format(Locale.US, "%02d:%02d, %s %s", local.hour, local.minute, dow, date)
 }
 
 fun describeCronVietnamese(rawCron: String): String {
@@ -1860,7 +1538,7 @@ fun describeCronVietnamese(rawCron: String): String {
             "Mỗi giờ tại phút ${min.padStart(2, '0')}"
         dom == "*" && mon == "*" && dow == "*" && min.all { it.isDigit() } && hour.all { it.isDigit() } ->
             "Mỗi ngày lúc ${hour.padStart(2, '0')}:${min.padStart(2, '0')}"
-        else -> "phút=$min, giờ=$hour, ngày=$dom, tháng=$mon, thứ=$dow"
+        else -> "Lịch cron tuỳ chỉnh"
     }
 }
 

@@ -1,5 +1,8 @@
 package vn.trungthanh.turboandroid
 
+import android.content.Context
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
@@ -15,9 +18,13 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import kotlinx.coroutines.delay
+import androidx.compose.foundation.text.selection.DisableSelection
+import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -36,7 +43,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -48,26 +54,54 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshots.SnapshotStateList
+import androidx.compose.runtime.snapshots.SnapshotStateMap
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
+import kotlin.reflect.KProperty
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.platform.LocalConfiguration
+import android.content.res.Configuration
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
@@ -78,10 +112,153 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 
 private val DEMO_PROMPTS = listOf(
-    "Mở Cài đặt rồi vào mục Wi-Fi",
-    "Kiểm tra ứng dụng đang mở và đọc cây giao diện màn hình",
-    "Liệt kê các ứng dụng bên thứ ba đã cài trên máy",
+    "Tóm tắt cấu trúc dự án này",
+    "Chạy test và sửa lỗi đầu tiên",
+    "Xem git diff và viết commit message",
 )
+
+/**
+ * Cột đọc của chat. Người dùng chọn dùng hết bề ngang (06/12): không giới hạn.
+ * Muốn quay lại cột đọc hẹp thì đặt lại 720.dp (≈ 75–80 ký tự ở 16sp).
+ */
+private val ChatColumnMax = Dp.Infinity
+
+/** Khối rộng (thẻ thay đổi tệp, khối mã dòng dài, bảng rộng trong trả lời agent) được tràn ra tới đây. */
+private val ChatWideMax = Dp.Infinity
+
+/** Chữ trả lời agent: cột đọc trừ lề trái 4dp của bong bóng, để mép chữ trùng các hàng 720dp khác. */
+private val AssistantProseMax = ChatColumnMax - 4.dp
+
+/** Lề ngang của danh sách chat; ô soạn tin cùng mép chữ nên rộng thêm đúng phần lề của nó. */
+private val ChatSidePadding = 20.dp
+private val ComposerOuterPadding = 12.dp
+
+/** Nháp theo từng phiên: đọc/ghi `draftText` là đọc/ghi mục của phiên đang mở. */
+private class SessionDraftDelegate(
+    private val drafts: SnapshotStateMap<String, String>,
+    private val key: String,
+) {
+    operator fun getValue(thisRef: Any?, property: KProperty<*>): String = drafts[key].orEmpty()
+    operator fun setValue(thisRef: Any?, property: KProperty<*>, value: String) {
+        ChatDraftOverflow.touch(key)
+        if (value.isEmpty()) drafts.remove(key) else drafts[key] = value
+    }
+}
+
+/** Hạn mức nháp ghi vào Bundle (mỗi ký tự 2 byte; cả Bundle nên dưới ~500 KB). */
+private const val DRAFT_SAVE_MAX_SESSIONS = 8
+private const val DRAFT_SAVE_MAX_CHARS = 16_000
+private const val DRAFT_SAVE_TOTAL_CHARS = 64_000
+
+/**
+ * Nháp không vừa Bundle (quá dài, quá nhiều phiên): giữ nguyên bản trong bộ nhớ tiến trình (sống qua
+ * xoay máy/đổi màn, không sống qua khi tiến trình bị giết). `recent` xếp khoá theo lần sửa, cũ → mới.
+ */
+private object ChatDraftOverflow {
+    val full = HashMap<String, String>()
+    val recent = LinkedHashSet<String>()
+    fun touch(key: String) {
+        recent.remove(key)
+        recent.add(key)
+    }
+}
+
+private val SessionDraftsSaver = Saver<SnapshotStateMap<String, String>, ArrayList<String>>(
+    save = { map ->
+        ChatDraftOverflow.full.clear()
+        val order = ChatDraftOverflow.recent.toList()
+        // Nháp sửa gần nhất trước; khoá chưa từng ghi nhận (vừa khôi phục) xếp sau.
+        val keys = map.keys.sortedByDescending { order.indexOf(it) }
+        var budget = DRAFT_SAVE_TOTAL_CHARS
+        val out = ArrayList<String>()
+        keys.forEachIndexed { i, k ->
+            val v = map[k] ?: return@forEachIndexed
+            if (i < DRAFT_SAVE_MAX_SESSIONS && v.length <= DRAFT_SAVE_MAX_CHARS && v.length <= budget) {
+                budget -= v.length
+                out.add(k)
+                out.add(v)
+            } else {
+                ChatDraftOverflow.full[k] = v
+            }
+        }
+        out
+    },
+    restore = { flat ->
+        mutableStateMapOf<String, String>().apply {
+            flat.chunked(2).forEach { if (it.size == 2) put(it[0], it[1]) }
+            putAll(ChatDraftOverflow.full)
+            ChatDraftOverflow.full.clear()
+        }
+    },
+)
+
+/**
+ * Đính kèm đã tải lên được giữ qua xoay màn hình (chỉ giữ siêu dữ liệu + đường dẫn trên daemon,
+ * không giữ dữ liệu base64 vì có thể tới 20 MB). Mục chưa tải xong không giữ được thì bỏ.
+ * Ảnh thu nhỏ lấy lại từ [AttachmentThumbnailCache].
+ */
+private val PendingAttachmentsSaver = Saver<SnapshotStateList<PendingAttachment>, ArrayList<String>>(
+    save = { list ->
+        ArrayList(
+            list.filter { !it.uploadedPath.isNullOrBlank() }.map { att ->
+                org.json.JSONObject()
+                    .put("localId", att.localId)
+                    .put("name", att.name)
+                    .put("mime", att.mime)
+                    .put("size", att.size)
+                    .put("uploadedPath", att.uploadedPath)
+                    .toString()
+            },
+        )
+    },
+    restore = { saved ->
+        val restored = saved.mapNotNull { raw ->
+            runCatching {
+                val o = org.json.JSONObject(raw)
+                val path = o.getString("uploadedPath")
+                PendingAttachment(
+                    localId = o.getString("localId"),
+                    name = o.getString("name"),
+                    mime = o.optString("mime"),
+                    size = o.optLong("size"),
+                    dataBase64 = "",
+                    thumbnail = AttachmentThumbnailCache.get(path),
+                    uploadedPath = path,
+                )
+            }.getOrNull()
+        }
+        mutableStateListOf<PendingAttachment>().apply { addAll(restored) }
+    },
+)
+
+/** Tên hiển thị của tệp vừa chọn (đọc nhanh để hiện chip giữ chỗ trước khi đọc nội dung). */
+private fun queryUriDisplayName(context: Context, uri: Uri): String {
+    val fromResolver = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) {
+                val idx = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                if (idx >= 0 && !c.isNull(idx)) c.getString(idx) else null
+            } else {
+                null
+            }
+        }
+    }.getOrNull()
+    return fromResolver?.trim()?.takeIf { it.isNotEmpty() }
+        ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+        ?: "Tệp"
+}
+
+/** Khung giới hạn bề rộng, căn giữa trong chiều ngang còn lại. */
+@Composable
+private fun CenteredColumnBox(
+    maxWidth: Dp,
+    modifier: Modifier = Modifier,
+    content: @Composable () -> Unit,
+) {
+    Box(modifier = modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+        Box(Modifier.widthIn(max = maxWidth).fillMaxWidth()) { content() }
+    }
+}
 
 // ───────────────────────────── 01 — Màn hình Chat & Dự án chính ─────────────────────────────
 
@@ -115,7 +292,8 @@ fun ChatWorkspaceScreen(
     onSelectSession: (SessionSummary) -> Unit,
     onSelectProjectPath: (String) -> Unit,
     onSelectAgent: (String) -> Unit,
-    onCreateSession: (cwd: String, agentId: String, model: String) -> Unit,
+    /** `onResult` (có thể null) nhận `null` khi tạo xong, chuỗi lỗi khi không tạo được. */
+    onCreateSession: (cwd: String, agentId: String, model: String, onResult: ((error: String?) -> Unit)?) -> Unit,
     onAddProject: (String) -> Unit,
     onTogglePinProject: (ProjectItem) -> Unit,
     onRemoveProject: (ProjectItem) -> Unit,
@@ -141,6 +319,7 @@ fun ChatWorkspaceScreen(
     onToggleQueuePause: (Boolean) -> Unit = {},
     onReorderQueue: (List<String>) -> Unit = {},
     onRemoveQueueItem: (String) -> Unit = {},
+    onRemoveQueueItemInSession: ((sessionId: String, itemId: String) -> Unit)? = null,
     onChangeReverted: (changeId: String) -> Unit = {},
     onOpenFileInExplorer: (filePath: String) -> Unit = {},
     onOpenSchedules: () -> Unit = {},
@@ -157,33 +336,129 @@ fun ChatWorkspaceScreen(
     onSetAgentDefaultModelEffort: (agentId: String, modelId: String, effort: String) -> Unit = { _, _, _ -> },
     onCompactSession: (SessionSummary) -> Unit = {},
     onCompactActiveSession: () -> Unit = {},
+    /** Lỗi của lần tìm trong nội dung phiên gần nhất (null = không lỗi); hiện trong bảng bên kèm "Thử lại". */
+    searchContentError: String? = null,
+    /** Đang nạp lịch sử phiên vừa mở: hiện "Đang tải…" thay vì màn trống, rồi hiện thẳng phần cuối. */
+    historyLoading: Boolean = false,
+    /** Lỗi của lần áp dụng model/mức suy nghĩ gần nhất (null = không lỗi); hiện trong bộ chọn model. */
+    sessionModelError: String? = null,
+    onClearSessionModelError: () -> Unit = {},
+    /** Số liệu ngữ cảnh phiên hiện tại (null = ẩn đồng hồ ngữ cảnh). */
+    sessionContextUsage: SessionContextUsage? = null,
+    /** Ngưỡng tự thu gọn của phiên (50..95, null = đang tắt). */
+    sessionAutoCompactThresholdPercent: Int? = null,
+    /** Mở popover ngữ cảnh từ lệnh ngoài (vd CommandPalette /context). */
+    pendingOpenContextPopover: Boolean = false,
+    onConsumeOpenContextPopover: () -> Unit = {},
+    /** Mở danh sách model/mức suy nghĩ từ lệnh ngoài (vd CommandPalette /effort). */
+    pendingOpenModelPicker: Boolean = false,
+    onConsumeOpenModelPicker: () -> Unit = {},
+    /** Báo về khi người dùng đã gửi câu trả lời cho thẻ "Agent hỏi" (D1). */
+    onQuestionAnswered: (questionId: String, answerSummary: String) -> Unit = { _, _ -> },
+    /** Báo về khi người dùng đã duyệt hoặc yêu cầu sửa thẻ "Kế hoạch" (A1). */
+    onPlanDecided: (planId: String, decision: String, mode: String?) -> Unit = { _, _, _ -> },
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var draftText by rememberSaveable { mutableStateOf("") }
+    // Nháp gắn với từng phiên: chuyển phiên thì nháp nửa chừng ở lại phiên cũ, không bị gửi nhầm.
+    val sessionDrafts = rememberSaveable(saver = SessionDraftsSaver) { mutableStateMapOf<String, String>() }
+    var draftText by SessionDraftDelegate(sessionDrafts, activeSessionId.orEmpty())
+    // Gõ khi chưa có phiên rồi phiên được tạo: chuyển nháp sang phiên mới.
+    LaunchedEffect(activeSessionId) {
+        val sid = activeSessionId ?: return@LaunchedEffect
+        val orphan = sessionDrafts[""]
+        if (!orphan.isNullOrEmpty() && sessionDrafts[sid].isNullOrEmpty()) {
+            sessionDrafts[sid] = orphan
+            sessionDrafts.remove("")
+        }
+    }
+
+    /** Đưa chữ vào ô nhập mà không xoá phần người dùng đang gõ dở. */
+    fun insertIntoDraft(text: String) {
+        draftText = if (draftText.isBlank()) text else draftText.trimEnd() + "\n\n" + text
+    }
+
     var queueModeEnabled by rememberSaveable { mutableStateOf(false) }
+    // Mục hàng đợi đang được sửa trong ô nhập (id cách nhau bởi xuống dòng). Mục gốc chỉ bị gỡ khỏi
+    // hàng đợi khi bản sửa được gửi hoặc xếp hàng lại; xoá trắng ô nhập thì huỷ, mục gốc vẫn ở lại.
+    var editingQueueItemIds by rememberSaveable(activeSessionId) { mutableStateOf("") }
+
+    /** Bản sửa đã đi (gửi hoặc xếp hàng): gỡ các mục gốc còn trong hàng đợi. */
+    fun commitQueueEdits() {
+        if (editingQueueItemIds.isEmpty()) return
+        val stillQueued = queueState.items.map { it.id }.toSet()
+        editingQueueItemIds.split('\n').filter { it.isNotEmpty() && it in stillQueued }.forEach(onRemoveQueueItem)
+        editingQueueItemIds = ""
+    }
     var showDrawer by rememberSaveable { mutableStateOf(false) }
-    var showNewSessionDialog by rememberSaveable { mutableStateOf(false) }
     var showModelEffortSheet by rememberSaveable { mutableStateOf(false) }
+    var showContextPopover by rememberSaveable { mutableStateOf(false) }
+    LaunchedEffect(pendingOpenContextPopover) {
+        if (pendingOpenContextPopover) {
+            delay(60L)
+            showContextPopover = true
+            onConsumeOpenContextPopover()
+        }
+    }
+    LaunchedEffect(pendingOpenModelPicker) {
+        if (pendingOpenModelPicker) {
+            delay(60L)
+            showModelEffortSheet = true
+            onConsumeOpenModelPicker()
+        }
+    }
     var showActiveSessionMenu by rememberSaveable { mutableStateOf(false) }
+    var showQuickRename by rememberSaveable { mutableStateOf(false) }
+    var showQuickDelete by rememberSaveable { mutableStateOf(false) }
+    val knownActiveSummary = remember(projects, activeSessionId) {
+        projects.firstNotNullOfOrNull { p -> p.sessions.firstOrNull { it.id == activeSessionId } }
+    }
+    val activeSessionSummary = knownActiveSummary
+        ?: SessionSummary(
+            id = activeSessionId ?: "active",
+            agent = activeSessionAgentId,
+            title = activeSessionTitle,
+            cwd = activeSessionCwd,
+            state = sessionState,
+            createdAt = "",
+            model = activeSessionModel,
+            effort = activeSessionEffort,
+            permissionMode = activeSessionPermissionMode,
+        )
     var showFullScreenModal by rememberSaveable { mutableStateOf(false) }
     var thumbMinimized by rememberSaveable { mutableStateOf(true) } // thu nhỏ mặc định để chat dùng hết bề ngang
 
     // v4: Attachments state
-    val pendingAttachments = remember { mutableStateListOf<PendingAttachment>() }
+    val pendingAttachments = rememberSaveable(saver = PendingAttachmentsSaver) { mutableStateListOf<PendingAttachment>() }
     var showAttachmentPickerMenu by rememberSaveable { mutableStateOf(false) }
     var attachmentNoticeError by remember { mutableStateOf<String?>(null) }
+    // Ảnh gần đây đã chọn ở dải ảnh → localId của chip tương ứng, để chạm lần hai gỡ đúng chip.
+    val recentImageAttachmentIds = remember { mutableStateMapOf<Uri, String>() }
 
     // v4: Composer Popups (@ file picker & / command menu)
     var dismissedTriggerSignature by remember { mutableStateOf<String?>(null) }
-    var showSlashModelDialog by rememberSaveable { mutableStateOf(false) }
+    // Bàn phím rời: ↑ ↓ chọn hàng trong popup @ / /, Enter/Tab chèn, Esc đóng.
+    val popupKeys = rememberComposerPopupKeyState()
     var showSlashStatusDialog by rememberSaveable { mutableStateOf(false) }
 
-    // v4: Message Actions state (long-press trên tin nhắn)
-    var actionTargetItem by remember { mutableStateOf<TimelineItem?>(null) }
-    var selectTextTarget by remember { mutableStateOf<Pair<String, String>?>(null) }
+    // Sửa & gửi lại tin nhắn cuối của người dùng
     var editResendTarget by remember { mutableStateOf<TimelineItem.UserMessage?>(null) }
+
+    fun resendUserMessage(userItem: TimelineItem.UserMessage, text: String = userItem.text) {
+        val resendAttachments = userItem.attachments.map { att ->
+            PendingAttachment(
+                localId = "resend-${att.path}-${System.currentTimeMillis()}",
+                name = att.name,
+                mime = att.mime,
+                size = att.size,
+                dataBase64 = "",
+                thumbnail = att.thumbnail,
+                uploadedPath = att.path,
+            )
+        }
+        onSendMessage(text, resendAttachments)
+    }
 
     fun uploadPendingAttachmentInBackground(item: PendingAttachment) {
         val sid = activeSessionId ?: return
@@ -222,61 +497,131 @@ fun ChatWorkspaceScreen(
         }
     }
 
-    val imagePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.GetMultipleContents(),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            scope.launch {
-                for (u in uris) {
-                    val parsed = withContext(Dispatchers.IO) { readUriToPendingAttachment(context, u) }
-                    parsed.onSuccess { att ->
-                        pendingAttachments.add(att)
-                        uploadPendingAttachmentInBackground(att)
-                    }.onFailure { err ->
-                        attachmentNoticeError = err.message
-                    }
-                }
+    /**
+     * Hiện ngay một chip giữ chỗ (tên tệp + vòng quay) rồi mới đọc và mã hoá tệp (tới 20 MB) ở IO;
+     * xong thì thay đúng chỗ đó. Người dùng xoá chip giữ chỗ trong lúc đọc thì bỏ kết quả.
+     */
+    fun addAttachmentsFromSources(
+        sources: List<Pair<suspend () -> String, suspend () -> Result<PendingAttachment>>>,
+        sourceUris: List<Uri?> = emptyList(),
+    ) {
+        if (sources.isEmpty()) return
+        scope.launch {
+            val stamp = System.currentTimeMillis()
+            val placeholders = sources.mapIndexed { i, (nameOf, _) ->
+                val ph = PendingAttachment(
+                    localId = "reading-$stamp-$i",
+                    name = withContext(Dispatchers.IO) { nameOf() },
+                    mime = "",
+                    size = 0L,
+                    dataBase64 = "",
+                    uploading = true,
+                )
+                pendingAttachments.add(ph)
+                sourceUris.getOrNull(i)?.let { recentImageAttachmentIds[it] = ph.localId }
+                ph
             }
-        }
-    }
-
-    val filePickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenMultipleDocuments(),
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            scope.launch {
-                for (u in uris) {
-                    val parsed = withContext(Dispatchers.IO) { readUriToPendingAttachment(context, u) }
-                    parsed.onSuccess { att ->
-                        pendingAttachments.add(att)
-                        uploadPendingAttachmentInBackground(att)
-                    }.onFailure { err ->
-                        attachmentNoticeError = err.message
-                    }
-                }
-            }
-        }
-    }
-
-    val cameraLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.TakePicturePreview(),
-    ) { bitmap ->
-        if (bitmap != null) {
-            scope.launch {
-                val parsed = withContext(Dispatchers.IO) { bitmapToPendingAttachment(bitmap) }
+            sources.forEachIndexed { i, (_, read) ->
+                val parsed = withContext(Dispatchers.IO) { read() }
+                val idx = pendingAttachments.indexOfFirst { it.localId == placeholders[i].localId }
+                val uri = sourceUris.getOrNull(i)
                 parsed.onSuccess { att ->
-                    pendingAttachments.add(att)
-                    uploadPendingAttachmentInBackground(att)
+                    if (idx >= 0) {
+                        pendingAttachments[idx] = att
+                        if (uri != null) recentImageAttachmentIds[uri] = att.localId
+                        uploadPendingAttachmentInBackground(att)
+                    } else if (uri != null) {
+                        recentImageAttachmentIds.remove(uri)
+                    }
                 }.onFailure { err ->
+                    if (idx >= 0) pendingAttachments.removeAt(idx)
+                    if (uri != null) recentImageAttachmentIds.remove(uri)
                     attachmentNoticeError = err.message
                 }
             }
         }
     }
 
-    val lastUserMessageId = remember(timeline) {
-        timeline.lastOrNull { it is TimelineItem.UserMessage }?.id
+    fun addAttachmentsFromUris(uris: List<Uri>, rememberUris: Boolean = false) {
+        addAttachmentsFromSources(
+            uris.map { u ->
+                Pair<suspend () -> String, suspend () -> Result<PendingAttachment>>(
+                    { queryUriDisplayName(context, u) },
+                    { readUriToPendingAttachment(context, u) },
+                )
+            },
+            sourceUris = if (rememberUris) uris else emptyList(),
+        )
     }
+
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.GetMultipleContents(),
+    ) { uris -> addAttachmentsFromUris(uris) }
+
+    val filePickerLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris -> addAttachmentsFromUris(uris) }
+
+    val cameraLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.TakePicturePreview(),
+    ) { bitmap ->
+        if (bitmap != null) {
+            addAttachmentsFromSources(
+                listOf(
+                    Pair<suspend () -> String, suspend () -> Result<PendingAttachment>>(
+                        { "Ảnh chụp" },
+                        { bitmapToPendingAttachment(bitmap) },
+                    ),
+                ),
+            )
+        }
+    }
+
+    val lastUserMessage = remember(timeline) {
+        timeline.lastOrNull { it is TimelineItem.UserMessage } as? TimelineItem.UserMessage
+    }
+    val lastUserMessageId = lastUserMessage?.id
+    // Các đoạn trả lời sau đoạn đầu của cùng một lượt: không lặp lại dòng tên agent.
+    val assistantContinuationIds = remember(timeline) {
+        val ids = HashSet<String>()
+        var seenAssistantInTurn = false
+        for (t in timeline) {
+            when (t) {
+                is TimelineItem.UserMessage -> seenAssistantInTurn = false
+                is TimelineItem.AssistantMessage -> {
+                    if (seenAssistantInTurn) ids.add(t.id)
+                    seenAssistantInTurn = true
+                }
+                else -> Unit
+            }
+        }
+        ids
+    }
+
+    // Dựng danh sách hàng hiển thị một lần để dùng chung cho LazyColumn và chip agent phụ trên thanh trên.
+    val displayRows = remember(timeline) { buildTimelineDisplayRows(timeline) }
+    val runningSubagents = remember(displayRows) {
+        displayRows.mapIndexedNotNull { idx, row ->
+            val task = (row as? TimelineDisplayRow.Single)?.item as? TimelineItem.SubagentTask
+            if (task != null && task.status == "running") RunningSubagentEntry(task, idx) else null
+        }
+    }
+
+    // Đang chạy mà chưa có chữ đang chảy, bước công cụ/agent phụ đang chạy hay thẻ chờ người dùng: hiện "Đang nghĩ…" ở cuối.
+    val lastTimelineItem = timeline.lastOrNull()
+    val awaitingOutput = sessionState == "running" && when (lastTimelineItem) {
+        null -> false
+        is TimelineItem.AssistantMessage -> !lastTimelineItem.partial
+        is TimelineItem.ToolStep -> lastTimelineItem.isDone
+        is TimelineItem.AgentQuestion -> lastTimelineItem.resolved
+        is TimelineItem.PlanProposal -> lastTimelineItem.resolved
+        is TimelineItem.SubagentTask -> lastTimelineItem.status != "running"
+        else -> true
+    }
+    val thinkingAnchor = lastTimelineItem?.let {
+        "${it.id}-${(it as? TimelineItem.ToolStep)?.isDone}-${(it as? TimelineItem.AssistantMessage)?.partial}-${(it as? TimelineItem.AgentQuestion)?.resolved}-${(it as? TimelineItem.PlanProposal)?.resolved}-${(it as? TimelineItem.SubagentTask)?.status}"
+    }
+    val thinkingSince = remember(thinkingAnchor, awaitingOutput) { System.currentTimeMillis() }
 
     val activeTrigger = remember(draftText) { detectComposerPopupTrigger(draftText) }
     val currentTriggerSignature = when (activeTrigger) {
@@ -339,7 +684,7 @@ fun ChatWorkspaceScreen(
                             searchingContent = searchingContent,
                             onSelectSession = onSelectSession,
                             onSelectProjectPath = onSelectProjectPath,
-                            onCreateSession = onCreateSession,
+                            onCreateSession = { cwd, ag, model, onResult -> onCreateSession(cwd, ag, model, onResult) },
                             onAddProject = onAddProject,
                             onTogglePinProject = onTogglePinProject,
                             onRemoveProject = onRemoveProject,
@@ -351,6 +696,8 @@ fun ChatWorkspaceScreen(
                             onClearSearchContent = onClearSearchContent,
                             onOpenTerminalAtProject = onOpenTerminalAtProject,
                             modifier = Modifier.width(268.dp).fillMaxHeight(),
+                            searchContentError = searchContentError,
+                            onOpenAgentsPage = onOpenAgentsPage,
                         )
                         VDivider()
                     }
@@ -381,17 +728,64 @@ fun ChatWorkspaceScreen(
                         }
                     },
                     onOpenModelEffortPicker = { showModelEffortSheet = true },
+                    modelDropdown = {
+                        // Bộ chọn model của phiên: thả xuống neo dưới nút model, chỉ model của agent phiên
+                        SessionModelDropdown(
+                            expanded = showModelEffortSheet,
+                            onDismiss = { showModelEffortSheet = false },
+                            agentId = activeSessionAgentId,
+                            modelId = activeSessionModel,
+                            effort = activeSessionEffort,
+                            agentDetails = agentDetails,
+                            canApplyEffortNow = !activeSessionId.isNullOrEmpty(),
+                            refreshingModels = refreshingAgentModels,
+                            onRefreshAgentModels = onRefreshAgentModels,
+                            error = sessionModelError,
+                            onDismissError = onClearSessionModelError,
+                            onApply = { agId, modId, eff -> onApplySessionModelEffort(agId, modId, eff) },
+                            onSetAsDefault = { agId, modId, eff -> onSetAgentDefaultModelEffort(agId, modId, eff) },
+                        )
+                    },
                     onSelectSessionPermissionMode = onSelectSessionPermissionMode,
+                    sessionMenuOpen = showActiveSessionMenu,
                     onOpenSessionMenu = { showActiveSessionMenu = true },
+                    onDismissSessionMenu = { showActiveSessionMenu = false },
+                    sessionMenuContent = {
+                        SessionMenuItems(
+                            session = activeSessionSummary,
+                            onCompactNow = {
+                                showActiveSessionMenu = false
+                                onCompactActiveSession()
+                            },
+                            onRename = {
+                                showActiveSessionMenu = false
+                                showQuickRename = true
+                            },
+                            onTogglePin = {
+                                showActiveSessionMenu = false
+                                onTogglePinSession(activeSessionSummary)
+                            },
+                            onDelete = {
+                                showActiveSessionMenu = false
+                                showQuickDelete = true
+                            },
+                        )
+                    },
                     onOpenSchedules = onOpenSchedules,
                     onOpenSettings = onOpenSettings,
                     onOpenCommandPalette = onOpenCommandPalette,
+                    screenCardOpen = !thumbMinimized,
+                    onToggleScreenCard = { thumbMinimized = !thumbMinimized },
+                    runningSubagents = runningSubagents,
+                    onJumpToSubagentRow = { rowIndex ->
+                        scope.launch {
+                            if (rowIndex in displayRows.indices) {
+                                listState.animateScrollToItem(rowIndex)
+                            }
+                        }
+                    },
                 )
                 HDivider()
-
-                if (sseReconnecting) {
-                    ReconnectBanner()
-                }
 
                 if (unauthAgentForHint != null) {
                     AgentLoginHintBanner(
@@ -402,48 +796,135 @@ fun ChatWorkspaceScreen(
                 }
 
                 // Vùng nội dung chính: Timeline + Live Screen Thumbnail + Floating STOP
-                Box(Modifier.weight(1f).fillMaxWidth()) {
-                    if (timeline.isEmpty()) {
+                BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                    if (timeline.isEmpty() && historyLoading) {
+                        Row(
+                            modifier = Modifier.align(Alignment.Center),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            SpinningRing(color = TextMuted, size = 18.dp)
+                            Text(
+                                text = "Đang tải cuộc trò chuyện…",
+                                style = AppTextStyle,
+                                fontSize = TextSize.body,
+                                lineHeight = 20.sp,
+                                color = TextMuted,
+                            )
+                        }
+                    } else if (timeline.isEmpty()) {
                         EmptyChatCockpit(
                             agentName = agents.firstOrNull { it.id.equals(activeSessionAgentId, ignoreCase = true) }?.name
                                 ?: agentVisualFor(activeSessionAgentId).displayName,
-                            cwd = activeSessionCwd,
                             onQuickPrompt = { prompt ->
-                                draftText = prompt
-                            },
-                            onSendPromptImmediate = { prompt ->
-                                onSendMessage(prompt, emptyList())
+                                insertIntoDraft(prompt)
                             },
                         )
                     } else {
+                        val firstRowKey = displayRows.firstOrNull()?.key
+                        // Khoá LazyColumn gắn mã phiên để khi khôi phục từ bộ đệm không dùng nhầm state của phiên khác.
+                        val rowKeys = remember(activeSessionId, displayRows) {
+                            val prefix = activeSessionId.orEmpty()
+                            val seen = HashSet<String>()
+                            displayRows.mapIndexed { i, r ->
+                                val base = "$prefix:${r.key}"
+                                if (seen.add(base)) base else "$base#$i"
+                            }
+                        }
+                        // Cột chữ căn giữa; chỉ chừa chỗ cho thẻ màn hình đang mở khi lề hai bên không đủ.
+                        val sideGutter = (maxWidth - ChatColumnMax) / 2
+                        val reserveForThumb = isWideTablet && !thumbMinimized && sideGutter < 290.dp
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(
-                                start = 20.dp,
-                                end = if (isWideTablet && !thumbMinimized) 290.dp else 20.dp,
+                                start = ChatSidePadding,
+                                end = if (reserveForThumb) 290.dp else ChatSidePadding,
                                 top = 16.dp,
                                 bottom = 96.dp,
                             ),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            // Sát nhau trong một lượt; lượt mới (tin người dùng) cách thêm 20dp.
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
                         ) {
-                            items(timeline, key = { it.id }) { item ->
-                                TimelineRow(
-                                    item = item,
-                                    activeSessionId = activeSessionId.orEmpty(),
-                                    activeAgentId = activeSessionAgentId,
-                                    daemonUrl = daemonUrl,
-                                    daemonToken = daemonToken,
-                                    sessionCwd = activeSessionCwd,
-                                    isLastUserMessage = item.id == lastUserMessageId,
-                                    onLongPressMessage = { target ->
-                                        actionTargetItem = target
-                                    },
-                                    onChangeReverted = onChangeReverted,
-                                    onOpenFileInExplorer = onOpenFileInExplorer,
-                                )
+                            items(displayRows.size, key = { rowKeys[it] }) { rowIndex ->
+                                val row = displayRows[rowIndex]
+                                val single = (row as? TimelineDisplayRow.Single)?.item
+                                val rowMax = if (
+                                    single is TimelineItem.TurnFileChanges ||
+                                    single is TimelineItem.AssistantMessage ||
+                                    single is TimelineItem.PlanProposal ||
+                                    single is TimelineItem.SubagentTask
+                                ) {
+                                    ChatWideMax
+                                } else {
+                                    ChatColumnMax
+                                }
+                                val turnGap = if (single is TimelineItem.UserMessage && row.key != firstRowKey) 20.dp else 0.dp
+                                Box(
+                                    Modifier
+                                        .widthIn(max = rowMax)
+                                        .fillMaxWidth()
+                                        .padding(top = turnGap),
+                                ) {
+                                    when (row) {
+                                        is TimelineDisplayRow.ToolGroup -> ToolStepGroup(row.steps)
+                                        is TimelineDisplayRow.Single -> TimelineRow(
+                                            item = row.item,
+                                            activeSessionId = activeSessionId.orEmpty(),
+                                            activeAgentId = activeSessionAgentId,
+                                            daemonUrl = daemonUrl,
+                                            daemonToken = daemonToken,
+                                            sessionCwd = activeSessionCwd,
+                                            isLastUserMessage = row.item.id == lastUserMessageId,
+                                            showAssistantHeader = row.item.id !in assistantContinuationIds,
+                                            onEditAndResend = { target -> editResendTarget = target },
+                                            onResend = { target -> resendUserMessage(target) },
+                                            onResendLast = lastUserMessage?.let { last ->
+                                                if (sessionState == "running" || sessionState == "stopping") {
+                                                    null
+                                                } else {
+                                                    { resendUserMessage(last) }
+                                                }
+                                            },
+                                            onChangeReverted = onChangeReverted,
+                                            onOpenFileInExplorer = onOpenFileInExplorer,
+                                            onQuestionAnswered = onQuestionAnswered,
+                                            onPlanDecided = onPlanDecided,
+                                        )
+                                    }
+                                }
+                            }
+                            if (awaitingOutput) {
+                                item(key = "thinking") {
+                                    Box(Modifier.widthIn(max = ChatColumnMax).fillMaxWidth()) {
+                                        ThinkingRow(agentId = activeSessionAgentId, sinceMillis = thinkingSince)
+                                    }
+                                }
                             }
                         }
+                        // Hàng "Đang nghĩ…" vừa hiện mà người dùng đang ở cuối: kéo nốt xuống để thấy nó.
+                        LaunchedEffect(awaitingOutput, activeSessionId) {
+                            if (!awaitingOutput || listState.isScrollInProgress) return@LaunchedEffect
+                            val lastVisible = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1
+                            if (lastVisible >= displayRows.size - 1) {
+                                listState.scrollToItem(displayRows.size, Int.MAX_VALUE)
+                            }
+                        }
+                        // Đang đọc ngược lên: nút đưa về cuối (và bám đáy trở lại).
+                        JumpToBottomButton(
+                            listState = listState,
+                            rowCount = displayRows.size,
+                            onClick = {
+                                scope.launch {
+                                    val last = (listState.layoutInfo.totalItemsCount - 1).coerceAtLeast(0)
+                                    listState.scrollToItem(last, Int.MAX_VALUE)
+                                }
+                            },
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 16.dp),
+                        )
                     }
 
                     // Thẻ xem trước màn hình trực tiếp ở góc trên bên phải
@@ -463,11 +944,10 @@ fun ChatWorkspaceScreen(
                             .padding(top = 12.dp, end = 16.dp),
                     )
 
-                    // Nút DỪNG (STOP) nổi màu đỏ ở góc dưới bên phải khi đang chạy
+                    // Nút Dừng nổi màu đỏ ở góc dưới bên phải khi đang chạy
                     if (sessionState == "running" || sessionState == "stopping") {
                         FloatingStopButton(
                             stopping = sessionState == "stopping",
-                            detail = sessionStatusDetail,
                             onClick = onStopSession,
                             modifier = Modifier
                                 .align(Alignment.BottomEnd)
@@ -478,138 +958,153 @@ fun ChatWorkspaceScreen(
 
                 // v4: Thông báo lỗi đính kèm nếu vượt 20 MB hoặc lỗi đọc tệp
                 if (attachmentNoticeError != null) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(DangerRed.copy(alpha = 0.14f))
-                            .padding(horizontal = 16.dp, vertical = 6.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 14.dp)
-                        Spacer(Modifier.width(8.dp))
-                        Text(
+                    HDivider()
+                    CenteredColumnBox(maxWidth = ChatColumnMax + ComposerOuterPadding * 2) {
+                        InlineNotice(
                             text = attachmentNoticeError.orEmpty(),
-                            color = DangerRed,
-                            fontSize = 12.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "Đóng",
-                            color = TextSecondary,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.Bold,
-                            modifier = Modifier.clickable { attachmentNoticeError = null },
+                            kind = NoticeKind.Error,
+                            onDismiss = { attachmentNoticeError = null },
+                            modifier = Modifier.padding(horizontal = ComposerOuterPadding, vertical = 8.dp),
                         )
                     }
                 }
 
                 // v4: Popup @ chọn tệp hoặc / chọn lệnh hiển thị ngay trên ô nhập
-                when (val trig = visiblePopupTrigger) {
-                    is ComposerPopupTrigger.FileMention -> {
-                        ComposerAtFilePopup(
-                            daemonUrl = daemonUrl,
-                            daemonToken = daemonToken,
-                            sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
-                            query = trig.query,
-                            onSelectFile = { hit ->
-                                draftText = applyFileMentionToDraft(
-                                    draftText = draftText,
-                                    trigger = trig,
-                                    rawFilePath = hit.path,
-                                    sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
-                                )
-                                dismissedTriggerSignature = null
-                            },
-                            onDismiss = {
-                                dismissedTriggerSignature = currentTriggerSignature
-                            },
-                        )
+                CenteredColumnBox(maxWidth = ChatColumnMax + ComposerOuterPadding * 2) {
+                    when (val trig = visiblePopupTrigger) {
+                        is ComposerPopupTrigger.FileMention -> {
+                            ComposerAtFilePopup(
+                                daemonUrl = daemonUrl,
+                                daemonToken = daemonToken,
+                                sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+                                query = trig.query,
+                                onSelectFile = { hit ->
+                                    draftText = applyFileMentionToDraft(
+                                        draftText = draftText,
+                                        trigger = trig,
+                                        rawFilePath = hit.path,
+                                        sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+                                    )
+                                    dismissedTriggerSignature = null
+                                },
+                                onDismiss = {
+                                    dismissedTriggerSignature = currentTriggerSignature
+                                },
+                                keyState = popupKeys,
+                            )
+                        }
+                        is ComposerPopupTrigger.SlashCommand -> {
+                            ComposerSlashCommandPopup(
+                                daemonUrl = daemonUrl,
+                                daemonToken = daemonToken,
+                                activeAgentId = activeSessionAgentId,
+                                sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
+                                query = trig.query,
+                                onSelectCommand = { cmd ->
+                                    when (cmd.name.lowercase()) {
+                                        "clear" -> {
+                                            draftText = ""
+                                            dismissedTriggerSignature = null
+                                            onCreateSession(
+                                                activeSessionCwd.ifEmpty { selectedProjectPath },
+                                                activeSessionAgentId,
+                                                activeSessionModel,
+                                                null,
+                                            )
+                                        }
+                                        "model", "effort" -> {
+                                            draftText = ""
+                                            dismissedTriggerSignature = null
+                                            showModelEffortSheet = true
+                                        }
+                                        "context" -> {
+                                            draftText = ""
+                                            dismissedTriggerSignature = null
+                                            showContextPopover = true
+                                        }
+                                        "compact" -> {
+                                            draftText = ""
+                                            dismissedTriggerSignature = null
+                                            onCompactActiveSession()
+                                        }
+                                        "status" -> {
+                                            draftText = ""
+                                            dismissedTriggerSignature = null
+                                            showSlashStatusDialog = true
+                                        }
+                                        else -> {
+                                            draftText = "${cmd.displayCommand} "
+                                            dismissedTriggerSignature = null
+                                        }
+                                    }
+                                },
+                                onDismiss = {
+                                    dismissedTriggerSignature = currentTriggerSignature
+                                },
+                                keyState = popupKeys,
+                            )
+                        }
+                        null -> {}
                     }
-                    is ComposerPopupTrigger.SlashCommand -> {
-                        ComposerSlashCommandPopup(
-                            daemonUrl = daemonUrl,
-                            daemonToken = daemonToken,
-                            activeAgentId = activeSessionAgentId,
-                            sessionCwd = activeSessionCwd.ifEmpty { selectedProjectPath },
-                            query = trig.query,
-                            onSelectCommand = { cmd ->
-                                when (cmd.name.lowercase()) {
-                                    "clear" -> {
-                                        draftText = ""
-                                        dismissedTriggerSignature = null
-                                        onCreateSession(
-                                            activeSessionCwd.ifEmpty { selectedProjectPath },
-                                            activeSessionAgentId,
-                                            activeSessionModel,
-                                        )
-                                    }
-                                    "model" -> {
-                                        draftText = ""
-                                        dismissedTriggerSignature = null
-                                        showModelEffortSheet = true
-                                    }
-                                    "compact" -> {
-                                        draftText = ""
-                                        dismissedTriggerSignature = null
-                                        onCompactActiveSession()
-                                    }
-                                    "status" -> {
-                                        draftText = ""
-                                        dismissedTriggerSignature = null
-                                        showSlashStatusDialog = true
-                                    }
-                                    else -> {
-                                        draftText = "${cmd.displayCommand} "
-                                        dismissedTriggerSignature = null
-                                    }
-                                }
-                            },
-                            onDismiss = {
-                                dismissedTriggerSignature = currentTriggerSignature
-                            },
-                        )
-                    }
-                    null -> {}
                 }
 
                 // v4: Thanh chọn nguồn đính kèm (khi chạm nút kẹp giấy)
                 if (showAttachmentPickerMenu) {
                     HDivider()
-                    AttachmentPickerMenuBar(
-                        onPickImages = { imagePickerLauncher.launch("image/*") },
-                        onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
-                        onTakeCameraPhoto = { cameraLauncher.launch(null) },
-                        onDismiss = { showAttachmentPickerMenu = false },
-                    )
+                    CenteredColumnBox(maxWidth = ChatColumnMax + ComposerOuterPadding * 2) {
+                        AttachmentPickerMenuBar(
+                            onPickRecentImage = { uri -> addAttachmentsFromUris(listOf(uri), rememberUris = true) },
+                            onUnpickRecentImage = { uri ->
+                                val id = recentImageAttachmentIds.remove(uri)
+                                if (id != null) pendingAttachments.removeAll { it.localId == id }
+                            },
+                            onPickImages = { imagePickerLauncher.launch("image/*") },
+                            onPickFiles = { filePickerLauncher.launch(arrayOf("*/*")) },
+                            onTakeCameraPhoto = { cameraLauncher.launch(null) },
+                            onDismiss = { showAttachmentPickerMenu = false },
+                        )
+                    }
                 }
 
                 // v4: Các chip đính kèm có thumbnail/tên và nút x phía trên ô nhập
                 if (pendingAttachments.isNotEmpty()) {
                     HDivider()
-                    ComposerAttachmentsChipRow(
-                        attachments = pendingAttachments,
-                        onRemove = { item -> pendingAttachments.remove(item) },
-                        onRetryUpload = { item -> uploadPendingAttachmentInBackground(item) },
-                    )
+                    CenteredColumnBox(maxWidth = ChatColumnMax + ComposerOuterPadding * 2) {
+                        ComposerAttachmentsChipRow(
+                            attachments = pendingAttachments,
+                            onRemove = { item ->
+                                pendingAttachments.remove(item)
+                                recentImageAttachmentIds.entries.removeAll { it.value == item.localId }
+                            },
+                            onRetryUpload = { item -> uploadPendingAttachmentInBackground(item) },
+                        )
+                    }
                 }
 
                 // v5: Thanh hàng đợi tin nhắn (Queue Strip) nằm phía trên ô nhập
                 if (queueState.items.isNotEmpty() || queueState.paused || queueModeEnabled) {
                     HDivider()
-                    QueueStrip(
-                        queueState = queueState,
-                        sessionState = sessionState,
-                        queueModeEnabled = queueModeEnabled,
-                        busy = queueBusy,
-                        onToggleQueueMode = { queueModeEnabled = it },
-                        onTogglePause = onToggleQueuePause,
-                        onReorder = onReorderQueue,
-                        onRemoveItem = onRemoveQueueItem,
-                        onEditItemInComposer = { qItem ->
-                            draftText = qItem.text
-                            onRemoveQueueItem(qItem.id)
-                        },
-                    )
+                    CenteredColumnBox(maxWidth = ChatColumnMax + ComposerOuterPadding * 2) {
+                        QueueStrip(
+                            queueState = queueState,
+                            sessionState = sessionState,
+                            queueModeEnabled = queueModeEnabled,
+                            busy = queueBusy,
+                            onToggleQueueMode = { queueModeEnabled = it },
+                            onTogglePause = onToggleQueuePause,
+                            onReorder = onReorderQueue,
+                            onRemoveItem = onRemoveQueueItem,
+                            sessionId = activeSessionId,
+                            onRemoveItemInSession = onRemoveQueueItemInSession,
+                            onEditItemInComposer = { qItem ->
+                                val ids = editingQueueItemIds.split('\n').filter { it.isNotEmpty() }
+                                if (qItem.id !in ids) {
+                                    insertIntoDraft(qItem.text)
+                                    editingQueueItemIds = (ids + qItem.id).joinToString("\n")
+                                }
+                            },
+                        )
+                    }
                 }
 
                 HDivider()
@@ -617,10 +1112,16 @@ fun ChatWorkspaceScreen(
                     text = draftText,
                     onTextChange = {
                         draftText = it
-                        if (it.isEmpty()) dismissedTriggerSignature = null
+                        if (it.isEmpty()) {
+                            dismissedTriggerSignature = null
+                            editingQueueItemIds = ""
+                        }
                     },
                     sessionState = sessionState,
                     activeAgentId = activeSessionAgentId,
+                    popupKeyState = popupKeys,
+                    onStop = if (sessionState == "running") onStopSession else null,
+                    onEditLast = lastUserMessage?.let { last -> { editResendTarget = last } },
                     hasAttachments = pendingAttachments.isNotEmpty(),
                     uploadingAttachments = pendingAttachments.any { it.uploading },
                     attachmentMenuExpanded = showAttachmentPickerMenu,
@@ -649,12 +1150,14 @@ fun ChatWorkspaceScreen(
                             val snapshotAttachments = pendingAttachments.toList()
                             draftText = ""
                             pendingAttachments.clear()
+                            recentImageAttachmentIds.clear()
                             showAttachmentPickerMenu = false
                             if (queueModeEnabled) {
                                 onEnqueueMessage(clean, snapshotAttachments)
                             } else {
                                 onSendMessage(clean, snapshotAttachments)
                             }
+                            commitQueueEdits()
                         }
                     },
                     onEnqueue = {
@@ -663,10 +1166,20 @@ fun ChatWorkspaceScreen(
                             val snapshotAttachments = pendingAttachments.toList()
                             draftText = ""
                             pendingAttachments.clear()
+                            recentImageAttachmentIds.clear()
                             showAttachmentPickerMenu = false
                             onEnqueueMessage(clean, snapshotAttachments)
+                            commitQueueEdits()
                         }
                     },
+                    contextUsage = sessionContextUsage,
+                    autoCompactThresholdPercent = sessionAutoCompactThresholdPercent,
+                    contextPopoverExpanded = showContextPopover,
+                    onOpenContextPopover = { showContextPopover = true },
+                    onDismissContextPopover = { showContextPopover = false },
+                    onCompactNow = onCompactActiveSession,
+                    canCompact = !activeSessionId.isNullOrEmpty(),
+                    onOpenAutoCompactSettings = onOpenAgentsPage,
                 )
             }
         }
@@ -701,9 +1214,12 @@ fun ChatWorkspaceScreen(
                             onSelectSession(s)
                         },
                         onSelectProjectPath = onSelectProjectPath,
-                        onCreateSession = { cwd, ag, model ->
-                            showDrawer = false
-                            onCreateSession(cwd, ag, model)
+                        onCreateSession = { cwd, ag, model, onResult ->
+                            // Ngăn kéo đóng khi đã tạo xong; lỗi thì giữ để hộp Phiên mới báo lỗi
+                            onCreateSession(cwd, ag, model) { err ->
+                                if (err == null) showDrawer = false
+                                onResult(err)
+                            }
                         },
                         onAddProject = onAddProject,
                         onTogglePinProject = onTogglePinProject,
@@ -722,28 +1238,16 @@ fun ChatWorkspaceScreen(
                             onOpenTerminalAtProject(path)
                         },
                         modifier = Modifier.weight(1f).fillMaxHeight(),
+                        searchContentError = searchContentError,
+                        onOpenAgentsPage = {
+                            showDrawer = false
+                            onOpenAgentsPage()
+                        },
                     )
                     VDivider()
                 }
             }
         }
-    }
-
-    if (showNewSessionDialog) {
-        NewSessionDialog(
-            daemonUrl = daemonUrl,
-            daemonToken = daemonToken,
-            initialProjectPath = activeSessionCwd.ifEmpty { selectedProjectPath },
-            projects = projects,
-            initialAgentId = selectedAgentId,
-            agentDetails = agentDetails,
-            onConfirm = { cwd, ag, model ->
-                showNewSessionDialog = false
-                onSelectAgent(ag)
-                onCreateSession(cwd, ag, model)
-            },
-            onDismiss = { showNewSessionDialog = false },
-        )
     }
 
     if (showFullScreenModal) {
@@ -756,173 +1260,46 @@ fun ChatWorkspaceScreen(
         )
     }
 
-    // v4: Hộp thoại thao tác khi nhấn giữ tin nhắn (Sao chép, Chọn văn bản; tin nhắn cuối: Sửa & gửi lại, Gửi lại)
-    val currentActionTarget = actionTargetItem
-    if (currentActionTarget != null) {
-        val (roleLabel, msgText) = when (currentActionTarget) {
-            is TimelineItem.UserMessage -> "Bạn" to currentActionTarget.text
-            is TimelineItem.AssistantMessage -> agentVisualFor(activeSessionAgentId).displayName to currentActionTarget.text
-            else -> "Sự kiện" to ""
-        }
-        val isLastUser = currentActionTarget is TimelineItem.UserMessage && currentActionTarget.id == lastUserMessageId
-        MessageActionsDialog(
-            roleLabel = roleLabel,
-            messagePreview = msgText,
-            isLastUserMessage = isLastUser,
-            onCopy = {
-                copyTextToClipboard(context, msgText)
-            },
-            onSelectText = {
-                selectTextTarget = roleLabel to msgText
-            },
-            onEditAndResend = if (isLastUser) {
-                {
-                    editResendTarget = currentActionTarget as TimelineItem.UserMessage
-                }
-            } else {
-                null
-            },
-            onResend = if (isLastUser) {
-                {
-                    val userItem = currentActionTarget as TimelineItem.UserMessage
-                    val resendAttachments = userItem.attachments.map { att ->
-                        PendingAttachment(
-                            localId = "resend-${att.path}-${System.currentTimeMillis()}",
-                            name = att.name,
-                            mime = att.mime,
-                            size = att.size,
-                            dataBase64 = "",
-                            thumbnail = att.thumbnail,
-                            uploadedPath = att.path,
-                        )
-                    }
-                    onSendMessage(userItem.text, resendAttachments)
-                }
-            } else {
-                null
-            },
-            onDismiss = { actionTargetItem = null },
-        )
-    }
-
-    if (selectTextTarget != null) {
-        val (title, txt) = selectTextTarget!!
-        SelectMessageTextDialog(
-            title = title,
-            text = txt,
-            onDismiss = { selectTextTarget = null },
-        )
-    }
-
     if (editResendTarget != null) {
         val target = editResendTarget!!
         EditAndResendMessageDialog(
             initialText = target.text,
-            onSendEdited = { edited ->
-                val resendAttachments = target.attachments.map { att ->
-                    PendingAttachment(
-                        localId = "edit-resend-${att.path}-${System.currentTimeMillis()}",
-                        name = att.name,
-                        mime = att.mime,
-                        size = att.size,
-                        dataBase64 = "",
-                        thumbnail = att.thumbnail,
-                        uploadedPath = att.path,
-                    )
-                }
-                onSendMessage(edited, resendAttachments)
-            },
+            onSendEdited = { edited -> resendUserMessage(target, edited) },
             onMoveToComposer = { edited ->
-                draftText = edited
+                insertIntoDraft(edited)
             },
             onDismiss = { editResendTarget = null },
         )
     }
 
-    if (showModelEffortSheet || showSlashModelDialog) {
-        ModelEffortPickerSheet(
-            initialAgentId = activeSessionAgentId,
-            initialModelId = activeSessionModel,
-            initialEffort = activeSessionEffort,
-            agentDetails = agentDetails,
-            showApplyToSessionButton = true,
-            refreshingModels = refreshingAgentModels,
-            onRefreshAgentModels = onRefreshAgentModels,
-            onApplyToSession = { agId, modId, eff ->
-                onApplySessionModelEffort(agId, modId, eff)
+    if (showQuickRename) {
+        val target = activeSessionSummary
+        TextPromptDialog(
+            title = "Đổi tên phiên",
+            subtitle = "${target.cwd} · #${target.id.take(6)}",
+            initialValue = target.title,
+            placeholder = "Tên phiên",
+            confirmLabel = "Lưu",
+            onConfirm = { newTitle ->
+                showQuickRename = false
+                onRenameSession(target, newTitle)
             },
-            onSetAsDefault = { agId, modId, eff ->
-                onSetAgentDefaultModelEffort(agId, modId, eff)
-            },
-            onDismiss = {
-                showModelEffortSheet = false
-                showSlashModelDialog = false
-            },
+            onDismiss = { showQuickRename = false },
         )
     }
-
-    if (showActiveSessionMenu) {
-        val currentSummary = projects.flatMap { it.sessions }.firstOrNull { it.id == activeSessionId }
-            ?: SessionSummary(
-                id = activeSessionId ?: "active",
-                agent = activeSessionAgentId,
-                title = activeSessionTitle,
-                cwd = activeSessionCwd,
-                state = sessionState,
-                createdAt = "",
-                model = activeSessionModel,
-                effort = activeSessionEffort,
-                permissionMode = activeSessionPermissionMode,
-            )
-        var showQuickRename by remember { mutableStateOf(false) }
-        var showQuickDelete by remember { mutableStateOf(false) }
-        SessionActionDialog(
-            session = currentSummary,
-            onCompactNow = {
-                showActiveSessionMenu = false
-                onCompactActiveSession()
+    if (showQuickDelete) {
+        val target = activeSessionSummary
+        ConfirmActionDialog(
+            title = "Xoá phiên này?",
+            message = "Phiên \"${target.title}\" sẽ bị dừng nếu đang chạy, và lịch sử của phiên bị xoá khỏi Turbo Android.",
+            confirmLabel = "Xoá phiên",
+            isDanger = true,
+            onConfirm = {
+                showQuickDelete = false
+                onDeleteSession(target)
             },
-            onRename = {
-                showActiveSessionMenu = false
-                showQuickRename = true
-            },
-            onTogglePin = {
-                showActiveSessionMenu = false
-                onTogglePinSession(currentSummary)
-            },
-            onDelete = {
-                showActiveSessionMenu = false
-                showQuickDelete = true
-            },
-            onDismiss = { showActiveSessionMenu = false },
+            onDismiss = { showQuickDelete = false },
         )
-        if (showQuickRename) {
-            TextPromptDialog(
-                title = "Đổi tên phiên trò chuyện",
-                subtitle = "${currentSummary.cwd} · #${currentSummary.id.take(6)}",
-                initialValue = currentSummary.title,
-                placeholder = "Nhập tiêu đề phiên…",
-                confirmLabel = "Lưu tên",
-                onConfirm = { newTitle ->
-                    showQuickRename = false
-                    onRenameSession(currentSummary, newTitle)
-                },
-                onDismiss = { showQuickRename = false },
-            )
-        }
-        if (showQuickDelete) {
-            ConfirmActionDialog(
-                title = "Xoá lịch sử phiên này?",
-                message = "Phiên \"${currentSummary.title}\" sẽ bị dừng nếu đang chạy và xoá khỏi danh sách.",
-                confirmLabel = "Xoá phiên",
-                isDanger = true,
-                onConfirm = {
-                    showQuickDelete = false
-                    onDeleteSession(currentSummary)
-                },
-                onDismiss = { showQuickDelete = false },
-            )
-        }
     }
 
     if (showSlashStatusDialog) {
@@ -962,11 +1339,19 @@ private fun ChatTopBar(
     agentDetails: List<AgentDetail>,
     onToggleSidePanel: () -> Unit,
     onOpenModelEffortPicker: () -> Unit,
+    modelDropdown: @Composable () -> Unit = {},
     onSelectSessionPermissionMode: (String?) -> Unit,
+    sessionMenuOpen: Boolean,
     onOpenSessionMenu: () -> Unit,
+    onDismissSessionMenu: () -> Unit,
+    sessionMenuContent: @Composable ColumnScope.() -> Unit,
     onOpenSchedules: () -> Unit = {},
     onOpenSettings: () -> Unit,
     onOpenCommandPalette: () -> Unit = {},
+    screenCardOpen: Boolean = false,
+    onToggleScreenCard: () -> Unit = {},
+    runningSubagents: List<RunningSubagentEntry> = emptyList(),
+    onJumpToSubagentRow: (Int) -> Unit = {},
 ) {
     val activeVis = agentVisualFor(activeSessionAgentId)
     val chipLabel = remember(activeSessionAgentId, activeSessionModel, activeSessionEffort, agentDetails) {
@@ -977,19 +1362,44 @@ private fun ChatTopBar(
             agentDetails = agentDetails,
         )
     }
+    val shortModelChipLabel = remember(activeSessionAgentId, activeSessionModel, agentDetails) {
+        val detail = agentDetails.firstOrNull { it.id.equals(activeSessionAgentId, ignoreCase = true) }
+            ?: DaemonApi.defaultAgentDetails.firstOrNull { it.id.equals(activeSessionAgentId, ignoreCase = true) }
+        val effectiveModelId = activeSessionModel.trim().ifEmpty { detail?.defaultModel.orEmpty() }
+        val matchedOpt = detail?.modelOptions?.firstOrNull { it.id.equals(effectiveModelId, ignoreCase = true) }
+        if (effectiveModelId.isNotEmpty()) {
+            modelDisplay(activeSessionAgentId, effectiveModelId, matchedOpt?.label).name
+        } else {
+            activeVis.shortBadge
+        }
+    }
     var showFullTitleInfo by remember { mutableStateOf(false) }
 
     BoxWithConstraints(
         modifier = Modifier
             .fillMaxWidth()
             .height(58.dp)
-            .background(PanelBg),
+            .background(ObsidianBg),
     ) {
         val isCompactHeader = maxWidth < 860.dp
-        val isVeryCompactHeader = maxWidth < 700.dp
-        val itemGap = if (isCompactHeader) 6.dp else 8.dp
-        val agentChipMaxWidth = when {
-            isVeryCompactHeader -> 175.dp
+        val isNarrowHeader = maxWidth < 720.dp
+        val itemGap = if (isNarrowHeader) 4.dp else if (isCompactHeader) 6.dp else 8.dp
+        val actionSize = 44.dp
+        val connBadge = when {
+            sseConnected -> null
+            sseReconnecting -> StatusAmber to "Đang nối lại"
+            healthOk -> null
+            else -> DangerRed to "Chưa nối"
+        }
+        val modelPickerMaxWidth = when {
+            isNarrowHeader -> {
+                val rightFixed = actionSize * 5 +
+                    (if (runningSubagents.isNotEmpty()) 52.dp else 0.dp) +
+                    (if (connBadge != null) 80.dp else 0.dp)
+                val reservedForTitle = 120.dp
+                (maxWidth - 16.dp - actionSize - itemGap * 2 - rightFixed - reservedForTitle)
+                    .coerceIn(76.dp, 140.dp)
+            }
             isCompactHeader -> 215.dp
             else -> 265.dp
         }
@@ -997,7 +1407,7 @@ private fun ChatTopBar(
         Row(
             modifier = Modifier
                 .fillMaxSize()
-                .padding(horizontal = if (isCompactHeader) 10.dp else 14.dp),
+                .padding(horizontal = if (isCompactHeader) 8.dp else 12.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             HeaderSidebarToggleButton(
@@ -1006,209 +1416,221 @@ private fun ChatTopBar(
             )
             Spacer(Modifier.width(itemGap))
 
-            // Agent · Model · Effort chip (vd: "Claude · Opus 5.5 · Cao")
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .widthIn(max = agentChipMaxWidth)
-                    .surfaceCard(
-                        radius = 10.dp,
-                        bg = CardSurface,
-                        borderColor = activeVis.tint.copy(alpha = 0.45f),
-                    )
-                    .clickable(onClick = onOpenModelEffortPicker)
-                    .padding(horizontal = if (isCompactHeader) 9.dp else 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(activeVis.tint, size = 7.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = chipLabel,
-                    color = TextPrimary,
-                    fontSize = 12.5.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Spacer(Modifier.width(5.dp))
-                LineIcon(Ic.CHEVRON_DOWN, TextSecondary, size = 13.dp)
-            }
-
-            Spacer(Modifier.width(itemGap))
-
-            // Permission Mode chip ("Hỏi từng bước", "Tự sửa tệp", "Lập kế hoạch", "Tự động", "Bỏ qua hỏi")
-            ChatPermissionModeChip(
-                sessionPermissionMode = activeSessionPermissionMode,
-                defaultPermissionMode = defaultPermissionMode,
-                onSelectPermissionMode = onSelectSessionPermissionMode,
-            )
-
-            Spacer(Modifier.width(if (isCompactHeader) 8.dp else 10.dp))
-
-            // Session title & working directory + running/compacting state (truncates first on narrower widths)
+            // Tên phiên và thư mục làm việc; khi phiên đang chạy, dòng dưới báo trạng thái (luôn có chỗ hiển thị).
             Column(
                 modifier = Modifier
                     .weight(1f)
-                    .widthIn(min = 64.dp)
-                    .clip(RoundedCornerShape(8.dp))
+                    .heightIn(min = 44.dp)
+                    .clip(RoundedCornerShape(Radius.md))
                     .clickable { showFullTitleInfo = true }
-                    .padding(horizontal = 4.dp, vertical = 2.dp),
+                    .padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalArrangement = Arrangement.Center,
             ) {
                 Text(
                     text = activeSessionTitle,
                     color = TextPrimary,
-                    fontSize = 14.sp,
+                    fontSize = TextSize.title,
+                    lineHeight = 23.sp,
                     fontWeight = FontWeight.SemiBold,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
-                val stateText = when (sessionState) {
+                val statusText = when (sessionState) {
                     "compacting" -> sessionStatusDetail.ifEmpty { "Đang thu gọn ngữ cảnh…" }
-                    "running" -> sessionStatusDetail.ifEmpty { "Đang thực thi trong $activeSessionCwd…" }
-                    "stopping" -> sessionStatusDetail.ifEmpty { "Đang gửi tín hiệu dừng…" }
-                    "error" -> sessionStatusDetail.ifEmpty { "Có lỗi trong lượt chạy · $activeSessionCwd" }
-                    else -> activeSessionCwd
-                }
-                val stateColor = when (sessionState) {
-                    "compacting" -> StatusAmber
-                    "running" -> activeVis.tint
-                    "error" -> DangerRed
-                    else -> TextSecondary
+                    "running" -> sessionStatusDetail.ifEmpty { "Đang chạy…" }
+                    "stopping" -> sessionStatusDetail.ifEmpty { "Đang dừng…" }
+                    "error" -> sessionStatusDetail.ifEmpty { "Lượt chạy gặp lỗi" }
+                    else -> ""
                 }
                 Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (sessionState == "compacting") {
-                        SpinningRing(color = StatusAmber, size = 10.dp, stroke = 1.5.dp)
-                        Spacer(Modifier.width(5.dp))
+                    when (sessionState) {
+                        "compacting" -> {
+                            SpinningRing(color = StatusAmber, size = 10.dp, stroke = 1.5.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        "running" -> {
+                            // Cùng kiểu vòng quay với bảng bên để hai nơi báo cùng một trạng thái.
+                            SpinningRing(color = activeVis.tint, size = 10.dp, stroke = 1.5.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
+                        "error" -> {
+                            StatusDot(DangerRed, size = 6.dp)
+                            Spacer(Modifier.width(6.dp))
+                        }
                     }
                     Text(
-                        text = stateText,
-                        color = stateColor,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
+                        text = statusText.ifEmpty { activeSessionCwd },
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        fontFamily = if (statusText.isEmpty()) MonoFont else AppFont,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
             }
 
-            Spacer(Modifier.width(itemGap))
-
-            // Menu phiên ("Thu gọn ngay", Đổi tên, Ghim, Xoá)
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(onClick = onOpenSessionMenu),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.MORE_VERT, TextSecondary, size = 16.dp)
+            // Kết nối: chỉ báo khi mất kết nối hoặc đang nối lại
+            if (connBadge != null) {
+                Spacer(Modifier.width(itemGap))
+                Box(
+                    modifier = Modifier
+                        .height(44.dp)
+                        .clip(RoundedCornerShape(Radius.sm))
+                        .clickable(
+                            role = Role.Button,
+                            onClickLabel = "Mở cài đặt kết nối",
+                            onClick = onOpenSettings,
+                        )
+                        .padding(horizontal = 6.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Badge(text = connBadge.second, color = connBadge.first)
+                }
             }
 
-            Spacer(Modifier.width(6.dp))
-
-            // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(onClick = onOpenSchedules),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.CLOCK, ClaudeAmber, size = 16.dp)
-            }
-
-            Spacer(Modifier.width(6.dp))
-
-            Box(
-                modifier = Modifier
-                    .size(36.dp)
-                    .surfaceCard(radius = 9.dp, bg = CardSurface)
-                    .clickable(onClick = onOpenCommandPalette),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.SEARCH, TextSecondary, size = 16.dp)
-            }
-
-            Spacer(Modifier.width(itemGap))
-
-            // Connection dot & pill
-            val (connColor, connText) = when {
-                sseConnected -> StatusGreen to "Đã nối"
-                sseReconnecting -> StatusAmber to "Đang nối lại"
-                healthOk -> StatusGreen to "Sẵn sàng"
-                else -> DangerRed to "Chưa nối"
-            }
-            Row(
-                modifier = Modifier
-                    .height(36.dp)
-                    .clip(CircleShape)
-                    .background(connColor.copy(alpha = 0.14f))
-                    .border(1.dp, connColor.copy(alpha = 0.35f), CircleShape)
-                    .clickable(onClick = onOpenSettings)
-                    .padding(horizontal = if (isVeryCompactHeader) 9.dp else 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                StatusDot(connColor, size = 7.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = connText,
-                    color = connColor,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    maxLines = 1,
-                    softWrap = false,
+            // Chip "N agent phụ đang chạy" cạnh chip model (màn hẹp chỉ hiện số; chỉ hiện khi N > 0)
+            if (runningSubagents.isNotEmpty()) {
+                Spacer(Modifier.width(itemGap))
+                RunningSubagentsChip(
+                    entries = runningSubagents,
+                    onJumpToRow = onJumpToSubagentRow,
+                    compact = isNarrowHeader,
                 )
+            }
+
+            Spacer(Modifier.width(itemGap))
+
+            // Agent · Model · Effort (màn hẹp chỉ hiện tên model, bỏ mức suy nghĩ)
+            // Bộ chọn thả xuống neo vào nút này (cùng một Box)
+            Box {
+                PickerButton(
+                    label = if (isNarrowHeader) shortModelChipLabel else chipLabel,
+                    onClick = onOpenModelEffortPicker,
+                    dot = activeVis.tint,
+                    maxWidth = modelPickerMaxWidth,
+                )
+                modelDropdown()
+            }
+
+            // Chế độ quyền: màn hẹp chỉ hiện biểu tượng + contentDescription (vùng chạm ≥44dp)
+            if (isNarrowHeader) {
+                CompactPermissionModeButton(
+                    sessionPermissionMode = activeSessionPermissionMode,
+                    defaultPermissionMode = defaultPermissionMode,
+                    onSelectPermissionMode = onSelectSessionPermissionMode,
+                )
+            } else {
+                ChatPermissionModeChip(
+                    sessionPermissionMode = activeSessionPermissionMode,
+                    defaultPermissionMode = defaultPermissionMode,
+                    onSelectPermissionMode = onSelectSessionPermissionMode,
+                )
+                Spacer(Modifier.width(itemGap))
+            }
+
+            // Thẻ xem màn hình thiết bị: bật/tắt ở đây, chỉ thẻ đang mở mới nổi trên nội dung.
+            AppIconButton(
+                icon = Ic.PHONE,
+                onClick = onToggleScreenCard,
+                size = actionSize,
+                selected = screenCardOpen,
+                contentDescription = if (screenCardOpen) "Ẩn màn hình thiết bị" else "Xem màn hình thiết bị",
+            )
+            // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
+            AppIconButton(icon = Ic.CLOCK, onClick = onOpenSchedules, size = actionSize, contentDescription = "Lịch chạy")
+            AppIconButton(icon = Ic.SEARCH, onClick = onOpenCommandPalette, size = actionSize, contentDescription = "Tìm lệnh, tệp, phiên")
+            // Menu phiên (Thu gọn ngữ cảnh, Đổi tên, Ghim, Xoá) neo vào nút ⋮
+            Box {
+                AppIconButton(icon = Ic.MORE_VERT, onClick = onOpenSessionMenu, size = actionSize, contentDescription = "Tuỳ chọn phiên")
+                AppMenu(expanded = sessionMenuOpen, onDismiss = onDismissSessionMenu, content = sessionMenuContent)
             }
         }
     }
 
     if (showFullTitleInfo) {
         val effectivePermSpec = permissionModeSpecFor(activeSessionPermissionMode ?: defaultPermissionMode)
-        Dialog(onDismissRequest = { showFullTitleInfo = false }) {
-            Column(
-                modifier = Modifier
-                    .widthIn(max = 520.dp)
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 18.dp, bg = PanelBg)
-                    .padding(20.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    IconTile(Ic.CHAT, activeVis.tint, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                    Spacer(Modifier.width(12.dp))
-                    Text(
-                        text = "Thông tin phiên hiện tại",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                        modifier = Modifier.weight(1f),
-                    )
-                    Box(
-                        modifier = Modifier
-                            .size(32.dp)
-                            .clip(CircleShape)
-                            .clickable { showFullTitleInfo = false },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LineIcon(Ic.CLOSE, TextSecondary, size = 15.dp)
-                    }
-                }
-                HDivider()
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("TIÊU ĐỀ PHIÊN", color = TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-                    Text(activeSessionTitle, color = TextPrimary, fontSize = 14.sp, fontWeight = FontWeight.SemiBold)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("THƯ MỤC LÀM VIỆC", color = TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-                    Text(activeSessionCwd, color = ClaudeAmber, fontSize = 12.5.sp, fontFamily = FontFamily.Monospace)
-                }
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    Text("TÁC NHÂN & CHẾ ĐỘ QUYỀN", color = TextMuted, fontSize = 10.5.sp, fontWeight = FontWeight.Bold)
-                    Text("$chipLabel · ${effectivePermSpec.label}", color = TextSecondary, fontSize = 12.5.sp)
-                }
-            }
+        AppDialog(
+            title = "Thông tin phiên",
+            onDismiss = { showFullTitleInfo = false },
+            maxWidth = 520.dp,
+            actions = {
+                AppButton(
+                    label = "Đóng",
+                    onClick = { showFullTitleInfo = false },
+                    kind = ButtonKind.Ghost,
+                )
+            },
+        ) {
+            SessionInfoField(label = "Tiêu đề", value = activeSessionTitle)
+            Spacer(Modifier.height(12.dp))
+            SessionInfoField(label = "Thư mục làm việc", value = activeSessionCwd, mono = true)
+            Spacer(Modifier.height(12.dp))
+            SessionInfoField(label = "Agent", value = chipLabel)
+            Spacer(Modifier.height(12.dp))
+            SessionInfoField(label = "Chế độ quyền", value = effectivePermSpec.label)
         }
+    }
+}
+
+@Composable
+private fun CompactPermissionModeButton(
+    sessionPermissionMode: String?,
+    defaultPermissionMode: String,
+    onSelectPermissionMode: (String?) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    var showMenu by rememberSaveable { mutableStateOf(false) }
+    var pendingBypass by remember { mutableStateOf(false) }
+    val effectiveModeId = sessionPermissionMode?.takeIf { it.isNotBlank() } ?: defaultPermissionMode.ifBlank { "auto" }
+    val spec = permissionModeSpecFor(effectiveModeId)
+
+    AppIconButton(
+        icon = spec.icon,
+        onClick = { showMenu = true },
+        modifier = modifier,
+        tint = if (spec.isBypass) DangerRed else TextSecondary,
+        size = 44.dp,
+        iconSize = 18.dp,
+        contentDescription = "Chế độ quyền: ${spec.label}",
+    )
+
+    if (showMenu) {
+        PermissionModeMenuDialog(
+            sessionOverrideMode = sessionPermissionMode?.takeIf { it.isNotBlank() },
+            defaultMode = defaultPermissionMode.ifBlank { "auto" },
+            onSelectMode = { chosen ->
+                showMenu = false
+                if (chosen == "bypass") pendingBypass = true else onSelectPermissionMode(chosen)
+            },
+            onDismiss = { showMenu = false },
+        )
+    }
+    if (pendingBypass) {
+        BypassConfirmDialog(
+            onConfirm = { pendingBypass = false; onSelectPermissionMode("bypass") },
+            onDismiss = { pendingBypass = false },
+        )
+    }
+}
+
+@Composable
+private fun SessionInfoField(label: String, value: String, mono: Boolean = false) {
+    Column {
+        Text(
+            text = label,
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            lineHeight = 16.sp,
+        )
+        Spacer(Modifier.height(2.dp))
+        Text(
+            text = value,
+            color = TextPrimary,
+            fontSize = TextSize.body,
+            lineHeight = 20.sp,
+            fontFamily = if (mono) MonoFont else AppFont,
+        )
     }
 }
 
@@ -1218,168 +1640,68 @@ private fun AgentLoginHintBanner(
     isForNextSession: Boolean,
     onOpenAgentsPage: () -> Unit,
 ) {
-    Column(Modifier.fillMaxWidth().background(StatusAmber.copy(alpha = 0.12f))) {
+    Column(Modifier.fillMaxWidth()) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 7.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 4.dp, bottom = 4.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             StatusDot(StatusAmber, size = 7.dp)
-            Spacer(Modifier.width(8.dp))
+            Spacer(Modifier.width(10.dp))
             Text(
                 text = if (isForNextSession) {
-                    "Đã chọn ${agent.name} cho phiên tiếp theo · Chưa đăng nhập"
+                    "${agent.name} chưa đăng nhập · dùng cho phiên tiếp theo"
                 } else {
-                    "${agent.name} chưa đăng nhập tài khoản"
+                    "${agent.name} chưa đăng nhập"
                 },
                 color = TextSecondary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Medium,
+                fontSize = TextSize.body,
+                lineHeight = 18.sp,
                 modifier = Modifier.weight(1f),
             )
             Spacer(Modifier.width(8.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(StatusAmber)
-                    .clickable(onClick = onOpenAgentsPage)
-                    .padding(horizontal = 9.dp, vertical = 3.dp),
-            ) {
-                Text(
-                    text = "Đăng nhập tại mục Agent →",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            AppButton(
+                label = "Đăng nhập",
+                onClick = onOpenAgentsPage,
+                compact = true,
+            )
         }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(StatusAmber.copy(alpha = 0.25f)))
+        HDivider()
     }
 }
 
-@Composable
-private fun ReconnectBanner() {
-    Column(Modifier.fillMaxWidth().background(StatusAmber.copy(alpha = 0.14f))) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            SpinningRing(color = StatusAmber, size = 14.dp, stroke = 1.8.dp)
-            Spacer(Modifier.width(10.dp))
-            Text(
-                text = "Mất kết nối, đang nối lại",
-                color = StatusAmber,
-                fontSize = 13.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-        Box(Modifier.fillMaxWidth().height(1.dp).background(StatusAmber.copy(alpha = 0.3f)))
-    }
-}
+private val DEMO_PROMPT_ICONS = listOf(Ic.TREE, Ic.PLAY, Ic.GIT_COMMIT)
 
 @Composable
 private fun EmptyChatCockpit(
     agentName: String,
-    cwd: String,
     onQuickPrompt: (String) -> Unit,
-    onSendPromptImmediate: (String) -> Unit,
 ) {
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(horizontal = 28.dp, vertical = 28.dp),
+            .padding(horizontal = 24.dp, vertical = 24.dp),
         verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
+        EmptyState(
+            title = "Nhập yêu cầu cho $agentName",
+            hint = "Gõ ở ô bên dưới hoặc chọn một lệnh mẫu.",
+        )
         Column(
             modifier = Modifier
-                .widthIn(max = 560.dp)
-                .surfaceCard(bg = CardSurface)
-                .padding(22.dp),
+                .widthIn(max = 520.dp)
+                .fillMaxWidth(),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.TERMINAL, ClaudeAmber, boxSize = 42.dp, radius = 12.dp, iconSize = 20.dp)
-                Spacer(Modifier.width(12.dp))
-                Column {
-                    Text(
-                        text = "$agentName · Điều khiển Android trực tiếp",
-                        color = TextPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Dự án: $cwd · Debian 13 chroot",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            }
-            Spacer(Modifier.height(14.dp))
-            Text(
-                text = "Nhập yêu cầu bằng tiếng Việt ở khung bên dưới hoặc chạm vào một mẫu lệnh để $agentName thực thi trong thư mục dự án và điều khiển thiết bị.",
-                color = TextSecondary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-            )
-            Spacer(Modifier.height(16.dp))
-            Text(
-                text = "LỆNH MẪU NHANH",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.6.sp,
-            )
-            Spacer(Modifier.height(8.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                DEMO_PROMPTS.forEachIndexed { index, prompt ->
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 12.dp,
-                                bg = ElevatedSurface,
-                                borderColor = if (index == 0) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                            )
-                            .clickable { onQuickPrompt(prompt) }
-                            .padding(horizontal = 14.dp, vertical = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LineIcon(
-                            d = if (index == 0) Ic.TAP else Ic.TERMINAL,
-                            color = if (index == 0) ClaudeAmber else TextSecondary,
-                            size = 16.dp,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Text(
-                            text = prompt,
-                            color = TextPrimary,
-                            fontSize = 13.sp,
-                            fontWeight = if (index == 0) FontWeight.SemiBold else FontWeight.Medium,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .height(28.dp)
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(ClaudeAmber.copy(alpha = 0.16f))
-                                .clickable { onSendPromptImmediate(prompt) }
-                                .padding(horizontal = 10.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Chạy ngay",
-                                color = ClaudeAmber,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                    }
-                }
+            SectionHeader("Lệnh mẫu", modifier = Modifier.padding(horizontal = 10.dp))
+            DEMO_PROMPTS.forEachIndexed { index, prompt ->
+                ListRow(
+                    title = prompt,
+                    onClick = { onQuickPrompt(prompt) },
+                    icon = DEMO_PROMPT_ICONS.getOrElse(index) { Ic.TERMINAL },
+                )
             }
         }
     }
@@ -1396,9 +1718,14 @@ private fun TimelineRow(
     daemonToken: String,
     sessionCwd: String,
     isLastUserMessage: Boolean,
-    onLongPressMessage: (TimelineItem) -> Unit,
+    showAssistantHeader: Boolean,
+    onEditAndResend: (TimelineItem.UserMessage) -> Unit,
+    onResend: (TimelineItem.UserMessage) -> Unit,
+    onResendLast: (() -> Unit)? = null,
     onChangeReverted: (changeId: String) -> Unit = {},
     onOpenFileInExplorer: (filePath: String) -> Unit = {},
+    onQuestionAnswered: (questionId: String, answerSummary: String) -> Unit = { _, _ -> },
+    onPlanDecided: (planId: String, decision: String, mode: String?) -> Unit = { _, _, _ -> },
 ) {
     when (item) {
         is TimelineItem.UserMessage -> UserBubble(
@@ -1407,12 +1734,15 @@ private fun TimelineRow(
             daemonToken = daemonToken,
             sessionCwd = sessionCwd,
             isLastUserMessage = isLastUserMessage,
-            onLongPress = { onLongPressMessage(item) },
+            onEditAndResend = { onEditAndResend(item) },
+            onResend = { onResend(item) },
+            onOpenFileInExplorer = onOpenFileInExplorer,
         )
         is TimelineItem.AssistantMessage -> AssistantBubble(
             item = item,
             activeAgentId = activeAgentId,
-            onLongPress = { onLongPressMessage(item) },
+            showHeader = showAssistantHeader,
+            onOpenFile = { ref -> onOpenFileInExplorer(resolveFileRef(ref, sessionCwd)) },
         )
         is TimelineItem.ToolStep -> ToolStepRow(item)
         is TimelineItem.ApprovalNotice -> ApprovalNoticeRow(item)
@@ -1425,13 +1755,131 @@ private fun TimelineRow(
             onChangeReverted = onChangeReverted,
             onOpenFileInExplorer = onOpenFileInExplorer,
         )
-        is TimelineItem.TurnResult -> Unit // thống kê lượt nằm ở tab Thống kê
+        // Một dòng kết lượt; thống kê chi tiết nằm ở tab Thống kê.
+        is TimelineItem.TurnResult -> TurnDoneFooter(item)
         is TimelineItem.CompactedNotice -> CompactedContextDividerRow(item)
-        is TimelineItem.ErrorNotice -> ErrorNoticeRow(item)
+        is TimelineItem.ErrorNotice -> ErrorNoticeRow(item, onResendLast = onResendLast)
+        is TimelineItem.AgentQuestion -> AgentQuestionCard(
+            item = item,
+            sessionId = activeSessionId,
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            onAnswered = onQuestionAnswered,
+        )
+        is TimelineItem.PlanProposal -> PlanProposalCard(
+            item = item,
+            sessionId = activeSessionId,
+            daemonUrl = daemonUrl,
+            daemonToken = daemonToken,
+            onDecided = onPlanDecided,
+            onOpenFile = { ref -> onOpenFileInExplorer(resolveFileRef(ref, sessionCwd)) },
+        )
+        is TimelineItem.SubagentTask -> SubagentCard(
+            item = item,
+            onOpenFile = { ref -> onOpenFileInExplorer(resolveFileRef(ref, sessionCwd)) },
+        )
     }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
+/** "Xong · 2 phút 13 giây" dưới câu trả lời: báo rõ lượt đã kết thúc. */
+@Composable
+private fun TurnDoneFooter(item: TimelineItem.TurnResult) {
+    val seconds = item.durationMs / 1000L
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, top = 2.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        LineIcon(d = Ic.CHECK, color = TextMuted, size = 12.dp, stroke = 1.8.dp)
+        Spacer(Modifier.width(6.dp))
+        Text(
+            text = if (seconds > 0L) "Xong · ${formatDuration(seconds * 1000L)}" else "Xong",
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            lineHeight = 16.sp,
+            style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Hàng cuối danh sách khi agent đang chạy mà chưa có chữ hay bước công cụ mới:
+ * chấm agent, vòng quay, "Đang nghĩ…", sau 5 giây thêm thời gian đã chờ.
+ */
+@Composable
+private fun ThinkingRow(agentId: String, sinceMillis: Long) {
+    val vis = agentVisualFor(agentId)
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(sinceMillis) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+    val elapsedSec = ((now - sinceMillis) / 1000L).coerceAtLeast(0L)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 32.dp)
+            .padding(start = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        StatusDot(vis.tint, size = 6.dp)
+        Spacer(Modifier.width(8.dp))
+        SpinningRing(color = TextMuted, size = 12.dp, stroke = 1.6.dp)
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = if (elapsedSec >= 5L) "Đang nghĩ… ${formatDuration(elapsedSec * 1000L)}" else "Đang nghĩ…",
+            color = TextMuted,
+            fontSize = TextSize.body,
+            style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+        )
+    }
+}
+
+/**
+ * Nút "Xuống cuối" chỉ hiện khi người dùng thật sự rời đáy (hơn ~80dp), để không nháy theo từng
+ * token khi danh sách đang bám đáy. Đọc trạng thái cuộn trong composable nhỏ này để khỏi dựng lại
+ * cả màn. Trong lúc rời đáy mà có thêm hàng mới thì đổi nhãn thành "Có nội dung mới".
+ */
+@Composable
+private fun JumpToBottomButton(
+    listState: LazyListState,
+    rowCount: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val awayThresholdPx = with(LocalDensity.current) { 80.dp.toPx() }
+    val showJump by remember(listState) {
+        derivedStateOf {
+            val li = listState.layoutInfo
+            val last = li.visibleItemsInfo.lastOrNull()
+            last != null && (
+                last.index < li.totalItemsCount - 1 ||
+                    last.offset + last.size - li.viewportEndOffset > awayThresholdPx
+                )
+        }
+    }
+    val latestRowCount by rememberUpdatedState(rowCount)
+    var rowCountWhenLeft by remember { mutableStateOf(rowCount) }
+    LaunchedEffect(showJump) {
+        if (showJump) rowCountWhenLeft = latestRowCount
+    }
+    if (showJump) {
+        AppButton(
+            label = if (rowCount > rowCountWhenLeft) "Có nội dung mới" else "Xuống cuối",
+            onClick = onClick,
+            kind = ButtonKind.Tonal,
+            compact = true,
+            icon = Ic.ARROW_DOWN,
+            modifier = modifier,
+        )
+    }
+}
+
 @Composable
 private fun UserBubble(
     item: TimelineItem.UserMessage,
@@ -1439,302 +1887,601 @@ private fun UserBubble(
     daemonToken: String,
     sessionCwd: String,
     isLastUserMessage: Boolean,
-    onLongPress: () -> Unit,
+    onEditAndResend: () -> Unit,
+    onResend: () -> Unit,
+    onOpenFileInExplorer: (String) -> Unit,
 ) {
     val effectiveAttachments = remember(item.attachments, item.text) {
         item.attachments.ifEmpty { extractFallbackAttachmentsFromText(item.text) }
     }
 
     BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
-    val userMax = maxWidth * 0.85f
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.End,
-    ) {
+        val userMax = maxWidth * 0.85f
         Column(
-            modifier = Modifier
-                .widthIn(max = userMax)
-                .surfaceCard(
-                    radius = CardRadius,
-                    bg = ClaudeAmber.copy(alpha = 0.16f),
-                    borderColor = ClaudeAmber.copy(alpha = 0.42f),
-                )
-                .combinedClickable(
-                    onClick = {},
-                    onLongClick = onLongPress,
-                )
-                .padding(horizontal = 15.dp, vertical = 11.dp),
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.End,
         ) {
-            if (effectiveAttachments.isNotEmpty()) {
-                SentMessageAttachmentsRow(
-                    attachments = effectiveAttachments,
-                    daemonUrl = daemonUrl,
-                    daemonToken = daemonToken,
-                    sessionCwd = sessionCwd,
-                )
+            Column(
+                modifier = Modifier
+                    .widthIn(max = userMax)
+                    .surfaceCard(radius = Radius.lg, bg = ElevatedSurface)
+                    .padding(horizontal = 14.dp, vertical = 10.dp),
+            ) {
+                if (effectiveAttachments.isNotEmpty()) {
+                    SentMessageAttachmentsRow(
+                        attachments = effectiveAttachments,
+                        daemonUrl = daemonUrl,
+                        daemonToken = daemonToken,
+                        sessionCwd = sessionCwd,
+                        onOpenFileInExplorer = onOpenFileInExplorer,
+                    )
+                    if (item.text.isNotBlank()) {
+                        Spacer(Modifier.height(8.dp))
+                    }
+                }
                 if (item.text.isNotBlank()) {
-                    Spacer(Modifier.height(8.dp))
+                    // Nhấn giữ trên chữ để bôi đen và chép trực tiếp, không cần mở hộp thoại.
+                    SelectionContainer {
+                        Text(
+                            text = item.text,
+                            color = TextPrimary,
+                            fontSize = TextSize.reading,
+                            lineHeight = 24.sp,
+                        )
+                    }
                 }
             }
-            if (item.text.isNotBlank()) {
-                Text(
-                    text = item.text,
-                    color = TextPrimary,
-                    fontSize = 15.sp,
-                    lineHeight = 21.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-            }
-            if (isLastUserMessage) {
-                Spacer(Modifier.height(4.dp))
-                Row(
-                    modifier = Modifier.align(Alignment.End),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = "Nhấn giữ: Sao chép · Sửa & gửi lại",
-                        color = TextMuted,
-                        fontSize = 10.sp,
-                        modifier = Modifier.clickable(onClick = onLongPress),
-                    )
+            if (item.text.isNotBlank() || isLastUserMessage) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (item.text.isNotBlank()) {
+                        CopyMessageButton(text = item.text)
+                    }
+                    if (isLastUserMessage) {
+                        AppButton(
+                            label = "Sửa & gửi lại",
+                            onClick = onEditAndResend,
+                            kind = ButtonKind.Ghost,
+                            compact = true,
+                            icon = Ic.EDIT,
+                        )
+                        AppButton(
+                            label = "Gửi lại",
+                            onClick = onResend,
+                            kind = ButtonKind.Ghost,
+                            compact = true,
+                            icon = Ic.REFRESH,
+                        )
+                    }
                 }
             }
         }
     }
-    }
 }
 
-@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun AssistantBubble(
     item: TimelineItem.AssistantMessage,
     activeAgentId: String,
-    onLongPress: () -> Unit,
+    showHeader: Boolean,
+    onOpenFile: (String) -> Unit,
 ) {
     val vis = agentVisualFor(activeAgentId)
-    Row(
-        modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.Start,
+    // Hàng rộng tới 960dp (ChatWideMax): chữ và tiêu đề ở cột đọc căn giữa, chỉ khối mã/bảng rộng tràn ra.
+    val proseColumn = Modifier.widthIn(max = AssistantProseMax).fillMaxWidth()
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = 4.dp, top = 2.dp, bottom = 4.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .combinedClickable(
-                    onClick = {},
-                    onLongClick = onLongPress,
-                )
-                .padding(horizontal = 4.dp, vertical = 6.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(
-                    color = if (item.partial) vis.tint else StatusGreen,
-                    size = 6.dp,
-                )
-                Spacer(Modifier.width(7.dp))
+        // Tên agent chỉ ở đoạn đầu của lượt; các đoạn sau (giữa các bước công cụ) chỉ còn nút chép.
+        if (showHeader) {
+            Row(proseColumn, verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(vis.tint, size = 6.dp)
+                Spacer(Modifier.width(8.dp))
                 Text(
                     text = if (item.partial) "${vis.displayName} · đang trả lời…" else vis.displayName,
                     color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
+                    fontSize = TextSize.caption,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.weight(1f),
                 )
-                Box(
-                    modifier = Modifier
-                        .size(22.dp)
-                        .clip(RoundedCornerShape(6.dp))
-                        .clickable(onClick = onLongPress),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.MORE_VERT, TextMuted, size = 13.dp)
+                if (item.text.isNotBlank()) {
+                    CopyMessageButton(text = item.text, iconOnly = true)
                 }
             }
-            Spacer(Modifier.height(6.dp))
-            MarkdownText(
-                markdown = item.text,
-                textColor = TextPrimary,
-                fontSize = 15.sp,
-                lineHeight = 22.sp,
-                onLongPress = onLongPress,
-                modifier = Modifier.fillMaxWidth(),
+            Spacer(Modifier.height(2.dp))
+        } else if (item.text.isNotBlank() && !item.partial) {
+            Row(proseColumn, horizontalArrangement = Arrangement.End) {
+                CopyMessageButton(text = item.text, iconOnly = true)
+            }
+        }
+        if (item.partial) {
+            // Đang chảy: chữ đổi theo từng token nên tắt chọn chữ (vùng chọn sẽ nhảy); bật lại khi xong.
+            // Phần đã ổn định (trước đoạn trống cuối) giữ nguyên chuỗi nên không phải phân tích lại.
+            val (stable, tail) = remember(item.text) { splitStreamingMarkdown(item.text) }
+            DisableSelection {
+                Column(Modifier.fillMaxWidth()) {
+                    if (stable.isNotEmpty()) {
+                        MarkdownText(
+                            markdown = stable,
+                            textColor = TextPrimary,
+                            fontSize = TextSize.reading,
+                            onOpenFile = onOpenFile,
+                            modifier = Modifier.fillMaxWidth(),
+                            proseMaxWidth = AssistantProseMax,
+                        )
+                        Spacer(Modifier.height(12.dp))
+                    }
+                    MarkdownText(
+                        markdown = tail,
+                        textColor = TextPrimary,
+                        fontSize = TextSize.reading,
+                        onOpenFile = onOpenFile,
+                        modifier = Modifier.fillMaxWidth(),
+                        proseMaxWidth = AssistantProseMax,
+                    )
+                }
+            }
+        } else {
+            // Nhấn giữ trên chữ để bôi đen và chép trực tiếp ngay trong khung chat.
+            SelectionContainer {
+                MarkdownText(
+                    markdown = item.text,
+                    textColor = TextPrimary,
+                    fontSize = TextSize.reading,
+                    onOpenFile = onOpenFile,
+                    modifier = Modifier.fillMaxWidth(),
+                    proseMaxWidth = AssistantProseMax,
+                )
+            }
+        }
+    }
+}
+
+/** Dưới ngưỡng này phân tích cả tin mỗi token vẫn rẻ, không cần tách. */
+private const val STREAM_SPLIT_MIN_CHARS = 1500
+
+/**
+ * Tách câu trả lời đang chảy thành phần đã ổn định (tới đoạn trống cuối cùng nằm ngoài khối mã)
+ * và phần đuôi đang được viết. Phần đầu chỉ đổi khi xong một đoạn, nên mỗi token chỉ phải phân
+ * tích lại phần đuôi.
+ */
+private fun splitStreamingMarkdown(text: String): Pair<String, String> {
+    if (text.length < STREAM_SPLIT_MIN_CHARS) return "" to text
+    var inFence = false
+    var splitAt = -1
+    var lineStart = 0
+    var prevBlank = false
+    while (lineStart < text.length) {
+        val nl = text.indexOf('\n', lineStart)
+        val lineEnd = if (nl < 0) text.length else nl
+        val line = text.substring(lineStart, lineEnd).trim()
+        val blank = line.isEmpty()
+        // Dòng có chữ, không thụt lề (không phải phần tiếp của mục danh sách), ngay sau một dòng
+        // trống ngoài khối mã: điểm tách an toàn.
+        if (!blank && prevBlank && !inFence && !text[lineStart].isWhitespace()) splitAt = lineStart
+        if (line.startsWith("```") || line.startsWith("~~~")) inFence = !inFence
+        prevBlank = blank && !inFence
+        if (nl < 0) break
+        lineStart = nl + 1
+    }
+    if (splitAt <= 0) return "" to text
+    return text.substring(0, splitAt).trimEnd() to text.substring(splitAt)
+}
+
+/**
+ * Đường dẫn tuyệt đối cho một tham chiếu tệp trong câu trả lời: `~/` theo thư mục nhà của
+ * phiên (suy từ cwd `/home/<user>/…`), đường dẫn tương đối theo cwd của phiên.
+ */
+private fun resolveFileRef(ref: String, cwd: String): String {
+    val home = Regex("""^/home/[^/]+""").find(cwd)?.value ?: "/home/thanh"
+    val base = cwd.trimEnd('/').ifEmpty { home }
+    val joined = when {
+        ref.startsWith("/") -> ref
+        ref == "~" -> home
+        ref.startsWith("~/") -> home + ref.substring(1)
+        else -> "$base/$ref"
+    }
+    // Chuẩn hoá "." và ".." để tab Tệp nhận đúng một đường dẫn.
+    val parts = ArrayList<String>()
+    for (seg in joined.split('/')) {
+        when (seg) {
+            "", "." -> Unit
+            ".." -> if (parts.isNotEmpty()) parts.removeAt(parts.lastIndex)
+            else -> parts.add(seg)
+        }
+    }
+    return "/" + parts.joinToString("/")
+}
+
+/**
+ * Nút chép nhanh cả tin nhắn: chạm một lần là chép, đổi thành dấu tích trong giây lát.
+ * `iconOnly` dùng ở dòng đầu tin nhắn agent; dạng có chữ nằm dưới bong bóng người dùng.
+ */
+@Composable
+private fun CopyMessageButton(text: String, iconOnly: Boolean = false) {
+    val context = LocalContext.current
+    var copied by remember { mutableStateOf(false) }
+    LaunchedEffect(copied) {
+        if (copied) {
+            delay(1600L)
+            copied = false
+        }
+    }
+    val onCopy = {
+        copyTextToClipboard(context, text)
+        copied = true
+    }
+    if (iconOnly) {
+        AppIconButton(
+            icon = if (copied) Ic.CHECK else Ic.COPY,
+            onClick = onCopy,
+            tint = if (copied) StatusGreen else TextMuted,
+            size = 36.dp,
+            iconSize = 15.dp,
+            contentDescription = if (copied) "Đã chép" else "Chép tin nhắn",
+        )
+    } else {
+        AppButton(
+            label = if (copied) "Đã chép" else "Chép",
+            onClick = onCopy,
+            kind = ButtonKind.Ghost,
+            compact = true,
+            icon = if (copied) Ic.CHECK else Ic.COPY,
+        )
+    }
+}
+
+// ───────────────────────────── Bước công cụ: dạng một dòng, gộp nhóm ─────────────────────────────
+
+/** Một hàng của LazyColumn: mục thường, hoặc một nhóm các bước công cụ liền nhau. */
+sealed class TimelineDisplayRow {
+    abstract val key: String
+
+    data class Single(val item: TimelineItem) : TimelineDisplayRow() {
+        override val key: String get() = item.id
+    }
+
+    data class ToolGroup(val steps: List<TimelineItem.ToolStep>) : TimelineDisplayRow() {
+        // Khoá theo bước đầu tiên để trạng thái mở/đóng giữ nguyên khi nhóm dài thêm.
+        override val key: String get() = "toolgroup-" + steps.first().id
+    }
+}
+
+/** Gộp các bước công cụ đứng liền nhau thành một nhóm; TurnResult là dòng "Xong · …" kết lượt. */
+fun buildTimelineDisplayRows(timeline: List<TimelineItem>): List<TimelineDisplayRow> {
+    val rows = ArrayList<TimelineDisplayRow>(timeline.size)
+    var run: ArrayList<TimelineItem.ToolStep>? = null
+    for (item in timeline) {
+        when (item) {
+            is TimelineItem.ToolStep -> {
+                val current = run ?: ArrayList<TimelineItem.ToolStep>().also { run = it }
+                current.add(item)
+            }
+            else -> {
+                run?.let { rows.add(TimelineDisplayRow.ToolGroup(it)) }
+                run = null
+                rows.add(TimelineDisplayRow.Single(item))
+            }
+        }
+    }
+    run?.let { rows.add(TimelineDisplayRow.ToolGroup(it)) }
+    return rows
+}
+
+/** Số bước tối đa hiện ra khi nhóm đang thu gọn mà vẫn còn bước đang chạy. */
+private const val TOOL_GROUP_COLLAPSE_FROM = 4
+
+@Composable
+private fun ToolStepGroup(steps: List<TimelineItem.ToolStep>) {
+    // Nhóm ngắn: hiện thẳng từng dòng, không cần tiêu đề.
+    if (steps.size < TOOL_GROUP_COLLAPSE_FROM) {
+        Column(Modifier.fillMaxWidth()) {
+            steps.forEach { step -> key(step.id) { ToolStepRow(step) } }
+        }
+        return
+    }
+
+    var expanded by rememberSaveable(steps.first().id) { mutableStateOf(false) }
+    val running = steps.lastOrNull { !it.isDone }
+    val errorCount = steps.count { it.isDone && !it.ok }
+
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 36.dp)
+                .clip(RoundedCornerShape(Radius.md))
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LineIcon(
+                d = if (expanded) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
+                color = TextMuted,
+                size = 14.dp,
             )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "${steps.size} thao tác",
+                color = TextSecondary,
+                fontSize = TextSize.body,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = toolGroupBreakdown(steps),
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (errorCount > 0) {
+                Spacer(Modifier.width(8.dp))
+                Badge(text = "$errorCount lỗi", color = DangerRed)
+            }
+            if (running != null) {
+                Spacer(Modifier.width(8.dp))
+                SpinningRing(color = ClaudeAmber, size = 12.dp, stroke = 1.6.dp)
+            }
+        }
+
+        if (expanded) {
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp)) {
+                steps.forEach { step -> key(step.id) { ToolStepRow(step) } }
+            }
+        } else if (running != null) {
+            // Đang thu gọn: chỉ để lại dòng của bước đang chạy.
+            Column(Modifier.fillMaxWidth().padding(start = 14.dp)) {
+                key(running.id) { ToolStepRow(running) }
+            }
+        }
+    }
+}
+
+/** Hai loại thao tác nhiều nhất trong nhóm, ví dụ "Lệnh bash ×3 · Chạm ×2". */
+private fun toolGroupBreakdown(steps: List<TimelineItem.ToolStep>): String {
+    val counts = LinkedHashMap<String, Int>()
+    for (step in steps) {
+        val badge = toolVisualFor(step.tool).badge.lowercase(Locale.ROOT).replaceFirstChar { it.titlecase(Locale.ROOT) }
+        counts[badge] = (counts[badge] ?: 0) + 1
+    }
+    return counts.entries
+        .sortedByDescending { it.value }
+        .take(2)
+        .joinToString(" · ") { (badge, n) -> if (n > 1) "$badge ×$n" else badge }
+}
+
+/** Các công cụ mà phần sau dấu hai chấm của mô tả là một lệnh shell. */
+private val SHELL_TOOLS = setOf("Bash", "root_shell")
+
+/** Mô tả một bước công cụ; với lệnh shell thì phần lệnh dùng phông đơn cách. */
+private fun toolStepLabel(item: TimelineItem.ToolStep): AnnotatedString {
+    val short = item.tool.removePrefix("mcp__android__")
+    // Ưu tiên mô tả mà agent ghi kèm lệnh (trường "description"), dễ đọc hơn câu lệnh thô.
+    val input = try {
+        org.json.JSONObject(item.inputFormatted)
+    } catch (_: Exception) {
+        null
+    }
+    val description = input?.optString("description").orEmpty().trim()
+    if (description.isNotEmpty()) return AnnotatedString(description)
+    // Lệnh root không có mô tả: hiện nguyên lệnh (chữ đơn cách), dài thì xuống dòng.
+    val command = input?.optString("command").orEmpty().trim()
+    if (short in SHELL_TOOLS && command.isNotEmpty()) {
+        return buildAnnotatedString {
+            append(if (short == "root_shell") "Lệnh root: " else "Lệnh: ")
+            withStyle(SpanStyle(fontFamily = MonoFont)) { append(command) }
+        }
+    }
+    val summary = item.summary.ifEmpty { short }
+    val split = summary.indexOf(": ")
+    if (short !in SHELL_TOOLS || split < 0) return AnnotatedString(summary)
+    return buildAnnotatedString {
+        append(summary.substring(0, split + 2))
+        withStyle(SpanStyle(fontFamily = MonoFont)) {
+            append(summary.substring(split + 2))
         }
     }
 }
 
 @Composable
-private fun ToolStepRow(item: TimelineItem.ToolStep) {
+internal fun ToolStepRow(item: TimelineItem.ToolStep) {
     var expanded by rememberSaveable(item.id) { mutableStateOf(false) }
     val vis = remember(item.tool) { toolVisualFor(item.tool) }
-    val statusColor = when {
-        !item.isDone -> ClaudeAmber
-        item.ok -> StatusGreen
-        else -> DangerRed
+    val label = remember(item.tool, item.summary, item.inputFormatted) { toolStepLabel(item) }
+    // Bước lỗi: dòng đầu của thông báo lỗi hiện ngay dưới mô tả, không cần mở ra.
+    val errorFirstLine = remember(item.isDone, item.ok, item.resultText) {
+        if (item.isDone && !item.ok) {
+            parseToolResultForDisplay(item.resultText).body.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() }
+                .orEmpty()
+        } else {
+            ""
+        }
     }
 
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(
-                radius = CardRadius,
-                bg = CardSurface,
-                borderColor = if (!item.isDone) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-            )
-            .clickable { expanded = !expanded }
-            .padding(horizontal = 13.dp, vertical = 10.dp),
-    ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            IconTile(
-                d = vis.icon,
-                color = vis.tint,
-                boxSize = 32.dp,
-                radius = 9.dp,
-                iconSize = 16.dp,
-            )
-            Spacer(Modifier.width(11.dp))
+    Column(Modifier.fillMaxWidth()) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 36.dp)
+                .clip(RoundedCornerShape(Radius.md))
+                .clickable { expanded = !expanded }
+                .padding(horizontal = 6.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.Top,
+        ) {
+            Box(Modifier.padding(top = 2.dp)) {
+                LineIcon(d = vis.icon, color = TextMuted, size = 14.dp, stroke = 1.6.dp)
+            }
+            Spacer(Modifier.width(8.dp))
+            // Hiện đầy đủ, dài thì xuống dòng. Lệnh thô (không có mô tả) giới hạn vài dòng;
+            // bản đầy đủ nằm trong phần mở rộng.
             Column(Modifier.weight(1f)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(vis.tint.copy(alpha = 0.14f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = vis.badge,
-                            color = vis.tint,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.4.sp,
-                        )
-                    }
-                    Spacer(Modifier.width(7.dp))
+                Text(
+                    text = label,
+                    color = TextSecondary,
+                    fontSize = TextSize.body,
+                    lineHeight = 19.sp,
+                    maxLines = if (label.spanStyles.isEmpty()) Int.MAX_VALUE else 6,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                if (errorFirstLine.isNotEmpty()) {
                     Text(
-                        text = item.tool.removePrefix("mcp__android__"),
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
+                        text = errorFirstLine,
+                        color = TextSecondary,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
                 }
-                Spacer(Modifier.height(3.dp))
-                Text(
-                    text = item.summary,
-                    color = TextPrimary,
-                    fontSize = 14.sp,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = if (expanded) 4 else 1,
-                    overflow = TextOverflow.Ellipsis,
+            }
+            if (item.isDone && item.hasImage) {
+                Spacer(Modifier.width(8.dp))
+                Badge(text = "Ảnh")
+            }
+            Spacer(Modifier.width(8.dp))
+            // Dấu mở/đóng cho thấy dòng này chạm được để xem tham số và kết quả.
+            Box(Modifier.padding(top = 3.dp)) {
+                LineIcon(
+                    d = if (expanded) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
+                    color = TextMuted,
+                    size = 12.dp,
+                    stroke = 1.8.dp,
                 )
             }
-            Spacer(Modifier.width(10.dp))
-
-            if (!item.isDone) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    SpinningRing(color = ClaudeAmber, size = 15.dp, stroke = 2.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "Đang chạy",
-                        color = ClaudeAmber,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-            } else {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    if (item.hasImage) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(StatusGreen.copy(alpha = 0.14f))
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = "Ảnh",
-                                color = StatusGreen,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                        Spacer(Modifier.width(6.dp))
-                    }
-                    Box(
-                        modifier = Modifier
-                            .clip(CircleShape)
-                            .background(statusColor.copy(alpha = 0.14f))
-                            .padding(horizontal = 8.dp, vertical = 3.dp),
-                    ) {
-                        Text(
-                            text = if (item.ok) "Xong" else "Lỗi",
-                            color = statusColor,
-                            fontSize = 11.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        )
+            Spacer(Modifier.width(8.dp))
+            when {
+                !item.isDone -> {
+                    ToolStepElapsed(item)
+                    Box(Modifier.padding(top = 3.dp)) {
+                        SpinningRing(color = ClaudeAmber, size = 12.dp, stroke = 1.6.dp)
                     }
                 }
+                item.ok -> Box(Modifier.padding(top = 3.dp)) {
+                    LineIcon(d = Ic.CHECK, color = StatusGreen, size = 13.dp, stroke = 2.dp)
+                }
+                else -> Badge(text = "Lỗi", color = DangerRed)
             }
-            Spacer(Modifier.width(6.dp))
-            LineIcon(
-                d = if (expanded) Ic.CHEVRON_DOWN else Ic.CHEVRON_RIGHT,
-                color = TextMuted,
-                size = 15.dp,
-            )
         }
 
         if (expanded) {
-            Column(Modifier.fillMaxWidth().padding(top = 10.dp)) {
-                HDivider()
-                Spacer(Modifier.height(8.dp))
-                Text(
-                    text = "THAM SỐ ĐẦU VÀO",
-                    color = TextMuted,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    letterSpacing = 0.5.sp,
-                )
+            // Chi tiết thụt vào thẳng hàng với phần mô tả, không bọc thêm thẻ.
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 28.dp, end = 6.dp, top = 2.dp, bottom = 8.dp),
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "Tham số",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = item.tool.removePrefix("mcp__android__"),
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f),
+                    )
+                    CopyMessageButton(text = item.inputFormatted.ifEmpty { "{}" })
+                }
                 Spacer(Modifier.height(4.dp))
                 Box(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
+                        .surfaceCard(radius = Radius.md, bg = CodeSurface)
                         .padding(10.dp),
                 ) {
-                    Text(
-                        text = item.inputFormatted.ifEmpty { "{}" },
-                        color = TextSecondary,
-                        fontSize = 12.sp,
-                        lineHeight = 17.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
+                    SelectionContainer {
+                        Text(
+                            text = item.inputFormatted.ifEmpty { "{}" },
+                            color = TextSecondary,
+                            fontSize = TextSize.caption,
+                            lineHeight = 17.sp,
+                            fontFamily = MonoFont,
+                        )
+                    }
                 }
 
                 if (item.isDone && item.resultText.isNotEmpty()) {
+                    val result = remember(item.resultText) { parseToolResultForDisplay(item.resultText) }
+                    var showAll by rememberSaveable(item.id) { mutableStateOf(false) }
                     Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = if (item.ok) "KẾT QUẢ TRẢ VỀ" else "CHI TIẾT LỖI",
-                        color = if (item.ok) TextMuted else DangerRed,
-                        fontSize = 10.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        letterSpacing = 0.5.sp,
-                    )
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                        Text(
+                            text = if (item.ok) "Kết quả" else "Lỗi",
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        if (result.exitCode != null) {
+                            Spacer(Modifier.width(8.dp))
+                            Badge(
+                                text = "exit ${result.exitCode}",
+                                color = if (result.exitCode == 0) StatusGreen else DangerRed,
+                                mono = true,
+                            )
+                        }
+                        Spacer(Modifier.weight(1f))
+                        if (result.body.isNotEmpty()) {
+                            CopyMessageButton(text = result.body)
+                        }
+                    }
                     Spacer(Modifier.height(4.dp))
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()
                             .surfaceCard(
-                                radius = 10.dp,
+                                radius = Radius.md,
                                 bg = CodeSurface,
                                 borderColor = if (item.ok) Hairline else DangerRed.copy(alpha = 0.4f),
                             )
                             .padding(10.dp),
                     ) {
-                        Text(
-                            text = item.resultText,
-                            color = if (item.ok) TextSecondary else DangerRed,
-                            fontSize = 12.sp,
-                            lineHeight = 17.sp,
-                            fontFamily = FontFamily.Monospace,
-                        )
+                        SelectionContainer {
+                            Text(
+                                text = result.body.ifEmpty { result.emptyNote },
+                                color = if (result.body.isEmpty()) TextMuted else TextSecondary,
+                                fontSize = TextSize.caption,
+                                lineHeight = 17.sp,
+                                fontFamily = if (result.body.isEmpty()) AppFont else MonoFont,
+                                maxLines = if (showAll) Int.MAX_VALUE else TOOL_RESULT_PREVIEW_LINES,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    if (result.truncated || result.lineCount > TOOL_RESULT_PREVIEW_LINES) {
+                        Spacer(Modifier.height(2.dp))
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            if (result.lineCount > TOOL_RESULT_PREVIEW_LINES) {
+                                AppButton(
+                                    label = if (showAll) "Thu gọn" else "Hiện tất cả ${result.lineCount} dòng",
+                                    onClick = { showAll = !showAll },
+                                    kind = ButtonKind.Ghost,
+                                    compact = true,
+                                )
+                                Spacer(Modifier.width(8.dp))
+                            }
+                            if (result.truncated) {
+                                Text(
+                                    text = "Daemon chỉ gửi ${item.resultText.length} ký tự đầu của kết quả",
+                                    color = TextMuted,
+                                    fontSize = TextSize.caption,
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1742,91 +2489,157 @@ private fun ToolStepRow(item: TimelineItem.ToolStep) {
     }
 }
 
+/** Bước đang chạy quá 3 giây: hiện số giây đã chạy để lệnh dài không trông như bị treo. */
+@Composable
+private fun ToolStepElapsed(item: TimelineItem.ToolStep) {
+    val startedAt = remember(item.id) {
+        val fromTs = parseIsoMillis(item.ts)
+        val now = System.currentTimeMillis()
+        // Giờ của daemon lệch hoặc không đọc được: tính từ lúc dòng này hiện ra.
+        if (fromTs == null || fromTs > now || now - fromTs > 6L * 3600_000L) now else fromTs
+    }
+    var now by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(item.id) {
+        while (true) {
+            now = System.currentTimeMillis()
+            delay(1000L)
+        }
+    }
+    val sec = ((now - startedAt) / 1000L).coerceAtLeast(0L)
+    if (sec >= 3L) {
+        Text(
+            text = formatDuration(sec * 1000L),
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            lineHeight = 16.sp,
+            style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
+            maxLines = 1,
+            modifier = Modifier.padding(top = 1.dp),
+        )
+        Spacer(Modifier.width(6.dp))
+    }
+}
+
+/** Số dòng kết quả hiện ra trước khi phải bấm "Hiện tất cả". */
+private const val TOOL_RESULT_PREVIEW_LINES = 14
+
+/** Ngưỡng cắt hiện tại của daemon (adapters: text.slice(0, N)); dài đúng bằng ngưỡng nghĩa là đã bị cắt. */
+private val DAEMON_RESULT_LIMITS = setOf(500, 8000)
+
+data class ToolResultDisplay(
+    val body: String,
+    val exitCode: Int?,
+    val truncated: Boolean,
+    val emptyNote: String,
+) {
+    val lineCount: Int = if (body.isEmpty()) 0 else body.count { it == '\n' } + 1
+}
+
+/**
+ * root_shell trả về "Đã chạy lệnh root (<lệnh>) [exit=N]:\n<đầu ra>": phần lệnh đã có ở mục tham số,
+ * nên chỉ giữ mã thoát và đầu ra. Các công cụ khác giữ nguyên văn bản.
+ */
+fun parseToolResultForDisplay(raw: String): ToolResultDisplay {
+    val truncated = raw.length in DAEMON_RESULT_LIMITS
+    val prefix = "Đã chạy lệnh root ("
+    if (!raw.startsWith(prefix)) {
+        return ToolResultDisplay(raw.trim('\n'), null, truncated, "(không có đầu ra)")
+    }
+    val marker = ") [exit="
+    val at = raw.lastIndexOf(marker)
+    if (at < 0) {
+        // Lệnh dài hơn ngưỡng cắt: daemon chỉ gửi lại chính câu lệnh, không còn đầu ra.
+        return ToolResultDisplay(
+            body = "",
+            exitCode = null,
+            truncated = truncated,
+            emptyNote = "Lệnh quá dài nên phần kết quả daemon gửi về chỉ còn lại chính câu lệnh, không có đầu ra.",
+        )
+    }
+    val afterMarker = raw.substring(at + marker.length)
+    val close = afterMarker.indexOf(']')
+    val exitCode = if (close > 0) afterMarker.substring(0, close).trim().toIntOrNull() else null
+    val body = if (close >= 0) afterMarker.substring(close + 1).removePrefix(":").trim('\n') else ""
+    return ToolResultDisplay(body, exitCode, truncated, "(lệnh không in ra gì)")
+}
+
 @Composable
 private fun ApprovalNoticeRow(item: TimelineItem.ApprovalNotice) {
     val allowed = item.decision == "allow"
-    val tint = if (allowed) StatusGreen else DangerRed
-    val byLabel = if (item.by == "policy") "chính sách tự động" else "người dùng"
+    val byPolicy = item.by == "policy"
+    val label = when {
+        allowed && byPolicy -> "Tự động cho phép"
+        allowed -> "Đã cho phép"
+        byPolicy -> "Tự động từ chối"
+        else -> "Đã từ chối"
+    }
     Row(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(tint.copy(alpha = 0.12f))
-            .border(1.dp, tint.copy(alpha = 0.32f), RoundedCornerShape(10.dp))
-            .padding(horizontal = 12.dp, vertical = 7.dp),
+            .fillMaxWidth()
+            .heightIn(min = 32.dp)
+            .padding(horizontal = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LineIcon(
             d = if (allowed) Ic.CHECK else Ic.CLOSE,
-            color = tint,
+            color = if (allowed) StatusGreen else DangerRed,
             size = 14.dp,
-            stroke = 2.2.dp,
+            stroke = 2.dp,
         )
         Spacer(Modifier.width(8.dp))
         Text(
-            text = if (allowed) "Đã cho phép ($byLabel)" else "Đã từ chối ($byLabel)",
-            color = tint,
-            fontSize = 12.sp,
-            fontWeight = FontWeight.SemiBold,
+            text = label,
+            color = TextSecondary,
+            fontSize = TextSize.body,
+            maxLines = 1,
         )
         if (item.summary.isNotEmpty()) {
-            Spacer(Modifier.width(6.dp))
             Text(
-                text = "· ${item.summary}",
-                color = TextSecondary,
-                fontSize = 12.sp,
+                text = " · ${item.summary}",
+                color = TextMuted,
+                fontSize = TextSize.body,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
             )
         }
     }
 }
 
 @Composable
-private fun TurnResultRow(item: TimelineItem.TurnResult) {
-    val sec = String.format(Locale.US, "%.1fs", item.durationMs / 1000.0)
-    val cost = item.costUsd?.let { String.format(Locale.US, "$%.4f", it) } ?: "—"
-    Row(
-        modifier = Modifier
-            .clip(RoundedCornerShape(9.dp))
-            .background(PanelBg)
-            .border(1.dp, Hairline, RoundedCornerShape(9.dp))
-            .padding(horizontal = 11.dp, vertical = 5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        StatusDot(StatusGreen, size = 6.dp)
-        Spacer(Modifier.width(7.dp))
-        Text(
-            text = "Hoàn tất lượt · $sec · ${item.numTurns} bước · ${item.inputTokens}→${item.outputTokens} tok · $cost" +
-                (if (item.contextWindow > 0) " · ngữ cảnh ${compactTokens(item.contextTokens)}/${compactTokens(item.contextWindow)} (${(item.contextTokens * 100 / item.contextWindow)}%)" else ""),
-            color = TextMuted,
-            fontSize = 11.sp,
-            fontFamily = FontFamily.Monospace,
-            style = TextStyle(fontFeatureSettings = "tnum"),
-        )
-    }
-}
-
-@Composable
-private fun ErrorNoticeRow(item: TimelineItem.ErrorNotice) {
+private fun ErrorNoticeRow(item: TimelineItem.ErrorNotice, onResendLast: (() -> Unit)? = null) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .surfaceCard(
-                radius = CardRadius,
-                bg = DangerRed.copy(alpha = 0.12f),
+                radius = Radius.md,
+                bg = CardSurface,
                 borderColor = DangerRed.copy(alpha = 0.45f),
             )
-            .padding(horizontal = 14.dp, vertical = 11.dp),
+            .padding(start = 14.dp, end = 8.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         LineIcon(Ic.SHIELD_ALERT, DangerRed, size = 18.dp)
         Spacer(Modifier.width(10.dp))
-        Text(
-            text = item.message,
-            color = TextPrimary,
-            fontSize = 13.sp,
-            lineHeight = 19.sp,
-        )
+        // Lỗi hay chứa đường dẫn hoặc lệnh: cho bôi đen để chép.
+        SelectionContainer(Modifier.weight(1f).padding(vertical = 4.dp)) {
+            Text(
+                text = item.message,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+            )
+        }
+        if (onResendLast != null) {
+            Spacer(Modifier.width(8.dp))
+            AppButton(
+                label = "Gửi lại",
+                onClick = onResendLast,
+                kind = ButtonKind.Ghost,
+                compact = true,
+                icon = Ic.REFRESH,
+            )
+        }
     }
 }
 
@@ -1843,80 +2656,59 @@ private fun LiveScreenThumbnailCard(
     onEnlarge: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (minimized) {
-        Row(
-            modifier = modifier
-                .height(34.dp)
-                .surfaceCard(radius = 11.dp, bg = PanelBg.copy(alpha = 0.94f))
-                .clickable(onClick = onToggleMinimize)
-                .padding(horizontal = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.PHONE, ClaudeAmber, size = 14.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Màn hình live",
-                color = TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.SemiBold,
-            )
-        }
-        return
-    }
+    // Thu nhỏ: không nổi gì trên nội dung; mở lại bằng nút điện thoại ở thanh trên.
+    if (minimized) return
 
     val landscapeShot = bitmap != null && bitmap.width > bitmap.height
+    val panelShape = RoundedCornerShape(Radius.lg)
     Column(
         modifier = modifier
-            .width(if (landscapeShot) 260.dp else 124.dp)
-            .surfaceCard(
-                radius = CardRadius,
-                bg = PanelBg.copy(alpha = 0.96f),
-                borderColor = Hairline,
-            )
-            .padding(7.dp),
+            .width(if (landscapeShot) 260.dp else 132.dp)
+            .clip(panelShape)
+            .background(PanelBg)
+            .border(1.dp, Hairline, panelShape)
+            .padding(start = 8.dp, end = 8.dp, top = 4.dp, bottom = 8.dp),
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(if (loading) ClaudeAmber else StatusGreen, size = 6.dp)
-            Spacer(Modifier.width(5.dp))
             Text(
                 text = "Màn hình",
                 color = TextSecondary,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                modifier = Modifier.weight(1f),
+                fontSize = TextSize.caption,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier
+                    .weight(1f)
+                    .padding(start = 2.dp),
             )
-            Box(
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .clickable(onClick = onRefresh),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.REFRESH, TextMuted, size = 12.dp)
-            }
-            Box(
-                modifier = Modifier
-                    .size(20.dp)
-                    .clip(RoundedCornerShape(5.dp))
-                    .clickable(onClick = onToggleMinimize),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.CHEVRON_RIGHT, TextMuted, size = 12.dp)
-            }
+            AppIconButton(
+                icon = Ic.REFRESH,
+                onClick = onRefresh,
+                tint = TextMuted,
+                size = 36.dp,
+                iconSize = 14.dp,
+                contentDescription = "Chụp lại màn hình",
+            )
+            AppIconButton(
+                icon = Ic.CLOSE,
+                onClick = onToggleMinimize,
+                tint = TextMuted,
+                size = 36.dp,
+                iconSize = 14.dp,
+                contentDescription = "Ẩn màn hình thiết bị",
+            )
         }
 
-        Spacer(Modifier.height(5.dp))
+        Spacer(Modifier.height(2.dp))
 
         Box(
             modifier = Modifier
                 .fillMaxWidth()
                 .height(if (landscapeShot) 152.dp else 168.dp)
-                .clip(RoundedCornerShape(9.dp))
-                .background(CodeSurface)
-                .border(1.dp, Hairline, RoundedCornerShape(9.dp))
+                .surfaceCard(radius = Radius.md, bg = CodeSurface)
                 .clickable(onClick = onEnlarge),
             contentAlignment = Alignment.Center,
         ) {
@@ -1941,7 +2733,7 @@ private fun LiveScreenThumbnailCard(
                     Text(
                         text = if (loading) "Đang tải…" else "Chạm để chụp",
                         color = TextMuted,
-                        fontSize = 10.sp,
+                        fontSize = TextSize.caption,
                     )
                 }
             }
@@ -1951,7 +2743,7 @@ private fun LiveScreenThumbnailCard(
                     .align(Alignment.BottomEnd)
                     .padding(5.dp)
                     .size(22.dp)
-                    .clip(RoundedCornerShape(6.dp))
+                    .clip(RoundedCornerShape(Radius.sm))
                     .background(Color.Black.copy(alpha = 0.65f)),
                 contentAlignment = Alignment.Center,
             ) {
@@ -1964,55 +2756,45 @@ private fun LiveScreenThumbnailCard(
             Text(
                 text = updatedLabel,
                 color = TextMuted,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
-                style = TextStyle(fontFeatureSettings = "tnum"),
+                fontSize = TextSize.caption,
+                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                 modifier = Modifier.align(Alignment.CenterHorizontally),
             )
         }
     }
 }
 
+/** Nút dừng nổi trên nội dung nên cần nền đặc; nút `Danger` thường có nền trong suốt. */
 @Composable
 private fun FloatingStopButton(
     stopping: Boolean,
-    detail: String,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    val bg = DangerRed
+    val fg = onColorFor(bg)
     Row(
         modifier = modifier
-            .height(54.dp)
-            .clip(RoundedCornerShape(16.dp))
-            .background(DangerRed)
-            .border(1.5.dp, Color.White.copy(alpha = 0.28f), RoundedCornerShape(16.dp))
+            .height(44.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(bg)
             .clickable(enabled = !stopping, onClick = onClick)
-            .padding(horizontal = 20.dp),
+            .padding(horizontal = 16.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (stopping) {
-            SpinningRing(color = Color.White, size = 18.dp, stroke = 2.2.dp)
+            SpinningRing(color = fg, size = 14.dp, stroke = 1.8.dp)
         } else {
-            LineIcon(Ic.STOP, Color.White, size = 18.dp, fill = true)
+            LineIcon(Ic.STOP, fg, size = 14.dp, fill = true)
         }
-        Spacer(Modifier.width(10.dp))
-        Column {
-            Text(
-                text = if (stopping) "ĐANG DỪNG…" else "DỪNG NGAY",
-                color = Color.White,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.4.sp,
-            )
-            if (detail.isNotEmpty()) {
-                Text(
-                    text = detail,
-                    color = Color.White.copy(alpha = 0.85f),
-                    fontSize = 10.sp,
-                    maxLines = 1,
-                )
-            }
-        }
+        Spacer(Modifier.width(8.dp))
+        Text(
+            text = if (stopping) "Đang dừng…" else "Dừng",
+            color = fg,
+            fontSize = TextSize.body,
+            fontWeight = FontWeight.SemiBold,
+            maxLines = 1,
+        )
     }
 }
 
@@ -2023,6 +2805,11 @@ private fun MessageComposerBar(
     onTextChange: (String) -> Unit,
     sessionState: String,
     activeAgentId: String,
+    popupKeyState: ComposerPopupKeyState? = null,
+    /** Esc khi agent đang chạy (bàn phím rời). */
+    onStop: (() -> Unit)? = null,
+    /** ↑ trên ô nhập trống: sửa và gửi lại tin cuối (bàn phím rời). */
+    onEditLast: (() -> Unit)? = null,
     hasAttachments: Boolean = false,
     uploadingAttachments: Boolean = false,
     attachmentMenuExpanded: Boolean = false,
@@ -2035,82 +2822,47 @@ private fun MessageComposerBar(
     onInsertSlashSymbol: () -> Unit = {},
     onSend: () -> Unit,
     onEnqueue: () -> Unit = onSend,
+    contextUsage: SessionContextUsage? = null,
+    autoCompactThresholdPercent: Int? = null,
+    contextPopoverExpanded: Boolean = false,
+    onOpenContextPopover: () -> Unit = {},
+    onDismissContextPopover: () -> Unit = {},
+    onCompactNow: () -> Unit = {},
+    canCompact: Boolean = false,
+    onOpenAutoCompactSettings: (() -> Unit)? = null,
 ) {
     val canSend = (text.trim().isNotEmpty() || hasAttachments) && !uploadingAttachments
     val agentVis = agentVisualFor(activeAgentId)
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .background(PanelBg)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        // Nút kẹp giấy (Paperclip) mở menu chọn ảnh / tệp / camera
-        Box(
+    val configuration = LocalConfiguration.current
+    val hasHardwareKeyboard = configuration.keyboard == Configuration.KEYBOARD_QWERTY &&
+        configuration.hardKeyboardHidden == Configuration.HARDKEYBOARDHIDDEN_NO
+    // Cùng bề rộng và cùng mép chữ với cột đọc của danh sách chat.
+    CenteredColumnBox(maxWidth = ChatColumnMax + ComposerOuterPadding * 2) {
+        Column(
             modifier = Modifier
-                .size(42.dp)
-                .surfaceCard(
-                    radius = 12.dp,
-                    bg = if (attachmentMenuExpanded || hasAttachments) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                    borderColor = if (attachmentMenuExpanded || hasAttachments) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                )
-                .clickable(onClick = onToggleAttachmentMenu),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(
-                d = Ic.PAPERCLIP,
-                color = if (attachmentMenuExpanded || hasAttachments) ClaudeAmber else TextSecondary,
-                size = 18.dp,
-                stroke = 1.9.dp,
-            )
-        }
-
-        Spacer(Modifier.width(6.dp))
-
-        // Phím tắt Camera trực tiếp theo SPEC_V4 Mục 2
-        Box(
-            modifier = Modifier
-                .size(42.dp)
-                .surfaceCard(radius = 12.dp, bg = CardSurface)
-                .clickable(onClick = onCameraShortcut),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(
-                d = Ic.CAMERA,
-                color = TextSecondary,
-                size = 17.dp,
-                stroke = 1.85.dp,
-            )
-        }
-
-        Spacer(Modifier.width(8.dp))
-
-        // Ô nhập văn bản kèm nút gợi ý nhanh @ và /
-        Row(
-            modifier = Modifier
-                .weight(1f)
-                .heightIn(min = 46.dp, max = 124.dp)
-                .surfaceCard(
-                    radius = CardRadius,
-                    bg = CardSurface,
-                    borderColor = if (text.isNotEmpty() || hasAttachments) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                )
-                .padding(start = 13.dp, end = 8.dp, top = 10.dp, bottom = 10.dp),
-            verticalAlignment = Alignment.CenterVertically,
+                .fillMaxWidth()
+                .padding(horizontal = ComposerOuterPadding, vertical = 10.dp)
+                .surfaceCard(radius = Radius.lg, bg = CodeSurface),
         ) {
             Box(
-                modifier = Modifier.weight(1f),
-                contentAlignment = Alignment.CenterStart,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(start = 14.dp, end = 14.dp, top = 12.dp, bottom = 4.dp)
+                    // Prompt dài vẫn đọc lại được trước khi gửi; quá mức này thì cuộn bên trong.
+                    .heightIn(min = 24.dp, max = 240.dp),
+                contentAlignment = Alignment.TopStart,
             ) {
                 if (text.isEmpty()) {
+                    val placeholder = when {
+                        queueModeEnabled -> "Thêm vào hàng đợi cho ${agentVis.displayName}…"
+                        sessionState == "running" -> "Nhắn tiếp, hoặc giữ nút gửi để xếp hàng…"
+                        else -> "Nhập yêu cầu cho ${agentVis.displayName}…"
+                    }
                     Text(
-                        text = when {
-                            queueModeEnabled -> "Nhập yêu cầu để thêm vào hàng đợi cho ${agentVis.displayName}…"
-                            sessionState == "running" -> "Nhập tin nhắn tiếp theo (nhấn giữ nút Gửi để xếp hàng)…"
-                            else -> "Nhập yêu cầu cho ${agentVis.displayName} (gõ @ chèn tệp, / lệnh, giữ Gửi để xếp hàng)…"
-                        },
+                        text = if (hasHardwareKeyboard) "$placeholder · Ctrl+Enter để gửi" else placeholder,
                         color = TextMuted,
-                        fontSize = 14.sp,
+                        fontSize = TextSize.reading,
+                        lineHeight = 24.sp,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                     )
@@ -2118,121 +2870,131 @@ private fun MessageComposerBar(
                 BasicTextField(
                     value = text,
                     onValueChange = onTextChange,
-                    textStyle = TextStyle(
+                    textStyle = AppTextStyle.copy(
                         color = TextPrimary,
-                        fontSize = 15.sp,
-                        lineHeight = 21.sp,
+                        fontSize = TextSize.reading,
+                        lineHeight = 24.sp,
                     ),
                     cursorBrush = SolidColor(ClaudeAmber),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
-                    keyboardActions = KeyboardActions(onSend = { if (canSend) onSend() }),
-                    modifier = Modifier.fillMaxWidth(),
+                    // Phím Enter (bàn phím ảo lẫn bàn phím rời) xuống dòng; gửi bằng nút gửi.
+                    // Bàn phím rời: Ctrl+Enter để gửi nhanh.
+                    keyboardOptions = KeyboardOptions(
+                        capitalization = KeyboardCapitalization.Sentences,
+                        imeAction = ImeAction.None,
+                    ),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .onPreviewKeyEvent { ev ->
+                            // Popup @ / / đang mở thì nó nhận phím trước (↑ ↓ Enter Tab Esc).
+                            if (popupKeyState?.handleKeyEvent(ev) == true) return@onPreviewKeyEvent true
+                            if (ev.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                            val plain = !ev.isCtrlPressed && !ev.isShiftPressed && !ev.isAltPressed && !ev.isMetaPressed
+                            when {
+                                ev.key == Key.Enter && ev.isCtrlPressed -> {
+                                    if (canSend) onSend()
+                                    true
+                                }
+                                ev.key == Key.Escape && plain && onStop != null -> {
+                                    onStop()
+                                    true
+                                }
+                                ev.key == Key.DirectionUp && plain && text.isEmpty() && onEditLast != null -> {
+                                    onEditLast()
+                                    true
+                                }
+                                else -> false
+                            }
+                        },
                 )
             }
 
-            Spacer(Modifier.width(6.dp))
-
-            // Hai nút nhỏ @ và / để chèn nhanh trên máy tính bảng
-            Box(
+            Row(
                 modifier = Modifier
-                    .size(28.dp)
-                    .clip(RoundedCornerShape(7.dp))
-                    .background(ElevatedSurface)
-                    .clickable(onClick = onInsertAtSymbol),
-                contentAlignment = Alignment.Center,
+                    .fillMaxWidth()
+                    .padding(start = 4.dp, end = 6.dp, bottom = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(
-                    text = "@",
-                    color = TextSecondary,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
+                // Nút kẹp giấy (Paperclip) mở menu chọn ảnh / tệp / camera
+                AppIconButton(
+                    icon = Ic.PAPERCLIP,
+                    onClick = onToggleAttachmentMenu,
+                    selected = attachmentMenuExpanded || hasAttachments,
+                    contentDescription = "Đính kèm",
                 )
-            }
-            if (text.isEmpty()) {
-                Spacer(Modifier.width(4.dp))
+                // Phím tắt Camera trực tiếp theo SPEC_V4 Mục 2
+                AppIconButton(icon = Ic.CAMERA, onClick = onCameraShortcut, contentDescription = "Chụp ảnh")
+                // Chèn nhanh @ (tệp) và / (lệnh; chỉ khi ô nhập còn trống)
+                AppIconButton(icon = Ic.AT_SIGN, onClick = onInsertAtSymbol, contentDescription = "Nhắc tới tệp")
+                AppIconButton(
+                    icon = Ic.SLASH,
+                    onClick = onInsertSlashSymbol,
+                    enabled = text.isEmpty(),
+                    contentDescription = "Lệnh",
+                )
+
+                Spacer(Modifier.weight(1f))
+
+                // Đồng hồ ngữ cảnh 20dp + popover chi tiết (ẩn khi chưa có số liệu)
+                ComposerContextMeter(
+                    usage = contextUsage,
+                    autoCompactThresholdPercent = autoCompactThresholdPercent,
+                    popoverExpanded = contextPopoverExpanded,
+                    onOpenPopover = onOpenContextPopover,
+                    onDismissPopover = onDismissContextPopover,
+                    onCompactNow = onCompactNow,
+                    canCompact = canCompact,
+                    compacting = sessionState == "compacting",
+                    onOpenAutoCompactSettings = onOpenAutoCompactSettings,
+                )
+                if (contextUsage != null) {
+                    Spacer(Modifier.width(4.dp))
+                }
+
+                // Nút bật/tắt nhanh chế độ "Xếp hàng"
+                AppButton(
+                    label = if (queuedCount > 0) "Xếp hàng ($queuedCount)" else "Xếp hàng",
+                    onClick = onToggleQueueMode,
+                    kind = if (queueModeEnabled) ButtonKind.Tonal else ButtonKind.Ghost,
+                    compact = true,
+                    icon = Ic.SORT,
+                )
+
+                Spacer(Modifier.width(8.dp))
+
+                // Nút Gửi: Chạm = gửi (hoặc xếp hàng nếu bật chế độ Xếp hàng), Nhấn giữ (Long-press) = thêm vào hàng đợi
                 Box(
                     modifier = Modifier
-                        .size(28.dp)
-                        .clip(RoundedCornerShape(7.dp))
-                        .background(ElevatedSurface)
-                        .clickable(onClick = onInsertSlashSymbol),
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(Radius.md))
+                        .background(if (canSend) ClaudeAmber else ElevatedSurface)
+                        .combinedClickable(
+                            enabled = canSend,
+                            role = Role.Button,
+                            onClickLabel = if (queueModeEnabled) "Xếp hàng" else "Gửi",
+                            onClick = onSend,
+                            onLongClickLabel = "Xếp hàng",
+                            onLongClick = onEnqueue,
+                        )
+                        .semantics {
+                            contentDescription = when {
+                                uploadingAttachments -> "Đang tải tệp đính kèm"
+                                queueModeEnabled -> "Xếp hàng"
+                                else -> "Gửi"
+                            }
+                        },
                     contentAlignment = Alignment.Center,
                 ) {
-                    Text(
-                        text = "/",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    )
+                    if (uploadingAttachments) {
+                        SpinningRing(color = TextMuted, size = 18.dp, stroke = 2.dp)
+                    } else {
+                        LineIcon(
+                            d = if (queueModeEnabled) Ic.PLUS else Ic.SEND,
+                            color = if (canSend) OnAccent else TextMuted,
+                            size = 18.dp,
+                            stroke = 2.dp,
+                        )
+                    }
                 }
-            }
-        }
-
-        Spacer(Modifier.width(6.dp))
-
-        // Nút bật/tắt nhanh chế độ "Xếp hàng"
-        Box(
-            modifier = Modifier
-                .height(46.dp)
-                .surfaceCard(
-                    radius = 12.dp,
-                    bg = if (queueModeEnabled || queuedCount > 0) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                    borderColor = if (queueModeEnabled) ClaudeAmber else Hairline,
-                )
-                .clickable(onClick = onToggleQueueMode)
-                .padding(horizontal = 9.dp),
-            contentAlignment = Alignment.Center,
-        ) {
-            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                LineIcon(
-                    d = Ic.SORT,
-                    color = if (queueModeEnabled || queuedCount > 0) ClaudeAmber else TextSecondary,
-                    size = 14.dp,
-                )
-                Text(
-                    text = if (queuedCount > 0) "Hàng ($queuedCount)" else "Xếp hàng",
-                    color = if (queueModeEnabled || queuedCount > 0) ClaudeAmber else TextMuted,
-                    fontSize = 9.5.sp,
-                    fontWeight = if (queueModeEnabled) FontWeight.Bold else FontWeight.Medium,
-                    maxLines = 1,
-                )
-            }
-        }
-
-        Spacer(Modifier.width(6.dp))
-
-        // Nút Gửi: Chạm = gửi (hoặc xếp hàng nếu bật chế độ Xếp hàng), Nhấn giữ (Long-press) = thêm vào hàng đợi
-        Box(
-            modifier = Modifier
-                .size(46.dp)
-                .clip(CardShape)
-                .background(if (canSend) ClaudeAmber else CardSurface)
-                .border(1.dp, if (canSend) ClaudeAmber else Hairline, CardShape)
-                .combinedClickable(
-                    enabled = canSend,
-                    onClick = onSend,
-                    onLongClick = onEnqueue,
-                ),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (uploadingAttachments) {
-                SpinningRing(color = ClaudeAmber, size = 18.dp, stroke = 2.dp)
-            } else if (queueModeEnabled) {
-                LineIcon(
-                    d = Ic.PLUS,
-                    color = if (canSend) Color(0xFF0B0C0E) else TextMuted,
-                    size = 19.dp,
-                    stroke = 2.3.dp,
-                )
-            } else {
-                LineIcon(
-                    d = Ic.SEND,
-                    color = if (canSend) Color(0xFF0B0C0E) else TextMuted,
-                    size = 19.dp,
-                    stroke = 2.2.dp,
-                )
             }
         }
     }
@@ -2253,64 +3015,29 @@ private fun FullScreenPreviewDialog(
         Column(
             modifier = Modifier
                 .fillMaxSize()
-                .background(Color.Black.copy(alpha = 0.92f))
-                .padding(20.dp),
+                .background(ObsidianBg),
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                IconTile(Ic.PHONE, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Xem trực tiếp màn hình thiết bị",
-                        color = Color.White,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
+            ScreenTopBar(
+                title = "Màn hình thiết bị",
+                subtitle = if (updatedLabel.isNotEmpty()) "Cập nhật lúc $updatedLabel" else "",
+                actions = {
+                    AppButton(
+                        label = "Tải lại",
+                        onClick = onRefresh,
+                        icon = Ic.REFRESH,
+                        loading = loading,
                     )
-                    Text(
-                        text = if (updatedLabel.isNotEmpty()) "Cập nhật lúc $updatedLabel · /api/screen.png?max=720" else "/api/screen.png?max=720",
-                        color = Color(0xFF9CA3AF),
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-                Row(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .clickable(onClick = onRefresh)
-                        .padding(horizontal = 12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (loading) {
-                        SpinningRing(color = ClaudeAmber, size = 14.dp)
-                    } else {
-                        LineIcon(Ic.REFRESH, TextPrimary, size = 15.dp)
-                    }
-                    Spacer(Modifier.width(6.dp))
-                    Text("Làm mới", color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.Medium)
-                }
-                Spacer(Modifier.width(10.dp))
-                Box(
-                    modifier = Modifier
-                        .size(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextPrimary, size = 17.dp)
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
+                    Spacer(Modifier.width(4.dp))
+                    AppIconButton(icon = Ic.CLOSE, onClick = onDismiss, contentDescription = "Đóng")
+                },
+            )
 
             Box(
                 modifier = Modifier
                     .weight(1f)
                     .fillMaxWidth()
-                    .surfaceCard(radius = 16.dp, bg = CodeSurface)
+                    .padding(start = 16.dp, end = 16.dp, bottom = 16.dp)
+                    .surfaceCard(radius = Radius.lg, bg = CodeSurface)
                     .padding(12.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -2325,7 +3052,7 @@ private fun FullScreenPreviewDialog(
                     Text(
                         text = if (loading) "Đang chụp màn hình…" else "Không tải được ảnh màn hình",
                         color = TextMuted,
-                        fontSize = 14.sp,
+                        fontSize = TextSize.body,
                     )
                 }
             }
@@ -2345,14 +3072,11 @@ fun ApprovalBottomSheet(
     onSwitchToBypass: () -> Unit = {},
     onDecision: (decision: String) -> Unit,
 ) {
-    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val isHighRisk = approval.risk.equals("high", ignoreCase = true)
     val riskColor = if (isHighRisk) DangerRed else StatusAmber
-    val riskLabel = if (isHighRisk) "RỦI RO CAO" else "RỦI RO TRUNG BÌNH"
+    val riskLabel = if (isHighRisk) "Rủi ro cao" else "Rủi ro trung bình"
 
     val effectiveModeId = approval.mode.trim().ifEmpty { fallbackMode.trim() }.ifEmpty { "auto" }.lowercase()
-    val modeSpec = permissionModeSpecFor(effectiveModeId)
-    val modeTint = if (modeSpec.isBypass) DangerRed else ClaudeAmber
     val modeReasonText = when (effectiveModeId) {
         "auto" -> "Chế độ Tự động chỉ tự duyệt đọc/sửa tệp; lệnh bash hoặc thao tác có rủi ro vẫn hỏi xác nhận."
         "manual", "ask" -> "Chế độ Hỏi từng bước yêu cầu xác nhận trước mọi thao tác sửa tệp và chạy lệnh."
@@ -2362,227 +3086,163 @@ fun ApprovalBottomSheet(
         else -> "Thao tác có rủi ro nên daemon yêu cầu bạn xác nhận trước khi thực thi."
     }
     var showBypassConfirm by remember { mutableStateOf(false) }
+    // Vuốt xuống / chạm ra ngoài / Back: thu thành dải nhỏ để còn cuộn đọc lập luận của agent;
+    // yêu cầu vẫn chờ, không bị huỷ. Cho phép / Từ chối chỉ có khi mở rộng.
+    var collapsed by rememberSaveable(approval.approvalId) { mutableStateOf(false) }
 
+    if (collapsed) {
+        ApprovalPendingStrip(
+            summary = approval.summary.ifBlank { approval.tool },
+            totalPending = totalPending,
+            riskColor = riskColor,
+            onExpand = { collapsed = false },
+        )
+        return
+    }
+
+    // Tạo mới mỗi lần mở rộng để tấm lại trượt lên.
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
-        onDismissRequest = {
-            // Không tự đóng khi chạm ra ngoài để đảm bảo người dùng quyết định rõ ràng Cho phép / Từ chối
-        },
+        onDismissRequest = { collapsed = true },
         sheetState = sheetState,
         containerColor = PanelBg,
         scrimColor = Color.Black.copy(alpha = 0.72f),
-        shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
+        shape = RoundedCornerShape(topStart = Radius.lg, topEnd = Radius.lg),
     ) {
         Column(
             modifier = Modifier
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(horizontal = 22.dp)
+                .padding(horizontal = 20.dp)
                 .padding(bottom = 24.dp),
         ) {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(
-                    d = Ic.SHIELD_ALERT,
-                    color = riskColor,
-                    boxSize = 40.dp,
-                    radius = 12.dp,
-                    iconSize = 20.dp,
+                Text(
+                    text = "Agent xin phép chạy công cụ",
+                    color = TextSecondary,
+                    fontSize = TextSize.body,
+                    modifier = Modifier.weight(1f),
                 )
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(riskColor.copy(alpha = 0.16f))
-                                .border(1.dp, riskColor.copy(alpha = 0.4f), RoundedCornerShape(6.dp))
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        ) {
-                            Text(
-                                text = riskLabel,
-                                color = riskColor,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                letterSpacing = 0.5.sp,
-                            )
-                        }
-                        if (totalPending > 1) {
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = "1 / $totalPending đang chờ",
-                                color = TextMuted,
-                                fontSize = 12.sp,
-                                fontWeight = FontWeight.Medium,
-                            )
-                        }
-                    }
-                    Spacer(Modifier.height(4.dp))
+                if (totalPending > 1) {
                     Text(
-                        text = "Agent xin phép thực thi công cụ",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
+                        text = "1 / $totalPending đang chờ",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
                     )
                 }
             }
 
-            Spacer(Modifier.height(12.dp))
+            Spacer(Modifier.height(8.dp))
 
-            // Giải thích chế độ quyền hiện tại và liên kết chuyển nhanh sang Bỏ qua hỏi cho phiên này
+            // Một thẻ duy nhất, viền theo mức rủi ro: việc được hỏi, lệnh đầy đủ, rồi hàng nút
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .surfaceCard(
-                        radius = 11.dp,
-                        bg = modeTint.copy(alpha = 0.08f),
-                        borderColor = modeTint.copy(alpha = 0.35f),
+                        radius = Radius.md,
+                        bg = CardSurface,
+                        borderColor = riskColor,
                     )
-                    .padding(horizontal = 12.dp, vertical = 10.dp),
+                    .padding(16.dp),
             ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusDot(modeTint, size = 6.dp)
-                    Spacer(Modifier.width(7.dp))
+                Row(verticalAlignment = Alignment.Top) {
+                    Column(Modifier.weight(1f)) {
+                        Text(
+                            text = approval.summary,
+                            color = TextPrimary,
+                            fontSize = TextSize.title,
+                            lineHeight = 23.sp,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            text = approval.tool,
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            fontFamily = MonoFont,
+                        )
+                    }
+                    Spacer(Modifier.width(12.dp))
+                    Badge(text = riskLabel, color = riskColor)
+                }
+
+                Spacer(Modifier.height(12.dp))
+
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = "Đang ở chế độ: ${modeSpec.label}",
-                        color = modeTint,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold,
+                        text = "Lệnh đầy đủ",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        fontWeight = FontWeight.Medium,
+                        modifier = Modifier.weight(1f),
                     )
+                    CopyMessageButton(text = approval.inputFormatted)
                 }
                 Spacer(Modifier.height(4.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 72.dp, max = 210.dp)
+                        .surfaceCard(radius = Radius.md, bg = CodeSurface)
+                        .verticalScroll(rememberScrollState())
+                        .horizontalScroll(rememberScrollState())
+                        .padding(12.dp),
+                ) {
+                    SelectionContainer {
+                        Text(
+                            text = approval.inputFormatted,
+                            color = TextPrimary,
+                            fontSize = TextSize.body,
+                            lineHeight = 19.sp,
+                            fontFamily = MonoFont,
+                        )
+                    }
+                }
+
+                Spacer(Modifier.height(8.dp))
+
+                // Vì sao bị hỏi ở chế độ quyền hiện tại
                 Text(
                     text = modeReasonText,
-                    color = TextSecondary,
-                    fontSize = 12.sp,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
                     lineHeight = 17.sp,
                 )
-                if (effectiveModeId != "bypass") {
-                    Spacer(Modifier.height(6.dp))
-                    Row(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(6.dp))
-                            .clickable(enabled = !submitting) { showBypassConfirm = true }
-                            .padding(vertical = 2.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LineIcon(Ic.SHIELD_ALERT, ClaudeAmber, size = 13.dp)
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "Chuyển sang Bỏ qua hỏi cho phiên này",
-                            color = ClaudeAmber,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                }
-            }
 
-            Spacer(Modifier.height(12.dp))
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(
-                        radius = CardRadius,
-                        bg = CardSurface,
-                        borderColor = riskColor.copy(alpha = 0.35f),
-                    )
-                    .padding(14.dp),
-            ) {
-                Text(
-                    text = approval.tool,
-                    color = ClaudeAmber,
-                    fontSize = 12.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                )
-                Spacer(Modifier.height(6.dp))
-                Text(
-                    text = approval.summary,
-                    color = TextPrimary,
-                    fontSize = 17.sp,
-                    lineHeight = 23.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            Text(
-                text = "LỆNH / THAM SỐ ĐẦY ĐỦ",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp,
-            )
-            Spacer(Modifier.height(6.dp))
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 72.dp, max = 210.dp)
-                    .surfaceCard(radius = CardRadius, bg = CodeSurface)
-                    .verticalScroll(rememberScrollState())
-                    .horizontalScroll(rememberScrollState())
-                    .padding(12.dp),
-            ) {
-                Text(
-                    text = approval.inputFormatted,
-                    color = TextPrimary,
-                    fontSize = 13.sp,
-                    lineHeight = 19.sp,
-                    fontFamily = FontFamily.Monospace,
-                )
-            }
-
-            Spacer(Modifier.height(20.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
-            ) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp)
-                        .surfaceCard(
-                            radius = CardRadius,
-                            bg = DangerRed.copy(alpha = 0.14f),
-                            borderColor = DangerRed.copy(alpha = 0.5f),
-                        )
-                        .clickable(enabled = !submitting) { onDecision("deny") },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, DangerRed, size = 18.dp, stroke = 2.2.dp)
-                    Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Từ chối",
-                        color = DangerRed,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                Spacer(Modifier.height(16.dp))
 
                 Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(54.dp)
-                        .clip(CardShape)
-                        .background(StatusGreen)
-                        .clickable(enabled = !submitting) { onDecision("allow") },
+                    modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
                 ) {
-                    if (submitting) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 18.dp, stroke = 2.2.dp)
-                    } else {
-                        LineIcon(Ic.CHECK, Color(0xFF0B0C0E), size = 18.dp, stroke = 2.4.dp)
+                    // Chuyển nhanh sang Bỏ qua hỏi cho phiên này (có hộp xác nhận)
+                    Box(Modifier.weight(1f)) {
+                        if (effectiveModeId != "bypass") {
+                            AppButton(
+                                label = "Bỏ qua hỏi cho phiên này",
+                                onClick = { showBypassConfirm = true },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                                icon = Ic.SHIELD_ALERT,
+                                enabled = !submitting,
+                            )
+                        }
                     }
                     Spacer(Modifier.width(8.dp))
-                    Text(
-                        text = "Cho phép",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
+                    AppButton(
+                        label = "Từ chối",
+                        onClick = { onDecision("deny") },
+                        kind = ButtonKind.Ghost,
+                        enabled = !submitting,
+                    )
+                    Spacer(Modifier.width(8.dp))
+                    AppButton(
+                        label = "Cho phép",
+                        onClick = { onDecision("allow") },
+                        kind = ButtonKind.Primary,
+                        icon = Ic.CHECK,
+                        loading = submitting,
                     )
                 }
             }
@@ -2603,9 +3263,47 @@ fun ApprovalBottomSheet(
 }
 
 
-// 24_310 -> "24k", 1_000_000 -> "1M" for the context meter.
-internal fun compactTokens(n: Long): String = when {
-    n >= 1_000_000 -> (if (n % 1_000_000 == 0L) "${n / 1_000_000}" else String.format("%.1f", n / 1_000_000.0)) + "M"
-    n >= 1_000 -> "${n / 1_000}k"
-    else -> n.toString()
+/** Dải "Agent đang chờ duyệt" nổi phía trên ô soạn tin khi tấm duyệt được thu lại. */
+@Composable
+private fun ApprovalPendingStrip(
+    summary: String,
+    totalPending: Int,
+    riskColor: Color,
+    onExpand: () -> Unit,
+) {
+    // Hộp phủ cả màn nhưng không bắt chạm: chỉ dải ở đáy nhận thao tác, phần còn lại vẫn cuộn được.
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+        Row(
+            modifier = Modifier
+                .padding(start = 16.dp, end = 16.dp, bottom = 176.dp)
+                .widthIn(max = ChatColumnMax)
+                .fillMaxWidth()
+                .surfaceCard(radius = Radius.md, bg = PanelBg, borderColor = riskColor)
+                .padding(start = 14.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LineIcon(Ic.SHIELD_ALERT, riskColor, size = 16.dp)
+            Spacer(Modifier.width(10.dp))
+            Text(
+                text = "Agent đang chờ duyệt · $summary",
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (totalPending > 1) {
+                Spacer(Modifier.width(8.dp))
+                Badge(text = "$totalPending yêu cầu")
+            }
+            Spacer(Modifier.width(8.dp))
+            AppButton(
+                label = "Xem",
+                onClick = onExpand,
+                kind = ButtonKind.Primary,
+                compact = true,
+            )
+        }
+    }
 }
+

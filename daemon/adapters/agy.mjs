@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
+import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse, oneLine, normalizeToolName } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Antigravity chưa đăng nhập, mở terminal chạy `agy` bằng user thanh để đăng nhập rồi thử lại.';
@@ -51,7 +51,7 @@ const AGY_BASE_METADATA = {
 };
 
 export function agyModeForPermissionMode(mode = 'auto') {
-  return 'default';
+  return mode === 'plan' ? 'plan' : 'default';
 }
 
 export function splitAgyModelId(modelId) {
@@ -543,6 +543,20 @@ export function createAgyAdapter(ctx) {
       if (Array.isArray(u.availableCommands)) {
         s.availableCommands = u.availableCommands;
       }
+      return;
+    }
+
+    if (kind === 'plan') {
+      const rawList = Array.isArray(u.entries)
+        ? u.entries
+        : Array.isArray(u.plan)
+          ? u.plan
+          : Array.isArray(u.items)
+            ? u.items
+            : Array.isArray(u.steps)
+              ? u.steps
+              : null;
+      if (rawList) emitTodosIfChanged(s, rawList, emit);
     }
   }
 

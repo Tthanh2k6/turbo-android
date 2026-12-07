@@ -171,6 +171,16 @@ data class PluginItem(
     val isMarketplace: Boolean = false,
 )
 
+/** Một trình duyệt mà daemon nối được qua DevTools. */
+data class BrowserInfo(val name: String, val packageName: String, val tabs: Int)
+
+/** GET /api/browser: công tắc và các trình duyệt đang mở. */
+data class BrowserStatus(
+    val enabled: Boolean = false,
+    val browsers: List<BrowserInfo> = emptyList(),
+    val error: String? = null,
+)
+
 data class DaemonSettings(
     val approvalLevel: String = "easy", // "easy" | "strict"
     val permissionMode: String = "auto", // "manual" | "accept-edits" | "plan" | "auto" | "bypass"
@@ -537,6 +547,27 @@ data class ScheduleRunNowResult(
     val message: String = "",
 )
 
+/** Một lựa chọn trong câu hỏi của agent (sự kiện SSE `question`). */
+data class AgentQuestionOption(
+    val label: String,
+    val description: String = "",
+)
+
+/** Một câu hỏi con trong sự kiện SSE `question`. */
+data class AgentQuestionItem(
+    val id: String = "",
+    val question: String,
+    val header: String = "",
+    val options: List<AgentQuestionOption> = emptyList(),
+    val multiSelect: Boolean = false,
+)
+
+/** Một bước tóm tắt kèm theo kế hoạch đề xuất (sự kiện SSE `plan_proposed`). */
+data class PlanStepItem(
+    val text: String,
+    val status: String = "pending",
+)
+
 sealed class TimelineItem {
     abstract val id: String
     abstract val seq: Int
@@ -617,6 +648,61 @@ sealed class TimelineItem {
         override val seq: Int,
         override val ts: String,
         val message: String,
+    ) : TimelineItem()
+
+    data class AgentQuestion(
+        override val id: String,
+        override val seq: Int,
+        override val ts: String,
+        val questionId: String,
+        val questions: List<AgentQuestionItem>,
+        val resolved: Boolean = false,
+        val cancelled: Boolean = false,
+        val answerSummary: String = "",
+    ) : TimelineItem()
+
+    data class PlanProposal(
+        override val id: String,
+        override val seq: Int,
+        override val ts: String,
+        val planId: String,
+        val text: String,
+        val steps: List<PlanStepItem> = emptyList(),
+        val resolved: Boolean = false,
+        val decision: String = "",
+        val mode: String = "",
+        val cancelled: Boolean = false,
+    ) : TimelineItem()
+
+    /**
+     * Thẻ Agent phụ (Agent/Task) hoặc Lệnh nền (Bash chạy nền), gộp các pha của sự kiện SSE `task`,
+     * dự phòng từ `tool_use`/`tool_result` khi daemon cũ chưa gửi `task`, và gom các bước con theo `parentToolUseId`.
+     */
+    data class SubagentTask(
+        override val id: String,
+        override val seq: Int,
+        override val ts: String,
+        val toolUseId: String,
+        val taskId: String = "",
+        val toolName: String = "Agent",
+        val isBackgroundBash: Boolean = false,
+        val description: String = "",
+        val prompt: String = "",
+        val subagentType: String = "",
+        val model: String = "",
+        val background: Boolean = false,
+        val status: String = "running",
+        val tokens: Long? = null,
+        val toolUses: Int? = null,
+        val durationMs: Long? = null,
+        val lastTool: String = "",
+        val summary: String = "",
+        val resultText: String = "",
+        val resultOk: Boolean = true,
+        val resultReceived: Boolean = false,
+        val hasTaskEvents: Boolean = false,
+        val inputFormatted: String = "",
+        val childItems: List<TimelineItem> = emptyList(),
     ) : TimelineItem()
 }
 
@@ -2449,6 +2535,27 @@ object DaemonApi {
             autoCompact = autoCompact,
             autoCompactByAgent = byAgent,
         )
+    }
+
+    fun fetchBrowserStatus(baseUrl: String, token: String): Result<BrowserStatus> {
+        return requestJson(baseUrl, "/api/browser", token).mapCatching { raw ->
+            val obj = JSONObject(raw)
+            val arr = obj.optJSONArray("browsers")
+            val browsers = (0 until (arr?.length() ?: 0)).mapNotNull { i ->
+                arr?.optJSONObject(i)?.let { b ->
+                    BrowserInfo(
+                        name = b.optString("name"),
+                        packageName = b.optString("package"),
+                        tabs = b.optInt("tabs", 0),
+                    )
+                }
+            }
+            BrowserStatus(
+                enabled = obj.optBoolean("enabled", false),
+                browsers = browsers,
+                error = if (obj.isNull("error")) null else obj.optString("error").ifEmpty { null },
+            )
+        }
     }
 
     fun fetchSettings(baseUrl: String, token: String): Result<DaemonSettings> {
@@ -5024,6 +5131,70 @@ object DaemonApi {
             )
         }
     }
+
+    /** Gửi câu trả lời cho câu hỏi đang chờ của agent (POST /api/sessions/:id/questions/:qid). */
+    fun answerQuestion(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        questionId: String,
+        answers: Map<String, Any>,
+    ): Result<Unit> {
+        val encSid = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val encQid = URLEncoder.encode(questionId.trim(), "UTF-8")
+        val answersObj = JSONObject()
+        for ((k, v) in answers) {
+            when (v) {
+                is List<*> -> {
+                    val arr = JSONArray()
+                    for (elem in v) {
+                        if (elem != null) arr.put(elem.toString())
+                    }
+                    answersObj.put(k, arr)
+                }
+                else -> answersObj.put(k, v.toString())
+            }
+        }
+        val body = JSONObject().put("answers", answersObj)
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSid/questions/$encQid",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+        ).map { }
+    }
+
+    /** Gửi quyết định duyệt hoặc yêu cầu sửa kế hoạch (POST /api/sessions/:id/plans/:pid). */
+    fun decidePlan(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+        planId: String,
+        decision: String,
+        mode: String? = null,
+        feedback: String? = null,
+    ): Result<String?> {
+        val encSid = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        val encPid = URLEncoder.encode(planId.trim(), "UTF-8")
+        val body = JSONObject().put("decision", decision)
+        if (!mode.isNullOrBlank()) {
+            body.put("mode", mode.trim())
+        }
+        if (!feedback.isNullOrBlank()) {
+            body.put("feedback", feedback)
+        }
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSid/plans/$encPid",
+            token = token,
+            method = "POST",
+            bodyObj = body,
+        ).mapCatching { raw ->
+            val root = JSONObject(raw.ifBlank { "{}" })
+            root.optString("mode", "").trim().takeIf { it.isNotEmpty() }
+        }
+    }
 }
 
 /**
@@ -5045,6 +5216,8 @@ class GlobalEventsSseStream(
     private var activeConnection: HttpURLConnection? = null
     @Volatile
     private var lastSeq: Int = initialSinceSeq
+    @Volatile
+    private var replayUntilMs: Long = 0L
     private var workerThread: Thread? = null
 
     fun currentSeq(): Int = lastSeq
@@ -5095,6 +5268,9 @@ class GlobalEventsSseStream(
                 }
 
                 attempt = 0
+                // Nối khi chưa có mốc seq thì daemon xả lại toàn bộ sự kiện còn trong bộ đệm.
+                // Đánh dấu loạt đó là "phát lại" để nơi nhận không báo lại chuyện cũ.
+                replayUntilMs = if (lastSeq <= 0) System.nanoTime() / 1_000_000L + REPLAY_WINDOW_MS else 0L
                 mainHandler.post {
                     if (!cancelled) onConnectionState(true)
                 }
@@ -5172,6 +5348,13 @@ class GlobalEventsSseStream(
             if (seq > lastSeq) {
                 lastSeq = seq
             }
+            if (replayUntilMs > 0L) {
+                if (System.nanoTime() / 1_000_000L < replayUntilMs) {
+                    json.put(REPLAYED_KEY, true)
+                } else {
+                    replayUntilMs = 0L
+                }
+            }
             mainHandler.post {
                 if (!cancelled) {
                     onEvent(json)
@@ -5179,6 +5362,12 @@ class GlobalEventsSseStream(
             }
         } catch (_: Exception) {
         }
+    }
+
+    companion object {
+        /** Cờ gắn vào sự kiện cũ được daemon phát lại ngay sau khi nối lần đầu. */
+        const val REPLAYED_KEY = "_replayed"
+        private const val REPLAY_WINDOW_MS = 2000L
     }
 }
 
@@ -5194,7 +5383,27 @@ class SseSessionStream(
     initialAfterSeq: Int = 0,
     private val onConnectionState: (connected: Boolean, reconnecting: Boolean) -> Unit,
     private val onEvent: (JSONObject) -> Unit,
+    /**
+     * Có thì sự kiện được giao theo lô (đúng thứ tự) thay cho onEvent từng cái: phiên dài phát lại
+     * hàng nghìn sự kiện, bên nhận áp cả lô vào trạng thái một lần thay vì N lần ghi state, mỗi lần O(n).
+     * Khi stream trực tiếp, lô thường chỉ có 1 sự kiện.
+     */
+    private val onEvents: ((List<JSONObject>) -> Unit)? = null,
 ) {
+    companion object {
+        /** Khoá chứa input công cụ đã định dạng sẵn trên luồng SSE (tránh toString(2) trên luồng chính). */
+        const val PREFORMATTED_INPUT_KEY = "_inputFormatted"
+        /**
+         * Sự kiện giả đặt vào cuối hàng đợi khi đã nhận hết phần phát lại (luồng SSE chờ dữ liệu mới).
+         * Bên nhận lô dùng nó để biết lúc nạp lịch sử xong; không phải sự kiện của daemon.
+         */
+        const val CAUGHT_UP_TYPE = "__turbo_caught_up"
+        // Ngân sách mỗi lô trên luồng chính; cỡ lô tự điều chỉnh theo thời gian đo được.
+        private const val BATCH_BUDGET_MS = 40L
+        private const val MIN_BATCH = 32
+        private const val MAX_BATCH = 5000
+    }
+
     private val mainHandler = Handler(Looper.getMainLooper())
     @Volatile
     private var cancelled = false
@@ -5202,6 +5411,8 @@ class SseSessionStream(
     private var activeConnection: HttpURLConnection? = null
     @Volatile
     private var lastSeq: Int = initialAfterSeq
+    // Chỉ đọc/ghi trên luồng chính (trong drainRunnable).
+    private var batchLimit = 256
     private var workerThread: Thread? = null
 
     fun start() {
@@ -5249,11 +5460,19 @@ class SseSessionStream(
 
                 attempt = 0
                 postState(connected = true, reconnecting = false)
+                startCaughtUpWatchdog()
 
                 BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
                     val dataLines = mutableListOf<String>()
                     while (!cancelled) {
-                        val line = reader.readLine() ?: break
+                        readStartedAt = android.os.SystemClock.uptimeMillis()
+                        inRead = true
+                        val line = try {
+                            reader.readLine()
+                        } finally {
+                            inRead = false
+                        }
+                        line ?: break
                         when {
                             line.startsWith(":") -> {
                                 // Heartbeat comment every 15s
@@ -5298,6 +5517,59 @@ class SseSessionStream(
         }
     }
 
+    // Phát hiện "đã nhận hết phần phát lại" (daemon không gửi mốc riêng), một trong hai:
+    // - gặp sự kiện có ts trong 20 giây gần đây: đã tới phần đang diễn ra;
+    // - luồng SSE phải chờ dữ liệu quá 1 giây (1,5 giây nếu phiên trống).
+    // Đo trên luồng SSE nên không bị ảnh hưởng khi luồng chính bận.
+    @Volatile private var inRead = false
+    @Volatile private var readStartedAt = 0L
+    @Volatile private var receivedSinceConnect = 0
+    @Volatile private var caughtUpSent = false
+
+    private fun startCaughtUpWatchdog() {
+        receivedSinceConnect = 0
+        caughtUpSent = false
+        Thread({
+            val startedAt = android.os.SystemClock.uptimeMillis()
+            while (!cancelled && !caughtUpSent) {
+                try {
+                    Thread.sleep(50)
+                } catch (_: InterruptedException) {
+                    return@Thread
+                }
+                val now = android.os.SystemClock.uptimeMillis()
+                // Ngưỡng lặng 1 giây: máy bận đôi khi làm luồng dữ liệu ngắt vài trăm ms giữa phần phát lại.
+                val idle = inRead && now - readStartedAt > (if (receivedSinceConnect > 0) 1000L else 1500L)
+                if (idle || now - startedAt > 30_000L) {
+                    caughtUpSent = true
+                    enqueueEvent(JSONObject().put("type", CAUGHT_UP_TYPE))
+                }
+            }
+        }, "TurboAndroid-SSE-caughtup").apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun isRecentEvent(json: JSONObject): Boolean {
+        val ts = json.optString("ts", "")
+        if (ts.isBlank()) return false
+        return try {
+            System.currentTimeMillis() - java.time.Instant.parse(ts).toEpochMilli() < 20_000L
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun enqueueEvent(json: JSONObject) {
+        pendingEvents.add(json)
+        // Gom sự kiện: chỉ một lệnh post cho cả loạt. Trước đây mỗi sự kiện một post, phiên dài phát lại
+        // hàng nghìn sự kiện khiến luồng SSE giữ khoá MessageQueue và giao diện đứng ~5 giây.
+        if (drainScheduled.compareAndSet(false, true)) {
+            mainHandler.post(drainRunnable)
+        }
+    }
+
     private fun handlePayload(payload: String) {
         if (payload.isEmpty() || !payload.startsWith("{")) return
         try {
@@ -5306,12 +5578,71 @@ class SseSessionStream(
             if (seq > lastSeq) {
                 lastSeq = seq
             }
-            mainHandler.post {
-                if (!cancelled) {
-                    onEvent(json)
+            // Định dạng input công cụ ngay trên luồng SSE (input lớn như Write tốn vài ms mỗi lần).
+            if (json.optString("type") == "tool_use") {
+                try {
+                    json.put(PREFORMATTED_INPUT_KEY, DaemonApi.formatJsonInput(json.opt("input")))
+                } catch (_: Exception) {
                 }
             }
+            receivedSinceConnect++
+            enqueueEvent(json)
+            if (!caughtUpSent && isRecentEvent(json)) {
+                caughtUpSent = true
+                enqueueEvent(JSONObject().put("type", CAUGHT_UP_TYPE))
+            }
         } catch (_: Exception) {
+        }
+    }
+
+    private val pendingEvents = java.util.concurrent.ConcurrentLinkedQueue<JSONObject>()
+    private val drainScheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    private val drainRunnable = object : Runnable {
+        override fun run() {
+            val batchHandler = onEvents
+            if (batchHandler != null) {
+                // Giao một lô (tối đa batchLimit sự kiện) rồi nhường luồng chính để vẽ khung hình.
+                // Mỗi lô chỉ ghi timeline một lần nên chỉ kéo theo một lần recompose.
+                val batch = ArrayList<JSONObject>(minOf(batchLimit, 256))
+                while (!cancelled && batch.size < batchLimit) {
+                    batch.add(pendingEvents.poll() ?: break)
+                }
+                if (!cancelled && batch.isNotEmpty()) {
+                    val t0 = android.os.SystemClock.uptimeMillis()
+                    batchHandler(batch)
+                    val took = android.os.SystemClock.uptimeMillis() - t0
+                    // Điều chỉnh cỡ lô để mỗi lô tốn khoảng BATCH_BUDGET_MS.
+                    val next = if (took <= 0L) {
+                        batchLimit * 2
+                    } else {
+                        (batch.size * BATCH_BUDGET_MS / took).toInt()
+                    }
+                    batchLimit = next.coerceIn(MIN_BATCH, MAX_BATCH)
+                }
+            } else {
+                // Xử lý theo lát ~8ms rồi nhường luồng chính để chạm và vẽ khung hình vẫn được phục vụ.
+                val deadline = android.os.SystemClock.uptimeMillis() + 8
+                while (!cancelled) {
+                    val next = pendingEvents.poll() ?: break
+                    if (next.optString("type") == CAUGHT_UP_TYPE) continue
+                    onEvent(next)
+                    if (android.os.SystemClock.uptimeMillis() >= deadline) break
+                }
+            }
+            if (cancelled) {
+                pendingEvents.clear()
+                drainScheduled.set(false)
+                return
+            }
+            if (pendingEvents.isNotEmpty()) {
+                mainHandler.post(this)
+            } else {
+                drainScheduled.set(false)
+                // Sự kiện đến đúng lúc vừa hạ cờ: tự lên lịch lại để không bỏ sót.
+                if (pendingEvents.isNotEmpty() && drainScheduled.compareAndSet(false, true)) {
+                    mainHandler.post(this)
+                }
+            }
         }
     }
 

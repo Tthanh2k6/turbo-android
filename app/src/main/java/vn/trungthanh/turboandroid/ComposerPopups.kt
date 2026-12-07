@@ -1,39 +1,56 @@
 package vn.trungthanh.turboandroid
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.Stable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEvent
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isAltPressed
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.isMetaPressed
+import androidx.compose.ui.input.key.isShiftPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
@@ -104,6 +121,112 @@ fun applyFileMentionToDraft(
     return "$prefix@$relativePath ${suffix.trimStart()}"
 }
 
+// ───────────────────────────── 0. Phím cứng cho popup @ và / ─────────────────────────────
+
+/** Thân popup cao cố định khi mở, để bản chat phía trên không nhảy theo số kết quả mỗi lần gõ. */
+private val PopupBodyHeight = 220.dp
+
+/**
+ * Trạng thái chọn bằng bàn phím rời cho popup @ (tệp) và / (lệnh).
+ *
+ * Popup đang hiện tự đăng ký số hàng, hàm chèn và hàm đóng vào đây. Ô soạn chỉ cần gọi
+ * [handleKeyEvent] trong `onPreviewKeyEvent` của nó (trước mọi xử lý khác) và trả về kết quả:
+ * ↑ ↓ di chuyển, Enter/Tab chèn hàng đang chọn, Esc đóng popup. Shift+Enter và Ctrl+Enter đi qua.
+ * Khi không có popup nào hiện, [handleKeyEvent] luôn trả về false.
+ */
+@Stable
+class ComposerPopupKeyState {
+    /** Hàng đang được tô (mặc định hàng đầu). */
+    var selectedIndex by mutableIntStateOf(0)
+
+    internal var itemCount by mutableIntStateOf(0)
+    internal var acceptHandler: ((Int) -> Unit)? = null
+    internal var dismissHandler: (() -> Unit)? = null
+
+    /** Có popup đang hiện và nhận phím. */
+    val isActive: Boolean get() = dismissHandler != null
+
+    fun handleKeyEvent(event: KeyEvent): Boolean {
+        if (event.type != KeyEventType.KeyDown) return false
+        val dismiss = dismissHandler ?: return false
+        if (event.isCtrlPressed || event.isAltPressed || event.isMetaPressed) return false
+        val count = itemCount
+        return when (event.key) {
+            Key.DirectionDown -> {
+                if (count <= 0) return false
+                selectedIndex = (selectedIndex.coerceIn(0, count - 1) + 1) % count
+                true
+            }
+            Key.DirectionUp -> {
+                if (count <= 0) return false
+                selectedIndex = (selectedIndex.coerceIn(0, count - 1) - 1 + count) % count
+                true
+            }
+            Key.Enter, Key.NumPadEnter, Key.Tab -> {
+                val accept = acceptHandler
+                if (event.isShiftPressed || count <= 0 || accept == null) {
+                    false
+                } else {
+                    accept(selectedIndex.coerceIn(0, count - 1))
+                    true
+                }
+            }
+            Key.Escape -> {
+                dismiss()
+                true
+            }
+            else -> false
+        }
+    }
+}
+
+@Composable
+fun rememberComposerPopupKeyState(): ComposerPopupKeyState = remember { ComposerPopupKeyState() }
+
+/** Popup đang hiện gắn số hàng + hàm chèn/đóng vào [keyState]; tự gỡ khi rời màn. */
+@Composable
+private fun RegisterPopupKeys(
+    keyState: ComposerPopupKeyState,
+    itemCount: Int,
+    onAccept: (Int) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val currentAccept by rememberUpdatedState(onAccept)
+    val currentDismiss by rememberUpdatedState(onDismiss)
+    SideEffect { keyState.itemCount = itemCount }
+    DisposableEffect(keyState) {
+        val accept: (Int) -> Unit = { currentAccept(it) }
+        val dismiss: () -> Unit = { currentDismiss() }
+        keyState.acceptHandler = accept
+        keyState.dismissHandler = dismiss
+        onDispose {
+            // Popup khác có thể đã đăng ký thay (đổi từ @ sang /): chỉ gỡ phần của mình.
+            if (keyState.acceptHandler === accept) keyState.acceptHandler = null
+            if (keyState.dismissHandler === dismiss) {
+                keyState.dismissHandler = null
+                keyState.itemCount = 0
+                keyState.selectedIndex = 0
+            }
+        }
+    }
+}
+
+/** Cuộn ít nhất có thể để hàng [index] nằm trọn trong khung. */
+internal suspend fun LazyListState.ensureItemVisible(index: Int) {
+    if (index < 0) return
+    val info = layoutInfo
+    val item = info.visibleItemsInfo.firstOrNull { it.index == index }
+    if (item == null) {
+        scrollToItem(index)
+        return
+    }
+    val end = info.viewportEndOffset - info.afterContentPadding
+    when {
+        item.offset < 0 -> scrollBy(item.offset.toFloat())
+        item.offset + item.size > end -> scrollBy((item.offset + item.size - end).toFloat())
+    }
+}
+
 // ───────────────────────────── 1. Popup chọn tệp '@' (Debounced File Search) ─────────────────────────────
 
 @Composable
@@ -115,15 +238,17 @@ fun ComposerAtFilePopup(
     onSelectFile: (FileSearchHit) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    keyState: ComposerPopupKeyState = rememberComposerPopupKeyState(),
 ) {
     val rootDir = sessionCwd.trim().ifEmpty { "/home/thanh" }
     var hits by remember { mutableStateOf<List<FileSearchHit>>(emptyList()) }
     var loading by remember { mutableStateOf(false) }
-    var errorMsg by remember { mutableStateOf<String?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     LaunchedEffect(daemonUrl, daemonToken, rootDir, query) {
         loading = true
-        errorMsg = null
+        failed = false
         if (query.isNotEmpty()) {
             delay(160L) // Debounce khi gõ phím
         }
@@ -140,120 +265,104 @@ fun ComposerAtFilePopup(
         loading = false
         res.onSuccess { list ->
             hits = list.take(60)
-        }.onFailure { err ->
-            errorMsg = err.message
+        }.onFailure {
+            failed = true
             hits = emptyList()
         }
+    }
+
+    RegisterPopupKeys(
+        keyState = keyState,
+        itemCount = hits.size,
+        onAccept = { i -> hits.getOrNull(i)?.let(onSelectFile) },
+        onDismiss = onDismiss,
+    )
+    // Kết quả mới: về hàng đầu.
+    LaunchedEffect(hits) {
+        keyState.selectedIndex = 0
+        if (hits.isNotEmpty()) listState.scrollToItem(0)
+    }
+    LaunchedEffect(keyState.selectedIndex) {
+        if (keyState.selectedIndex in hits.indices) listState.ensureItemVisible(keyState.selectedIndex)
     }
 
     Column(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .surfaceCard(
-                radius = 13.dp,
-                bg = PanelBg,
-                borderColor = ClaudeAmber.copy(alpha = 0.48f),
-            ),
+            .popupPanel(),
     ) {
-        // Header
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ElevatedSurface)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.AT_SIGN, ClaudeAmber, size = 14.dp, stroke = 2.dp)
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = if (query.isEmpty()) "Chèn tệp (@path) từ $rootDir" else "Tìm tệp khớp \"@$query\"",
-                color = TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
-            )
-            if (loading) {
-                SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
-                Spacer(Modifier.width(8.dp))
-            }
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(CardSurface)
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.CLOSE, TextSecondary, size = 11.dp)
-            }
-        }
+        PopupHeader(
+            title = "Chèn tệp",
+            detail = rootDir,
+            detailMono = true,
+            loading = loading,
+            onDismiss = onDismiss,
+        )
         HDivider()
 
-        when {
-            !loading && hits.isEmpty() -> {
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 14.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    Text(
-                        text = if (errorMsg != null) {
-                            "Không tìm được tệp: $errorMsg"
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(PopupBodyHeight),
+        ) {
+            when {
+                !loading && hits.isEmpty() -> {
+                    PopupNotice(
+                        text = if (failed) {
+                            "Không đọc được thư mục. Kiểm tra kết nối daemon."
                         } else if (query.isNotEmpty()) {
-                            "Không có tệp nào khớp với \"$query\" trong $rootDir"
+                            "Không có tệp nào khớp \"$query\""
                         } else {
-                            "Thư mục dự án chưa có tệp nào"
+                            "Thư mục này chưa có tệp"
                         },
-                        color = TextMuted,
-                        fontSize = 12.sp,
                     )
                 }
-            }
 
-            else -> {
-                val cleanRootPrefix = "${rootDir.trimEnd('/')}/"
-                LazyColumn(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(max = 220.dp),
-                    contentPadding = PaddingValues(vertical = 4.dp, horizontal = 6.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                ) {
-                    items(hits, key = { it.path }) { hit ->
-                        val relPath = hit.path.removePrefix(cleanRootPrefix)
-                        val (ic, tint) = fileIconAndTintFor(hit.name, hit.type)
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clip(RoundedCornerShape(8.dp))
-                                .clickable { onSelectFile(hit) }
-                                .padding(horizontal = 10.dp, vertical = 7.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            LineIcon(ic, tint, size = 15.dp)
-                            Spacer(Modifier.width(9.dp))
-                            Text(
-                                text = hit.name,
-                                color = TextPrimary,
-                                fontSize = 13.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.SemiBold,
-                                maxLines = 1,
-                            )
-                            Spacer(Modifier.width(8.dp))
-                            Text(
-                                text = relPath,
-                                color = TextMuted,
-                                fontSize = 11.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                                modifier = Modifier.weight(1f),
-                            )
+                else -> {
+                    val cleanRootPrefix = "${rootDir.trimEnd('/')}/"
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(6.dp),
+                    ) {
+                        itemsIndexed(hits, key = { _, it -> it.path }) { index, hit ->
+                            val parentDir = hit.path.removePrefix(cleanRootPrefix).substringBeforeLast('/', "")
+                            val (ic, _) = fileIconAndTintFor(hit.name, hit.type)
+                            val selected = index == keyState.selectedIndex
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 44.dp)
+                                    .clip(RoundedCornerShape(Radius.md))
+                                    .background(if (selected) ElevatedSurface else Color.Transparent)
+                                    .clickable { onSelectFile(hit) }
+                                    .padding(horizontal = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                LineIcon(ic, if (selected) TextPrimary else TextSecondary, size = 16.dp)
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = hit.name,
+                                    color = TextPrimary,
+                                    fontSize = TextSize.body,
+                                    fontFamily = MonoFont,
+                                    fontWeight = if (selected) FontWeight.Medium else FontWeight.Normal,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false),
+                                )
+                                Spacer(Modifier.width(10.dp))
+                                Text(
+                                    text = parentDir,
+                                    color = TextMuted,
+                                    fontSize = TextSize.caption,
+                                    fontFamily = MonoFont,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                            }
                         }
                     }
                 }
@@ -263,6 +372,39 @@ fun ComposerAtFilePopup(
 }
 
 // ───────────────────────────── 2. Menu lệnh '/' (GET /api/commands) ─────────────────────────────
+
+private const val InAppCommandSource = "Trong app"
+private val InAppCommandNames = setOf("context", "compact", "effort", "clear", "model", "status")
+
+private sealed class SlashDisplayRow {
+    class Header(val title: String) : SlashDisplayRow()
+    class Item(val commandIndex: Int, val command: SlashCommandItem) : SlashDisplayRow()
+}
+
+/** Các lệnh trong app luôn sẵn sàng cho mọi agent (không phụ thuộc CLI). */
+private fun inAppSlashCommands(agentId: String): List<SlashCommandItem> = listOf(
+    SlashCommandItem(
+        name = "context",
+        description = "Xem ngữ cảnh đã dùng và ngưỡng tự thu gọn",
+        isBuiltIn = true,
+        agent = agentId,
+        source = InAppCommandSource,
+    ),
+    SlashCommandItem(
+        name = "compact",
+        description = "Thu gọn ngữ cảnh phiên đang mở",
+        isBuiltIn = true,
+        agent = agentId,
+        source = InAppCommandSource,
+    ),
+    SlashCommandItem(
+        name = "effort",
+        description = "Chọn model và mức suy nghĩ cho phiên",
+        isBuiltIn = true,
+        agent = agentId,
+        source = InAppCommandSource,
+    ),
+)
 
 @Composable
 fun ComposerSlashCommandPopup(
@@ -274,13 +416,15 @@ fun ComposerSlashCommandPopup(
     onSelectCommand: (SlashCommandItem) -> Unit,
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
+    keyState: ComposerPopupKeyState = rememberComposerPopupKeyState(),
 ) {
     val cleanAgent = activeAgentId.trim().lowercase().ifEmpty { "claude" }
     val cleanCwd = sessionCwd.trim().ifEmpty { "/home/thanh" }
-    var allCommands by remember(cleanAgent) {
+    var fetchedCommands by remember(cleanAgent) {
         mutableStateOf(DaemonApi.builtInCommandsFor(cleanAgent))
     }
     var loading by remember { mutableStateOf(false) }
+    val listState = rememberLazyListState()
 
     LaunchedEffect(daemonUrl, daemonToken, cleanAgent, cleanCwd) {
         loading = true
@@ -295,19 +439,84 @@ fun ComposerSlashCommandPopup(
         loading = false
         res.onSuccess { list ->
             if (list.isNotEmpty()) {
-                allCommands = list
+                fetchedCommands = list
             }
         }
     }
 
-    val filtered = remember(allCommands, query) {
+    // Gộp lệnh "Trong app" (/context, /compact, /effort) với lệnh có sẵn/tuỳ chỉnh, bỏ trùng tên.
+    val allCommands = remember(cleanAgent, fetchedCommands) {
+        val merged = LinkedHashMap<String, SlashCommandItem>()
+        for (cmd in inAppSlashCommands(cleanAgent)) {
+            merged[cmd.name.lowercase()] = cmd
+        }
+        for (cmd in fetchedCommands) {
+            val key = cmd.name.lowercase()
+            if (key !in merged) {
+                merged[key] = cmd
+            }
+        }
+        merged.values.toList()
+    }
+
+    val (orderedCommands, displayRows) = remember(allCommands, query) {
         val q = query.trim().lowercase()
-        if (q.isEmpty()) {
+        val matched = if (q.isEmpty()) {
             allCommands
         } else {
-            allCommands.filter {
-                it.name.lowercase().contains(q) || it.description.lowercase().contains(q)
+            // Tên bắt đầu bằng q lên trước, rồi tên chứa q, rồi mô tả chứa q.
+            allCommands
+                .mapNotNull { cmd ->
+                    val name = cmd.name.lowercase()
+                    val rank = when {
+                        name.startsWith(q) -> 0
+                        name.contains(q) -> 1
+                        cmd.description.lowercase().contains(q) -> 2
+                        else -> return@mapNotNull null
+                    }
+                    rank to cmd
+                }
+                .sortedBy { it.first }
+                .map { it.second }
+        }
+        val (inApp, others) = matched.partition { it.name.lowercase() in InAppCommandNames }
+        val ordered = inApp + others
+        val rows = buildList {
+            var idx = 0
+            if (inApp.isNotEmpty()) {
+                add(SlashDisplayRow.Header(InAppCommandSource))
+                inApp.forEach { cmd ->
+                    add(SlashDisplayRow.Item(idx++, cmd))
+                }
             }
+            if (others.isNotEmpty()) {
+                add(SlashDisplayRow.Header("Tuỳ chỉnh"))
+                others.forEach { cmd ->
+                    add(SlashDisplayRow.Item(idx++, cmd))
+                }
+            }
+        }
+        ordered to rows
+    }
+
+    RegisterPopupKeys(
+        keyState = keyState,
+        itemCount = orderedCommands.size,
+        onAccept = { i -> orderedCommands.getOrNull(i)?.let(onSelectCommand) },
+        onDismiss = onDismiss,
+    )
+    LaunchedEffect(orderedCommands) {
+        keyState.selectedIndex = 0
+        if (displayRows.isNotEmpty()) listState.scrollToItem(0)
+    }
+    LaunchedEffect(keyState.selectedIndex, displayRows) {
+        val target = displayRows.indexOfFirst {
+            it is SlashDisplayRow.Item && it.commandIndex == keyState.selectedIndex
+        }
+        if (target >= 0) {
+            val headerIndex = if (target > 0 && displayRows[target - 1] is SlashDisplayRow.Header) target - 1 else target
+            listState.ensureItemVisible(headerIndex)
+            listState.ensureItemVisible(target)
         }
     }
 
@@ -315,211 +524,169 @@ fun ComposerSlashCommandPopup(
         modifier = modifier
             .fillMaxWidth()
             .padding(horizontal = 16.dp, vertical = 4.dp)
-            .surfaceCard(
-                radius = 13.dp,
-                bg = PanelBg,
-                borderColor = ClaudeAmber.copy(alpha = 0.48f),
-            ),
+            .popupPanel(),
     ) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(ElevatedSurface)
-                .padding(horizontal = 12.dp, vertical = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            LineIcon(Ic.TERMINAL, ClaudeAmber, size = 14.dp, stroke = 2.dp)
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = "Menu lệnh nhanh (/commands) · ${agentVisualFor(cleanAgent).displayName}",
-                color = TextPrimary,
-                fontSize = 12.sp,
-                fontWeight = FontWeight.Bold,
-                modifier = Modifier.weight(1f),
-            )
-            if (loading) {
-                SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
-                Spacer(Modifier.width(8.dp))
-            }
-            Box(
-                modifier = Modifier
-                    .size(22.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(CardSurface)
-                    .clickable(onClick = onDismiss),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.CLOSE, TextSecondary, size = 11.dp)
-            }
-        }
+        val agentVis = agentVisualFor(cleanAgent)
+        PopupHeader(
+            title = "Lệnh",
+            detail = agentVis.displayName,
+            dot = agentVis.tint,
+            loading = loading,
+            onDismiss = onDismiss,
+        )
         HDivider()
 
-        if (filtered.isEmpty()) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 14.dp),
-            ) {
-                Text(
-                    text = "Không có lệnh nào khớp với \"/$query\" (bạn vẫn có thể nhấn Gửi để truyền thẳng tới CLI)",
-                    color = TextMuted,
-                    fontSize = 12.sp,
-                )
-            }
-        } else {
-            LazyColumn(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(max = 230.dp),
-                contentPadding = PaddingValues(vertical = 4.dp, horizontal = 6.dp),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
-            ) {
-                items(filtered, key = { it.name }) { cmd ->
-                    val badgeColor = if (cmd.isBuiltIn) ClaudeAmber else GeminiBlue
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(8.dp))
-                            .clickable { onSelectCommand(cmd) }
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(badgeColor.copy(alpha = 0.16f))
-                                .padding(horizontal = 8.dp, vertical = 3.dp),
-                        ) {
-                            Text(
-                                text = cmd.displayCommand,
-                                color = badgeColor,
-                                fontSize = 12.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = FontWeight.Bold,
-                            )
-                        }
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                text = cmd.description,
-                                color = TextPrimary,
-                                fontSize = 12.5.sp,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            if (cmd.source.isNotEmpty()) {
-                                Text(
-                                    text = cmd.source,
-                                    color = TextMuted,
-                                    fontSize = 10.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis,
-                                )
-                            }
-                        }
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(5.dp))
-                                .background(CardSurface)
-                                .padding(horizontal = 6.dp, vertical = 2.dp),
-                        ) {
-                            Text(
-                                text = if (cmd.isBuiltIn) "Tích hợp" else "Tuỳ chỉnh",
-                                color = TextMuted,
-                                fontSize = 10.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-// ───────────────────────────── Hộp thoại cho lệnh /model và /status ─────────────────────────────
-
-@Composable
-fun SlashModelPickerDialog(
-    activeAgentId: String,
-    currentModel: String,
-    agentDetails: List<AgentDetail>,
-    onSelectModel: (String) -> Unit,
-    onDismiss: () -> Unit,
-) {
-    val vis = agentVisualFor(activeAgentId)
-    val detail = agentDetails.find { it.id.equals(activeAgentId, ignoreCase = true) }
-        ?: DaemonApi.defaultAgentDetails.find { it.id.equals(activeAgentId, ignoreCase = true) }
-    val models = detail?.models.orEmpty().ifEmpty {
-        listOf("claude-sonnet-4-6", "claude-opus-4-6", "claude-haiku-4-5")
-    }
-    val activeModel = currentModel.ifEmpty { detail?.defaultModel.orEmpty() }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
+        Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .height(PopupBodyHeight),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.BOT, vis.tint, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Chọn model (/model) · ${vis.displayName}",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Áp dụng cho agent ${vis.displayName} và phiên mới",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            models.forEach { m ->
-                val selected = m == activeModel
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(
-                            radius = 10.dp,
-                            bg = if (selected) vis.tint.copy(alpha = 0.16f) else CardSurface,
-                            borderColor = if (selected) vis.tint.copy(alpha = 0.5f) else Hairline,
-                        )
-                        .clickable {
-                            onDismiss()
-                            onSelectModel(m)
-                        }
-                        .padding(horizontal = 13.dp, vertical = 11.dp),
-                    verticalAlignment = Alignment.CenterVertically,
+            if (orderedCommands.isEmpty()) {
+                PopupNotice(text = "Không có lệnh nào khớp \"/$query\". Nhấn Gửi để chuyển thẳng tới CLI.")
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(6.dp),
                 ) {
-                    StatusDot(if (selected) vis.tint else TextMuted, size = 7.dp)
-                    Spacer(Modifier.width(10.dp))
-                    Text(
-                        text = m,
-                        color = TextPrimary,
-                        fontSize = 13.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (selected) {
-                        LineIcon(Ic.CHECK, vis.tint, size = 16.dp, stroke = 2.2.dp)
+                    itemsIndexed(
+                        items = displayRows,
+                        key = { _, row ->
+                            when (row) {
+                                is SlashDisplayRow.Header -> "header-${row.title}"
+                                is SlashDisplayRow.Item -> "cmd-${row.command.name}"
+                            }
+                        },
+                    ) { _, row ->
+                        when (row) {
+                            is SlashDisplayRow.Header -> SectionHeader(
+                                text = row.title,
+                                modifier = Modifier.padding(horizontal = 10.dp),
+                            )
+                            is SlashDisplayRow.Item -> {
+                                val cmd = row.command
+                                val selected = row.commandIndex == keyState.selectedIndex
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .heightIn(min = 44.dp)
+                                        .clip(RoundedCornerShape(Radius.md))
+                                        .background(if (selected) ElevatedSurface else Color.Transparent)
+                                        .clickable { onSelectCommand(cmd) }
+                                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Text(
+                                        text = cmd.displayCommand,
+                                        color = TextPrimary,
+                                        fontSize = TextSize.body,
+                                        fontFamily = MonoFont,
+                                        fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(min = 96.dp, max = 200.dp),
+                                    )
+                                    Spacer(Modifier.width(12.dp))
+                                    Text(
+                                        text = cmd.description,
+                                        color = TextSecondary,
+                                        fontSize = TextSize.body,
+                                        lineHeight = 20.sp,
+                                        maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f),
+                                    )
+                                    if (!cmd.isBuiltIn) {
+                                        Spacer(Modifier.width(10.dp))
+                                        Text(
+                                            text = cmd.source.ifEmpty { "Tuỳ chỉnh" },
+                                            color = TextMuted,
+                                            fontSize = TextSize.caption,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.widthIn(max = 140.dp),
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
         }
     }
 }
+
+/** Khung bảng nổi trên ô nhập: nằm đè lên nội dung nên cần viền mảnh để tách lớp. */
+private fun Modifier.popupPanel(): Modifier {
+    val shape = RoundedCornerShape(Radius.lg)
+    return this
+        .clip(shape)
+        .background(PanelBg)
+        .border(1.dp, Hairline, shape)
+}
+
+@Composable
+private fun PopupHeader(
+    title: String,
+    detail: String,
+    loading: Boolean,
+    onDismiss: () -> Unit,
+    detailMono: Boolean = false,
+    dot: Color? = null,
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .padding(start = 16.dp, end = 2.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            text = title,
+            color = TextSecondary,
+            fontSize = TextSize.caption,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false,
+        )
+        Spacer(Modifier.width(10.dp))
+        if (dot != null) {
+            StatusDot(dot, size = 6.dp)
+            Spacer(Modifier.width(6.dp))
+        }
+        Text(
+            text = detail,
+            color = TextMuted,
+            fontSize = TextSize.caption,
+            fontFamily = if (detailMono) MonoFont else AppFont,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+        if (loading) {
+            Spacer(Modifier.width(8.dp))
+            SpinningRing(color = TextMuted, size = 13.dp, stroke = 1.8.dp)
+            Spacer(Modifier.width(4.dp))
+        }
+        AppIconButton(Ic.CLOSE, onClick = onDismiss, size = 40.dp, iconSize = 16.dp, contentDescription = "Đóng")
+    }
+}
+
+@Composable
+private fun PopupNotice(text: String) {
+    Text(
+        text = text,
+        color = TextMuted,
+        fontSize = TextSize.body,
+        lineHeight = 20.sp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 16.dp, vertical = 14.dp),
+    )
+}
+
+// ───────────────────────────── Hộp thoại cho lệnh /status ─────────────────────────────
 
 @Composable
 fun SlashStatusDialog(
@@ -536,121 +703,92 @@ fun SlashStatusDialog(
     onDismiss: () -> Unit,
 ) {
     val vis = agentVisualFor(agentId)
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.INFO, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Trạng thái phiên (/status)",
-                        color = TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = sessionTitle,
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 12.dp, bg = CodeSurface)
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-                StatusKVRow("Agent", "${vis.displayName} ($agentId)")
-                StatusKVRow("Model", model.ifEmpty { "(mặc định agent)" })
-                StatusKVRow("Phiên ID", sessionId ?: "(chưa khởi tạo)")
-                StatusKVRow("Trạng thái", sessionState.uppercase())
-                StatusKVRow("Thư mục (cwd)", cwd)
-                StatusKVRow("Số mục timeline", "$messageCount")
-                StatusKVRow(
-                    "Kết nối Daemon",
-                    when {
-                        sseConnected -> "SSE trực tuyến (Đã nối)"
-                        healthOk -> "HTTP Sẵn sàng"
-                        else -> "Mất kết nối"
-                    },
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(38.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .clickable {
-                            onDismiss()
-                            onSendStatusToCli()
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Gửi /status tới CLI",
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .height(38.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ClaudeAmber)
-                        .clickable(onClick = onDismiss)
-                        .padding(horizontal = 16.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Đóng",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
+    AppDialog(
+        title = "Trạng thái phiên",
+        onDismiss = onDismiss,
+        subtitle = sessionTitle,
+        actions = {
+            AppButton("Đóng", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(
+                label = "Gửi /status tới CLI",
+                onClick = {
+                    onDismiss()
+                    onSendStatusToCli()
+                },
+                kind = ButtonKind.Primary,
+            )
+        },
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            StatusKVRow("Agent", vis.displayName, dot = vis.tint)
+            StatusKVRow("Model", model.ifEmpty { "Mặc định của agent" }, mono = model.isNotEmpty())
+            StatusKVRow("Mã phiên", sessionId ?: "Chưa khởi tạo", mono = sessionId != null)
+            StatusKVRow("Trạng thái", sessionStateLabel(sessionState))
+            StatusKVRow("Thư mục", cwd, mono = true)
+            StatusKVRow("Số mục hội thoại", "$messageCount")
+            StatusKVRow(
+                label = "Kết nối daemon",
+                value = when {
+                    sseConnected -> "Đã nối"
+                    healthOk -> "Sẵn sàng, chưa nối luồng"
+                    else -> "Mất kết nối"
+                },
+                dot = when {
+                    sseConnected -> StatusGreen
+                    healthOk -> StatusAmber
+                    else -> DangerRed
+                },
+            )
         }
     }
 }
 
+private fun sessionStateLabel(state: String): String = when (state.trim().lowercase()) {
+    "running" -> "Đang chạy"
+    "stopping" -> "Đang dừng"
+    "compacting" -> "Đang thu gọn ngữ cảnh"
+    "error" -> "Có lỗi"
+    "idle" -> "Đang rảnh"
+    "" -> "Chưa rõ"
+    else -> state
+}
+
 @Composable
-private fun StatusKVRow(label: String, value: String) {
+private fun StatusKVRow(
+    label: String,
+    value: String,
+    mono: Boolean = false,
+    dot: Color? = null,
+) {
     Row(
         modifier = Modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
             text = label,
             color = TextMuted,
-            fontSize = 12.sp,
-        )
-        Spacer(Modifier.width(10.dp))
-        Text(
-            text = value,
-            color = TextPrimary,
-            fontSize = 12.sp,
-            fontFamily = FontFamily.Monospace,
-            fontWeight = FontWeight.SemiBold,
+            fontSize = TextSize.body,
             maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
+            softWrap = false,
         )
+        Spacer(Modifier.width(16.dp))
+        Row(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (dot != null) {
+                StatusDot(dot, size = 7.dp)
+                Spacer(Modifier.width(7.dp))
+            }
+            Text(
+                text = value,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                fontFamily = if (mono) MonoFont else AppFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }

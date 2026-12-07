@@ -1,5 +1,12 @@
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND } from './base.mjs';
+import {
+  spawnAsThanh,
+  stopProcess,
+  findBinaryInPath,
+  SYSTEM_PROMPT_APPEND,
+  normalizeTodoItems,
+  emitTodosIfChanged
+} from './base.mjs';
 import { evaluatePolicy, summarizeToolUse, normalizeToolName } from '../agent-policy.mjs';
 
 export const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
@@ -16,8 +23,42 @@ export const DEFAULT_CLAUDE_MODELS = [
 ];
 
 export function claudePermissionMode(mode = 'auto') {
-  // The daemon owns mode decisions; native bypass would suppress live callbacks.
-  return 'default';
+  // Keep native gate in default for non-plan modes so the daemon owns live mode switches;
+  // use native 'plan' mode so Claude actually plans and invokes ExitPlanMode.
+  return mode === 'plan' ? 'plan' : 'default';
+}
+
+export function formatClaudeQuestionAnswers(questions = [], rawAnswers = {}) {
+  const answers = {};
+  const input = rawAnswers && typeof rawAnswers === 'object' && !Array.isArray(rawAnswers) ? rawAnswers : {};
+  for (const [k, v] of Object.entries(input)) {
+    answers[k] = Array.isArray(v)
+      ? v.map((x) => String(x ?? '')).filter(Boolean).join(', ')
+      : String(v ?? '');
+  }
+  if (Array.isArray(questions)) {
+    for (const q of questions) {
+      if (!q || typeof q !== 'object' || !q.question) continue;
+      if (!Object.hasOwn(answers, q.question)) {
+        const fallback = (q.id && Object.hasOwn(input, q.id) ? input[q.id] : undefined)
+          ?? (q.header && Object.hasOwn(input, q.header) ? input[q.header] : undefined);
+        if (fallback !== undefined) {
+          answers[q.question] = Array.isArray(fallback)
+            ? fallback.map((x) => String(x ?? '')).filter(Boolean).join(', ')
+            : String(fallback ?? '');
+        }
+      }
+    }
+  }
+  return answers;
+}
+
+export function extractExitPlanText(input = {}, fallbackText = '') {
+  const obj = input && typeof input === 'object' ? input : {};
+  for (const key of ['plan', 'text', 'content', 'markdown']) {
+    if (typeof obj[key] === 'string' && obj[key].trim()) return obj[key];
+  }
+  return String(fallbackText || '');
 }
 
 export function resolveClaudeAutoCompact(session, settings = {}) {
@@ -121,6 +162,188 @@ export function extractToolResultInfo(block) {
   };
 }
 
+export function parseClaudeInitMetadata(obj = {}) {
+  if (!obj || typeof obj !== 'object') return null;
+  const hasAny = Array.isArray(obj.slash_commands)
+    || Array.isArray(obj.skills)
+    || Array.isArray(obj.agents)
+    || Array.isArray(obj.terminal_slash_commands);
+  if (!hasAny) return null;
+
+  const normalizeList = (raw) => {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const item of raw) {
+      let name = '';
+      let description = '';
+      if (typeof item === 'string') {
+        name = item.replace(/^\/+/, '').trim();
+      } else if (item && typeof item === 'object') {
+        name = String(item.name || item.command || item.id || '').replace(/^\/+/, '').trim();
+        if (typeof item.description === 'string') description = item.description.trim();
+      }
+      if (!name) continue;
+      const key = name.toLowerCase();
+      if (seen.has(key)) continue;
+      seen.add(key);
+      out.push(description ? { name, description } : { name });
+    }
+    return out;
+  };
+
+  const agents = Array.isArray(obj.agents)
+    ? [...new Set(
+        obj.agents
+          .map((a) => (typeof a === 'string' ? a.trim() : String(a?.name || a?.id || '').trim()))
+          .filter(Boolean)
+      )]
+    : [];
+
+  const terminalSlashCommands = Array.isArray(obj.terminal_slash_commands)
+    ? [...new Set(
+        obj.terminal_slash_commands
+          .map((c) => String(c || '').replace(/^\/+/, '').trim())
+          .filter(Boolean)
+      )]
+    : [];
+
+  return {
+    slashCommands: normalizeList(obj.slash_commands),
+    skills: normalizeList(obj.skills),
+    agents,
+    ...(terminalSlashCommands.length ? { terminalSlashCommands } : {})
+  };
+}
+
+export const TASK_PROGRESS_THROTTLE_MS = 1000;
+
+const CLAUDE_TASK_PHASES = {
+  task_started: 'started',
+  task_progress: 'progress',
+  task_updated: 'updated',
+  task_notification: 'done'
+};
+
+function nonEmptyTaskString(value) {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function nonNegativeTaskNumber(value) {
+  if (typeof value === 'number' && Number.isFinite(value) && value >= 0) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const n = Number(value);
+    if (Number.isFinite(n) && n >= 0) return n;
+  }
+  return undefined;
+}
+
+export function normalizeClaudeTaskStatus(raw, { allowRunning = true } = {}) {
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim().toLowerCase();
+  if (!s) return undefined;
+  if (s === 'completed' || s === 'complete' || s === 'done' || s === 'success' || s === 'succeeded') {
+    return 'completed';
+  }
+  if (s === 'failed' || s === 'fail' || s === 'error' || s === 'errored') {
+    return 'failed';
+  }
+  if (
+    s === 'stopped' ||
+    s === 'stop' ||
+    s === 'cancelled' ||
+    s === 'canceled' ||
+    s === 'aborted' ||
+    s === 'killed' ||
+    s === 'interrupted' ||
+    s === 'terminated'
+  ) {
+    return 'stopped';
+  }
+  if (
+    allowRunning &&
+    (s === 'running' || s === 'in_progress' || s === 'in-progress' || s === 'started' || s === 'active' || s === 'pending')
+  ) {
+    return 'running';
+  }
+  return undefined;
+}
+
+export function mapClaudeTaskSystemEvent(obj) {
+  if (!obj || typeof obj !== 'object') return null;
+  const phase = CLAUDE_TASK_PHASES[obj.subtype];
+  if (!phase) return null;
+
+  const patch = obj.subtype === 'task_updated' && obj.patch && typeof obj.patch === 'object' ? obj.patch : null;
+  const usage = (patch?.usage && typeof patch.usage === 'object' ? patch.usage : null)
+    || (obj.usage && typeof obj.usage === 'object' ? obj.usage : null);
+
+  const taskId = nonEmptyTaskString(obj.task_id) ?? nonEmptyTaskString(patch?.task_id);
+  const toolUseId = nonEmptyTaskString(obj.tool_use_id) ?? nonEmptyTaskString(patch?.tool_use_id);
+  const description = nonEmptyTaskString(patch?.description) ?? nonEmptyTaskString(obj.description);
+  const subagentType = nonEmptyTaskString(patch?.subagent_type) ?? nonEmptyTaskString(obj.subagent_type);
+  const background = typeof patch?.is_backgrounded === 'boolean'
+    ? patch.is_backgrounded
+    : typeof obj.is_backgrounded === 'boolean'
+      ? obj.is_backgrounded
+      : undefined;
+
+  let status;
+  if (obj.subtype === 'task_started') {
+    status = 'running';
+  } else if (obj.subtype === 'task_notification') {
+    status = normalizeClaudeTaskStatus(obj.status, { allowRunning: false });
+  } else if (obj.subtype === 'task_updated') {
+    status = normalizeClaudeTaskStatus(patch?.status ?? obj.status, { allowRunning: true });
+  } else if (obj.subtype === 'task_progress') {
+    status = normalizeClaudeTaskStatus(obj.status, { allowRunning: true });
+  }
+
+  const tokens = nonNegativeTaskNumber(usage?.total_tokens);
+  const toolUses = nonNegativeTaskNumber(usage?.tool_uses);
+  const durationMs = nonNegativeTaskNumber(usage?.duration_ms);
+  const lastTool = nonEmptyTaskString(patch?.last_tool_name) ?? nonEmptyTaskString(obj.last_tool_name);
+  const summary = nonEmptyTaskString(patch?.summary) ?? nonEmptyTaskString(obj.summary);
+
+  const event = { type: 'task', phase };
+  if (taskId !== undefined) event.taskId = taskId;
+  if (toolUseId !== undefined) event.toolUseId = toolUseId;
+  if (description !== undefined) event.description = description;
+  if (subagentType !== undefined) event.subagentType = subagentType;
+  if (background !== undefined) event.background = background;
+  if (status !== undefined) event.status = status;
+  if (tokens !== undefined) event.tokens = tokens;
+  if (toolUses !== undefined) event.toolUses = toolUses;
+  if (durationMs !== undefined) event.durationMs = durationMs;
+  if (lastTool !== undefined) event.lastTool = lastTool;
+  if (summary !== undefined) event.summary = summary;
+
+  return event;
+}
+
+export function shouldEmitClaudeTaskEvent(session, ev, now = Date.now(), intervalMs = TASK_PROGRESS_THROTTLE_MS) {
+  if (!ev || ev.type !== 'task') return true;
+  if (!session._claudeTaskProgressAt) {
+    session._claudeTaskProgressAt = new Map();
+  }
+  const key = ev.taskId || ev.toolUseId || '';
+  if (ev.phase === 'done') {
+    if (key) session._claudeTaskProgressAt.delete(key);
+    return true;
+  }
+  if (ev.phase !== 'progress') {
+    return true;
+  }
+  const lastAt = session._claudeTaskProgressAt.get(key);
+  if (lastAt !== undefined && now >= lastAt && now - lastAt < intervalMs) {
+    return false;
+  }
+  session._claudeTaskProgressAt.set(key, now);
+  return true;
+}
+
 /**
  * Pure mapper from one Claude Code stream-json stdout line (or parsed object)
  * to normalized event payloads (without seq/ts/session wrapper) and control metadata.
@@ -148,6 +371,9 @@ export function mapClaudeStreamLine(lineOrObj) {
   const events = [];
   let claudeSessionId;
   let controlRequest;
+  const rawParent = obj.parent_tool_use_id ?? obj.event?.parent_tool_use_id;
+  const parentToolUseId = typeof rawParent === 'string' && rawParent.trim() ? rawParent.trim() : undefined;
+  const parentField = parentToolUseId ? { parentToolUseId } : {};
 
   if (typeof obj.session_id === 'string' && obj.session_id) {
     claudeSessionId = obj.session_id;
@@ -155,8 +381,16 @@ export function mapClaudeStreamLine(lineOrObj) {
 
   switch (obj.type) {
     case 'system': {
-      if (obj.subtype === 'init' && typeof obj.session_id === 'string') {
-        claudeSessionId = obj.session_id;
+      if (obj.subtype === 'init') {
+        if (typeof obj.session_id === 'string') {
+          claudeSessionId = obj.session_id;
+        }
+        const claudeInit = parseClaudeInitMetadata(obj);
+        return claudeInit ? { events, claudeSessionId, claudeInit } : { events, claudeSessionId };
+      }
+      const taskEvent = mapClaudeTaskSystemEvent(obj);
+      if (taskEvent) {
+        events.push(taskEvent);
       }
       return { events, claudeSessionId };
     }
@@ -177,7 +411,8 @@ export function mapClaudeStreamLine(lineOrObj) {
         events.push({
           type: 'assistant_text',
           text: delta.text,
-          partial: true
+          partial: true,
+          ...parentField
         });
       }
       return { events, claudeSessionId };
@@ -190,7 +425,8 @@ export function mapClaudeStreamLine(lineOrObj) {
         events.push({
           type: 'assistant_text',
           text: content,
-          partial: false
+          partial: false,
+          ...parentField
         });
       } else if (Array.isArray(content)) {
         for (const block of content) {
@@ -199,7 +435,8 @@ export function mapClaudeStreamLine(lineOrObj) {
             events.push({
               type: 'assistant_text',
               text: block.text,
-              partial: false
+              partial: false,
+              ...parentField
             });
           } else if (block.type === 'tool_use') {
             const toolName = normalizeToolName(block.name);
@@ -210,8 +447,18 @@ export function mapClaudeStreamLine(lineOrObj) {
               toolUseId: String(block.id || ''),
               tool: toolName,
               input: toolInput,
-              summary: summarizeToolUse(toolName, toolInput)
+              summary: summarizeToolUse(toolName, toolInput),
+              ...parentField
             });
+            if (toolName === 'TodoWrite' && Array.isArray(toolInput.todos)) {
+              const items = normalizeTodoItems(toolInput.todos);
+              if (items) {
+                events.push({
+                  type: 'todos',
+                  items
+                });
+              }
+            }
           }
         }
       }
@@ -223,7 +470,10 @@ export function mapClaudeStreamLine(lineOrObj) {
       if (Array.isArray(content)) {
         for (const block of content) {
           if (block && typeof block === 'object' && block.type === 'tool_result') {
-            events.push(extractToolResultInfo(block));
+            events.push({
+              ...extractToolResultInfo(block),
+              ...parentField
+            });
           }
         }
       }
@@ -372,6 +622,57 @@ export function createClaudeAdapter(ctx) {
       return;
     }
 
+    if (toolName === 'AskUserQuestion') {
+      const questions = Array.isArray(input.questions) ? input.questions : [];
+      const resolution = await ctx.requestUserQuestion(session, { questions });
+      if (resolution.cancelled) {
+        writeToClaudeStdin(
+          session,
+          buildControlResponse(requestId, 'deny', {
+            message: resolution.reason || 'Câu hỏi đã bị huỷ'
+          })
+        );
+        return;
+      }
+      const claudeAnswers = formatClaudeQuestionAnswers(questions, resolution.answers);
+      writeToClaudeStdin(
+        session,
+        buildControlResponse(requestId, 'allow', {
+          updatedInput: { ...input, answers: claudeAnswers }
+        })
+      );
+      return;
+    }
+
+    if (toolName === 'ExitPlanMode') {
+      const text = extractExitPlanText(input, session.lastAssistantText || '');
+      const steps = Array.isArray(input.steps) && input.steps.length > 0 ? input.steps : undefined;
+      const resolution = await ctx.requestPlanDecision(session, {
+        text,
+        ...(steps ? { steps } : {})
+      });
+      if (resolution.decision === 'approve') {
+        writeToClaudeStdin(
+          session,
+          buildControlResponse(requestId, 'allow', { updatedInput: input })
+        );
+      } else {
+        const feedback = typeof resolution.feedback === 'string' && resolution.feedback.trim()
+          ? resolution.feedback.trim()
+          : '';
+        const message = resolution.cancelled
+          ? (resolution.reason || 'Phiên đã dừng')
+          : feedback
+            ? `Người dùng yêu cầu sửa kế hoạch: ${feedback}`
+            : 'Người dùng từ chối kế hoạch, hãy tiếp tục lập kế hoạch.';
+        writeToClaudeStdin(
+          session,
+          buildControlResponse(requestId, 'deny', { message })
+        );
+      }
+      return;
+    }
+
     const mode = effectiveMode(session);
     const policy = evaluatePolicy(toolName, input, { cwd: session.cwd, mode });
 
@@ -466,8 +767,10 @@ export function createClaudeAdapter(ctx) {
       if (!session.procConfigSig || session.procConfigSig === configSig) {
         return session.proc;
       }
-      stopProcess(session);
+      const oldProc = session.proc;
+      oldProc._replaced = true;
       session.proc = null;
+      stopProcess({ proc: oldProc, stopTimer: null });
     }
 
     const args = buildClaudeArgs(session);
@@ -506,6 +809,10 @@ export function createClaudeAdapter(ctx) {
         saveSessionMeta(session);
       }
 
+      if (mapped.claudeInit) {
+        session.claudeInit = mapped.claudeInit;
+      }
+
       if (mapped.unknown) {
         appendJsonlLine(session.id, {
           _raw: true,
@@ -526,12 +833,23 @@ export function createClaudeAdapter(ctx) {
         for (const ev of mapped.events) {
           // A turn the owner stopped ends with is_error=true from Claude Code; that is not an error to show.
           if (ev.type === 'error' && session.state === 'stopping') continue;
+          if (ev.type === 'todos') {
+            emitTodosIfChanged(session, ev.items, emitEvent);
+            continue;
+          }
+          if (ev.type === 'task') {
+            const now = typeof ctx.now === 'function' ? ctx.now() : Date.now();
+            if (!shouldEmitClaudeTaskEvent(session, ev, now)) continue;
+          }
           if (ev.type === 'tool_use' && !ev.tool.startsWith('mcp__android__')) {
             nativeTools.set(ev.toolUseId, { tool: ev.tool, summary: ev.summary });
           } else if (ev.type === 'tool_result' && nativeTools.has(ev.toolUseId)) {
             auditLog.append({ type: 'tool_executed', session: session.id,
               ...nativeTools.get(ev.toolUseId), decision: ev.ok ? 'allow' : 'error', by: 'agent' });
             nativeTools.delete(ev.toolUseId);
+          }
+          if (ev.type === 'assistant_text' && !ev.partial && !ev.parentToolUseId && typeof ev.text === 'string' && ev.text) {
+            session.lastAssistantText = ev.text;
           }
           emitEvent(session, ev);
           if (ev.type === 'tool_use') {
@@ -597,13 +915,18 @@ export function createClaudeAdapter(ctx) {
     });
 
     child.on('close', (code, signal) => {
-      if (session.stopTimer) {
+      const wasReplaced = Boolean(child._replaced || (session.proc && session.proc !== child));
+      if (!wasReplaced && session.stopTimer) {
         clearTimeout(session.stopTimer);
         session.stopTimer = null;
       }
       if (session.proc === child) {
         session.proc = null;
       }
+      if (wasReplaced) {
+        return;
+      }
+      session._claudeTaskProgressAt?.clear();
       if (session._claudeCompactResolve) {
         const resolve = session._claudeCompactResolve;
         session._claudeCompactResolve = null;
@@ -686,6 +1009,7 @@ export function createClaudeAdapter(ctx) {
     resume: ensureClaudeProcess,
     stop: stopProcess,
     send(session, text) {
+      session.lastAssistantText = '';
       const payload = buildUserStreamInput(text);
       ensureClaudeProcess(session, payload);
       writeToClaudeStdin(session, payload);

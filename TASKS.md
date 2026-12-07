@@ -20,6 +20,6 @@
 - [ ] Tiếp theo THIET_KE.md mục 9 Đêm 2 (chọn model, repo/worktree): 1.2 TurboImeService gõ tiếng Việt → 1.3 adapter Codex → 1.4 adapter Gemini/opencode.
 - [ ] GĐ1 Codex/agy: daemon root + MCP Android tối thiểu + adapter Claude Code; test qua USB.
 - [ ] GĐ2 agy (UI, đọc skill design) + Codex: APK bản đầu (chat nhiều agent, STOP nổi, duyệt lệnh).
-- [ ] GĐ3 cầu CDP Brave/Chrome Android → turbo-browser-mcp.
+- [x] GĐ3 (06/12): điều khiển Chrome/Brave qua CDP ngay trong daemon (daemon/browser-tools.mjs, 7 công cụ browser_*, không mở cổng TCP, không cần turbo-browser-mcp); công tắc ở Cài đặt → Trình duyệt.
 - [ ] GĐ4 root sâu có phân quyền + nhật ký hash.
 - [ ] GĐ5 ổn định, 30 việc thật, số liệu.

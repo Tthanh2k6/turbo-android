@@ -58,3 +58,46 @@ export function stopProcess(session) {
  session.stopTimer.unref?.();
  }
 }
+
+export function normalizeTodoStatus(raw) {
+ const s = String(raw ?? '').trim().toLowerCase().replace(/[\s-]+/g, '_');
+ if (s === 'in_progress' || s === 'inprogress' || s === 'active' || s === 'running') {
+  return 'in_progress';
+ }
+ if (s === 'done' || s === 'completed' || s === 'complete' || s === 'finished' || s === 'cancelled' || s === 'canceled') {
+  return 'done';
+ }
+ return 'pending';
+}
+
+export function normalizeTodoItems(rawItems) {
+ if (!Array.isArray(rawItems)) return null;
+ const items = [];
+ for (const entry of rawItems) {
+  if (typeof entry === 'string') {
+   const text = entry.trim();
+   if (text) items.push({ text, status: 'pending' });
+   continue;
+  }
+  if (!entry || typeof entry !== 'object') continue;
+  const rawText = [entry.content, entry.text, entry.step, entry.title, entry.activeForm]
+   .find((v) => typeof v === 'string' && v.trim());
+  if (!rawText) continue;
+  items.push({
+   text: rawText.trim(),
+   status: normalizeTodoStatus(entry.status)
+  });
+ }
+ return items;
+}
+
+export function emitTodosIfChanged(session, rawItems, emitFn) {
+ const items = normalizeTodoItems(rawItems);
+ if (!items || !session || typeof emitFn !== 'function') return false;
+ const sig = JSON.stringify(items);
+ const prevSig = session._lastTodosSig ?? '[]';
+ if (sig === prevSig) return false;
+ session._lastTodosSig = sig;
+ emitFn(session, { type: 'todos', items });
+ return true;
+}

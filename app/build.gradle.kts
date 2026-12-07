@@ -14,9 +14,15 @@ android {
         targetSdk = 36
         versionCode = 1
         versionName = "0.1.0"
+        manifestPlaceholders["appLabel"] = "Turbo Android"
     }
 
     buildTypes {
+        // Bản debug cài song song với bản chính: tên gói và tên hiển thị riêng.
+        debug {
+            applicationIdSuffix = ".dev"
+            manifestPlaceholders["appLabel"] = "Turbo Android Dev"
+        }
         release {
             isMinifyEnabled = false
             signingConfig = signingConfigs.getByName("debug")

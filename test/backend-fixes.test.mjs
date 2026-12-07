@@ -81,8 +81,11 @@ test('all Android aliases retain reads, mutation rules and hard denials', () => 
 
 test('read-like builtins and other MCP servers follow effective mode', () => {
   for (const tool of ['ToolSearch', 'Skill', 'TaskOutput', 'BashOutput', 'KillShell', 'KillBash', 'Monitor',
-    'ExitPlanMode', 'AskUserQuestion', 'ListMcpResourcesTool', 'ReadMcpResourceTool']) {
+    'ListMcpResourcesTool', 'ReadMcpResourceTool']) {
     for (const mode of PERMISSION_MODES) assert.equal(evaluatePolicy(tool, {}, { mode }).decision, mode === 'manual' ? 'ask' : 'allow', `${tool}/${mode}`);
+  }
+  for (const tool of ['ExitPlanMode', 'AskUserQuestion']) {
+    for (const mode of PERMISSION_MODES) assert.equal(evaluatePolicy(tool, {}, { mode }).decision, 'ask', `${tool}/${mode}`);
   }
   for (const server of ['playwright', 'chrome-devtools', 'turbo-browser']) {
     for (const separator of ['__', '_']) {

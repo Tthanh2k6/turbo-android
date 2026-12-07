@@ -3,7 +3,6 @@ package vn.trungthanh.turboandroid
 import android.content.Intent
 import android.net.Uri
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
@@ -24,9 +23,7 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -35,17 +32,16 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -76,9 +72,26 @@ fun PullRequestsWorkspacePane(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var prList by remember { mutableStateOf<List<GitHubPrSummary>>(emptyList()) }
+    var prList by remember(activeRepoPath) { mutableStateOf<List<GitHubPrSummary>>(emptyList()) }
     var loadingList by remember { mutableStateOf(false) }
+    // Lỗi tải danh sách giữ riêng để không trùng với trạng thái "không có PR" (PR-1)
+    var listError by remember(activeRepoPath) { mutableStateOf<String?>(null) }
     var filterOpenOnly by rememberSaveable { mutableStateOf(true) }
+
+    // Nháp form Tạo PR: giữ ở cấp panel (rememberSaveable theo kho) nên còn nguyên khi chuyển
+    // màn, khi về danh sách trên màn hẹp hoặc khi mở xem một PR khác. null = chưa sửa, theo giá trị gợi ý.
+    // Bản lưu vào Bundle cắt ở PR_DRAFT_SAVE_LIMIT ký tự để không vượt giới hạn giao dịch Binder.
+    var draftTitle by rememberSaveable(activeRepoPath, stateSaver = CappedDraftSaver) { mutableStateOf<String?>(null) }
+    var draftBody by rememberSaveable(activeRepoPath, stateSaver = CappedDraftSaver) { mutableStateOf<String?>(null) }
+    var draftBase by rememberSaveable(activeRepoPath, stateSaver = CappedDraftSaver) { mutableStateOf<String?>(null) }
+    var draftIsDraft by rememberSaveable(activeRepoPath) { mutableStateOf(false) }
+
+    fun clearCreateDraft() {
+        draftTitle = null
+        draftBody = null
+        draftBase = null
+        draftIsDraft = false
+    }
 
     var selectedPrNumber by rememberSaveable(activeRepoPath) { mutableStateOf<Int?>(null) }
     var selectedPrDetail by remember { mutableStateOf<GitHubPrDetail?>(null) }
@@ -140,6 +153,7 @@ fun PullRequestsWorkspacePane(
             loadingList = false
             res.onSuccess { list ->
                 prList = list
+                listError = null
                 val curNum = selectedPrNumber
                 when {
                     curNum != null && list.any { it.number == curNum } -> {
@@ -150,7 +164,9 @@ fun PullRequestsWorkspacePane(
                     }
                 }
             }.onFailure { err ->
-                onErrorNotice("Không tải được danh sách Pull Request: ${err.message}")
+                // Hiện tại chỗ trong cột danh sách (EmptyState hoặc InlineNotice kèm "Thử lại"),
+                // không đẩy thêm lên thanh lỗi chung của màn Git để khỏi báo hai lần.
+                listError = err.message?.trim().orEmpty().ifEmpty { "Lỗi không rõ" }
             }
         }
     }
@@ -218,17 +234,18 @@ fun PullRequestsWorkspacePane(
             submittingPr = false
             res.onSuccess { created ->
                 showCreateForm = false
+                clearCreateDraft()
                 if (created.job != null) {
-                    onOpenJob(created.job, "Tạo Pull Request (${currentBranch.ifEmpty { "HEAD" }} → $baseBranch)")
+                    onOpenJob(created.job, "Tạo PR (${currentBranch.ifEmpty { "HEAD" }} → $baseBranch)")
                 } else {
-                    onStatusNotice("Đã tạo Pull Request thành công")
+                    onStatusNotice("Đã tạo PR")
                     loadPrList(autoSelectFirst = true)
                     if (created.number != null) {
                         loadPrDetail(created.number)
                     }
                 }
             }.onFailure { err ->
-                onErrorNotice("Tạo Pull Request thất bại: ${err.message}")
+                onErrorNotice("Tạo PR thất bại: ${err.message}")
             }
         }
     }
@@ -248,10 +265,9 @@ fun PullRequestsWorkspacePane(
         if (isWide || showLeftOnCompact) {
             PullRequestsListLeftPane(
                 prs = visiblePrs,
-                totalCount = prList.size,
                 loading = loadingList,
+                listError = listError,
                 filterOpenOnly = filterOpenOnly,
-                currentBranch = currentBranch,
                 selectedPrNumber = if (showCreateForm) null else selectedPrNumber,
                 isCreatingPr = showCreateForm,
                 onToggleFilterOpen = { filterOpenOnly = !filterOpenOnly },
@@ -284,10 +300,19 @@ fun PullRequestsWorkspacePane(
                             recentCommits = commitLog,
                             branches = branches,
                             submitting = submittingPr,
+                            titleInput = draftTitle,
+                            onTitleInputChange = { draftTitle = it },
+                            bodyInput = draftBody,
+                            onBodyInputChange = { draftBody = it },
+                            baseInput = draftBase,
+                            onBaseInputChange = { draftBase = it },
+                            isDraft = draftIsDraft,
+                            onIsDraftChange = { draftIsDraft = it },
                             onSubmit = { title, body, base, draft ->
                                 performCreatePr(title, body, base, draft)
                             },
                             onCancel = {
+                                clearCreateDraft()
                                 showCreateForm = false
                                 if (!isWide) onRequestShowListOnCompact()
                             },
@@ -310,8 +335,7 @@ fun PullRequestsWorkspacePane(
                     }
 
                     else -> {
-                        EmptyPullRequestSelectionCard(
-                            currentBranch = currentBranch.ifEmpty { "HEAD" },
+                        EmptyPullRequestSelection(
                             onOpenCreatePr = {
                                 showCreateForm = true
                                 onRequestShowDetailOnCompact()
@@ -329,10 +353,9 @@ fun PullRequestsWorkspacePane(
 @Composable
 private fun PullRequestsListLeftPane(
     prs: List<GitHubPrSummary>,
-    totalCount: Int,
     loading: Boolean,
+    listError: String?,
     filterOpenOnly: Boolean,
-    currentBranch: String,
     selectedPrNumber: Int?,
     isCreatingPr: Boolean,
     onToggleFilterOpen: () -> Unit,
@@ -344,134 +367,85 @@ private fun PullRequestsListLeftPane(
     Column(
         modifier = modifier
             .background(PanelBg)
-            .padding(horizontal = 12.dp, vertical = 10.dp),
+            .padding(12.dp),
     ) {
-        // Nút Tạo PR từ nhánh hiện tại
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(38.dp)
-                .clip(RoundedCornerShape(10.dp))
-                .background(if (isCreatingPr) ElevatedSurface else ClaudeAmber)
-                .border(
-                    1.dp,
-                    ClaudeAmber,
-                    RoundedCornerShape(10.dp),
-                )
-                .clickable(onClick = onOpenCreatePrForm)
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            LineIcon(
-                d = Ic.PLUS,
-                color = if (isCreatingPr) ClaudeAmber else Color(0xFF0B0C0E),
-                size = 14.dp,
-                stroke = 2.2.dp,
-            )
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Tạo PR từ nhánh ${currentBranch.ifEmpty { "hiện tại" }}",
-                color = if (isCreatingPr) ClaudeAmber else Color(0xFF0B0C0E),
-                fontSize = 12.5.sp,
-                fontWeight = FontWeight.Bold,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
-        }
-
-        Spacer(Modifier.height(10.dp))
-
-        // Thanh lọc Mở / Tất cả + nút Làm mới
+        // Lọc Đang mở / Tất cả, nút Tải lại và nút Tạo PR từ nhánh hiện tại
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "PULL REQUEST (${prs.size}/$totalCount)",
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.5.sp,
-                style = TextStyle(fontFeatureSettings = "tnum"),
-                modifier = Modifier.weight(1f),
+            ChoiceChip(
+                label = "Đang mở",
+                selected = filterOpenOnly,
+                onClick = { if (!filterOpenOnly) onToggleFilterOpen() },
+            )
+            ChoiceChip(
+                label = "Tất cả",
+                selected = !filterOpenOnly,
+                onClick = { if (filterOpenOnly) onToggleFilterOpen() },
             )
 
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .surfaceCard(
-                        radius = 7.dp,
-                        bg = if (filterOpenOnly) ClaudeAmber.copy(alpha = 0.16f) else CardSurface,
-                        borderColor = if (filterOpenOnly) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                    )
-                    .clickable(onClick = onToggleFilterOpen)
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = if (filterOpenOnly) "Đang mở" else "Tất cả",
-                    color = if (filterOpenOnly) ClaudeAmber else TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+            Spacer(Modifier.weight(1f))
 
-            Spacer(Modifier.width(6.dp))
-
-            Box(
-                modifier = Modifier
-                    .size(26.dp)
-                    .surfaceCard(radius = 7.dp, bg = CardSurface)
-                    .clickable(onClick = onRefresh),
-                contentAlignment = Alignment.Center,
-            ) {
-                if (loading) {
-                    SpinningRing(color = ClaudeAmber, size = 12.dp, stroke = 1.6.dp)
-                } else {
-                    LineIcon(Ic.REFRESH, TextSecondary, size = 13.dp)
+            if (loading) {
+                Box(
+                    modifier = Modifier.size(44.dp),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    SpinningRing(color = TextMuted, size = 16.dp, stroke = 1.8.dp)
                 }
+            } else {
+                AppIconButton(Ic.REFRESH, onClick = onRefresh, contentDescription = "Tải lại danh sách PR")
             }
+            Spacer(Modifier.width(4.dp))
+            AppButton(
+                label = "Tạo PR",
+                onClick = onOpenCreatePrForm,
+                kind = if (isCreatingPr) ButtonKind.Tonal else ButtonKind.Primary,
+                icon = Ic.PLUS,
+                compact = true,
+            )
         }
 
         Spacer(Modifier.height(8.dp))
 
         if (loading && prs.isEmpty()) {
-            Row(Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
-                SpinningRing(color = ClaudeAmber, size = 15.dp)
-                Spacer(Modifier.width(8.dp))
-                Text("Đang tải danh sách PR từ GitHub…", color = TextSecondary, fontSize = 12.sp)
-            }
-        } else if (prs.isEmpty()) {
-            Box(
+            PrLoadingRow("Đang tải danh sách PR…", Modifier.padding(horizontal = 10.dp, vertical = 12.dp))
+        } else if (listError != null && prs.isEmpty()) {
+            // Lỗi tải khác hẳn danh sách trống: nói rõ lý do và cho thử lại
+            EmptyState(
+                title = "Không tải được PR",
+                hint = prListErrorHint(listError),
+                icon = Ic.ALERT,
                 modifier = Modifier
                     .weight(1f)
-                    .fillMaxWidth()
-                    .padding(16.dp),
-                contentAlignment = Alignment.Center,
-            ) {
-                Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                    LineIcon(Ic.GIT_PR, TextMuted, size = 24.dp)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = if (filterOpenOnly) "Chưa có Pull Request nào đang mở" else "Không tìm thấy Pull Request nào",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Bấm nút Tạo PR ở trên để mở Pull Request từ nhánh $currentBranch.",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                    )
-                }
-            }
+                    .fillMaxWidth(),
+                action = {
+                    AppButton("Thử lại", onClick = onRefresh, kind = ButtonKind.Tonal, icon = Ic.REFRESH)
+                },
+            )
+        } else if (prs.isEmpty()) {
+            EmptyState(
+                title = if (filterOpenOnly) "Không có PR nào đang mở" else "Chưa có PR nào",
+                icon = Ic.GIT_PR,
+                modifier = Modifier
+                    .weight(1f)
+                    .fillMaxWidth(),
+            )
         } else {
+            if (listError != null) {
+                // Còn danh sách cũ: giữ lại, báo lỗi tải lại ngay trên đầu
+                InlineNotice(
+                    text = "Không tải lại được danh sách PR. ${prListErrorHint(listError)}",
+                    kind = NoticeKind.Error,
+                    onRetry = onRefresh,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
             LazyColumn(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
-                contentPadding = PaddingValues(bottom = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp),
+                contentPadding = PaddingValues(bottom = 16.dp),
             ) {
                 items(prs, key = { it.number }) { pr ->
                     PullRequestListRow(
@@ -486,143 +460,154 @@ private fun PullRequestsListLeftPane(
 }
 
 @Composable
+private fun PrLoadingRow(text: String, modifier: Modifier = Modifier) {
+    Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {
+        SpinningRing(color = TextMuted, size = 14.dp, stroke = 1.8.dp)
+        Spacer(Modifier.width(10.dp))
+        Text(text, color = TextMuted, fontSize = TextSize.body)
+    }
+}
+
+/** Một câu gợi ý bước tiếp theo khi tải danh sách PR lỗi: chưa đăng nhập gh hay lỗi mạng/khác. */
+private fun prListErrorHint(error: String): String {
+    val lower = error.lowercase()
+    val authLike = listOf("auth", "login", "logged", "401", "credential", "token", "đăng nhập")
+        .any { lower.contains(it) }
+    return if (authLike) {
+        "Chưa đăng nhập GitHub. Đăng nhập trong Cài đặt › GitHub rồi thử lại."
+    } else {
+        "Kiểm tra mạng và đăng nhập GitHub (Cài đặt › GitHub). Chi tiết: ${error.take(140)}"
+    }
+}
+
+@Composable
 private fun PullRequestListRow(
     pr: GitHubPrSummary,
     selected: Boolean,
     onClick: () -> Unit,
 ) {
-    val (checkColor, checkLabel) = prCheckVisual(pr)
+    val check = prCheckVisual(pr)
     val (stateColor, stateLabel) = prStateVisual(pr.state, pr.isDraft)
+    val age = formatRelativeAge(pr.updatedAt).ifEmpty { pr.updatedAt.take(10) }
 
-    Column(
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .surfaceCard(
-                radius = 11.dp,
-                bg = if (selected) ElevatedSurface else CardSurface,
-                borderColor = if (selected) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-            )
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (selected) ElevatedSurface else Color.Transparent)
             .clickable(onClick = onClick)
-            .padding(horizontal = 11.dp, vertical = 9.dp),
+            .padding(horizontal = 10.dp, vertical = 8.dp),
+        verticalAlignment = Alignment.Top,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // Số PR (#42)
+        Column(Modifier.weight(1f)) {
             Text(
-                text = "#${pr.number}",
-                color = ClaudeAmber,
-                fontSize = 12.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                style = TextStyle(fontFeatureSettings = "tnum"),
+                text = pr.title,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                fontWeight = FontWeight.Medium,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
             )
-
-            Spacer(Modifier.width(7.dp))
-
-            // Nhãn trạng thái Mở / Nháp / Đã gộp / Đã đóng
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(stateColor.copy(alpha = 0.15f))
-                    .padding(horizontal = 6.dp, vertical = 1.5.dp),
-            ) {
+            Spacer(Modifier.height(2.dp))
+            // Dòng phụ: #số · nhánh nguồn · thời gian cập nhật
+            Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
-                    text = stateLabel,
-                    color = stateColor,
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
+                    text = if (pr.headRefName.isNotEmpty()) "#${pr.number} · " else "#${pr.number}",
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    maxLines = 1,
+                    softWrap = false,
                 )
+                if (pr.headRefName.isNotEmpty()) {
+                    Text(
+                        text = pr.headRefName,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+                if (age.isNotEmpty()) {
+                    Text(
+                        text = " · $age",
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
             }
-
-            Spacer(Modifier.width(8.dp))
-
-            // Chấm trạng thái CI Check (Check status dot theo SPEC_V4)
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(CodeSurface)
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                StatusDot(color = checkColor, size = 7.dp)
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = checkLabel,
-                    color = checkColor,
-                    fontSize = 10.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.SemiBold,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
-                )
-            }
-
-            Spacer(Modifier.weight(1f))
-
-            Text(
-                text = formatRelativeAge(pr.updatedAt).ifEmpty { pr.updatedAt.take(10) },
-                color = TextMuted,
-                fontSize = 10.5.sp,
-                fontFamily = FontFamily.Monospace,
-            )
         }
 
-        Spacer(Modifier.height(5.dp))
+        Spacer(Modifier.width(8.dp))
 
-        Text(
-            text = pr.title,
-            color = TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.SemiBold,
-            maxLines = 2,
-            overflow = TextOverflow.Ellipsis,
-        )
-
-        if (pr.headRefName.isNotEmpty()) {
-            Spacer(Modifier.height(4.dp))
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                LineIcon(Ic.GIT_BRANCH, TextMuted, size = 12.dp)
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = buildString {
-                        append(pr.headRefName)
-                        if (pr.baseRefName.isNotEmpty()) append(" → ${pr.baseRefName}")
-                        if (pr.author.isNotEmpty()) append(" · @${pr.author}")
-                    },
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+        // Icon trạng thái CI + nhãn Mở / Nháp / Đã gộp / Đã đóng
+        Row(
+            modifier = Modifier.height(20.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            if (check.icon != null) {
+                LineIcon(check.icon, check.color, size = 14.dp, stroke = 2.dp)
+                // Lỗi/đang chạy kèm chữ ngắn, không chỉ dựa vào màu icon (PR-6)
+                if (pr.checkState == "failure" || pr.checkState == "pending") {
+                    Spacer(Modifier.width(4.dp))
+                    Text(
+                        text = check.label,
+                        color = TextSecondary,
+                        fontSize = TextSize.caption,
+                        lineHeight = 16.sp,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
+                }
+                Spacer(Modifier.width(6.dp))
             }
+            Badge(stateLabel, color = stateColor)
         }
     }
 }
 
-private fun prCheckVisual(pr: GitHubPrSummary): Pair<Color, String> {
+private data class PrCheckVisual(
+    val icon: String?,
+    val color: Color,
+    val label: String,
+)
+
+private fun prCheckVisual(pr: GitHubPrSummary): PrCheckVisual {
     return when (pr.checkState) {
-        "success" -> {
-            val lbl = if (pr.checksTotal > 0) "${pr.checksPassed}/${pr.checksTotal} đạt" else "CI đạt"
-            StatusGreen to lbl
-        }
-        "failure" -> {
-            val lbl = if (pr.checksFailed > 0) "${pr.checksFailed} lỗi" else "CI lỗi"
-            DangerRed to lbl
-        }
-        "pending" -> {
-            val lbl = if (pr.checksPending > 0) "${pr.checksPending} chờ" else "Đang chạy"
-            StatusAmber to lbl
-        }
-        else -> TextMuted to "Không check"
+        "success" -> PrCheckVisual(
+            icon = Ic.CHECK,
+            color = StatusGreen,
+            label = if (pr.checksTotal > 0) "${pr.checksPassed}/${pr.checksTotal} đạt" else "CI đạt",
+        )
+        "failure" -> PrCheckVisual(
+            icon = Ic.CLOSE,
+            color = DangerRed,
+            label = if (pr.checksFailed > 0) "${pr.checksFailed} lỗi" else "CI lỗi",
+        )
+        "pending" -> PrCheckVisual(
+            icon = Ic.CLOCK,
+            color = StatusAmber,
+            label = if (pr.checksPending > 0) "${pr.checksPending} chờ" else "CI đang chạy",
+        )
+        else -> PrCheckVisual(icon = null, color = TextMuted, label = "")
     }
 }
 
 private fun prStateVisual(state: String, isDraft: Boolean): Pair<Color, String> {
     if (isDraft) return TextSecondary to "Nháp"
-    return when (state.uppercase()) {
-        "OPEN" -> StatusGreen to "Mở"
-        "MERGED" -> Color(0xFFA78BFA) to "Đã gộp"
-        "CLOSED" -> DangerRed to "Đã đóng"
-        else -> ClaudeAmber to state
+    return when (state.lowercase()) {
+        "open" -> StatusGreen to "Mở"
+        // Đã gộp là trạng thái kết thúc trung tính; accent chỉ dành cho hành động chính
+        "merged" -> TextSecondary to "Đã gộp"
+        "closed" -> DangerRed to "Đã đóng"
+        else -> TextSecondary to state.lowercase()
     }
 }
 
@@ -642,18 +627,14 @@ private fun PullRequestDetailRightPane(
 ) {
     if (summary == null && loading) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                SpinningRing(color = ClaudeAmber, size = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Text("Đang tải chi tiết Pull Request…", color = TextSecondary, fontSize = 13.sp)
-            }
+            PrLoadingRow("Đang tải PR…")
         }
         return
     }
 
     val pr = detail?.summary ?: summary ?: return
     val (stateColor, stateLabel) = prStateVisual(pr.state, pr.isDraft)
-    val (checkColor, checkLabel) = prCheckVisual(pr)
+    val check = prCheckVisual(pr)
 
     var detailTab by rememberSaveable(pr.number) { mutableStateOf("overview") } // "overview" | "checks" | "reviews" | "files"
 
@@ -672,186 +653,133 @@ private fun PullRequestDetailRightPane(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(CardSurface)
-                .padding(horizontal = 16.dp, vertical = 12.dp),
+                .padding(start = 16.dp, end = 12.dp, top = 10.dp, bottom = 8.dp),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(verticalAlignment = Alignment.Top) {
                 if (showBackToList) {
-                    Box(
-                        modifier = Modifier
-                            .size(30.dp)
-                            .surfaceCard(radius = 8.dp, bg = PanelBg)
-                            .clickable(onClick = onBackToList),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LineIcon(Ic.BACK, TextPrimary, size = 15.dp)
-                    }
-                    Spacer(Modifier.width(8.dp))
+                    AppIconButton(Ic.BACK, onClick = onBackToList, contentDescription = "Về danh sách PR")
+                    Spacer(Modifier.width(4.dp))
                 }
 
                 Text(
-                    text = "#${pr.number}",
-                    color = ClaudeAmber,
-                    fontSize = 16.sp,
-                    fontFamily = FontFamily.Monospace,
-                    fontWeight = FontWeight.Bold,
+                    text = pr.title,
+                    color = TextPrimary,
+                    fontSize = TextSize.title,
+                    lineHeight = 23.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier
+                        .weight(1f)
+                        .padding(top = 10.dp),
                 )
-                Spacer(Modifier.width(8.dp))
-                Box(
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(stateColor.copy(alpha = 0.16f))
-                        .padding(horizontal = 8.dp, vertical = 2.dp),
-                ) {
-                    Text(
-                        text = stateLabel,
-                        color = stateColor,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-                Spacer(Modifier.width(8.dp))
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    modifier = Modifier
-                        .clip(RoundedCornerShape(6.dp))
-                        .background(CodeSurface)
-                        .padding(horizontal = 8.dp, vertical = 3.dp),
-                ) {
-                    StatusDot(checkColor, size = 7.dp)
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = checkLabel,
-                        color = checkColor,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
 
-                Spacer(Modifier.weight(1f))
+                Spacer(Modifier.width(8.dp))
 
-                // Nút Checkout PR
-                Row(
-                    modifier = Modifier
-                        .height(32.dp)
-                        .surfaceCard(radius = 8.dp, bg = PanelBg)
-                        .clickable(enabled = !checkingOut, onClick = onCheckoutPr)
-                        .padding(horizontal = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    if (checkingOut) {
-                        SpinningRing(color = ClaudeAmber, size = 13.dp, stroke = 1.8.dp)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (loading) {
+                        Box(
+                            modifier = Modifier.size(44.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            SpinningRing(color = TextMuted, size = 16.dp, stroke = 1.8.dp)
+                        }
                     } else {
-                        LineIcon(Ic.GIT_BRANCH, ClaudeAmber, size = 14.dp)
+                        AppIconButton(Ic.REFRESH, onClick = onRefresh, contentDescription = "Tải lại PR")
                     }
-                    Spacer(Modifier.width(5.dp))
-                    Text(
-                        text = "Checkout PR",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold,
+
+                    // Nút "Mở trên GitHub" (theo SPEC_V4)
+                    if (pr.url.isNotEmpty()) {
+                        AppIconButton(Ic.EXTERNAL_LINK, onClick = { onOpenUrl(pr.url) }, contentDescription = "Mở trên GitHub")
+                    }
+
+                    Spacer(Modifier.width(4.dp))
+
+                    // Nút Checkout PR
+                    AppButton(
+                        label = "Checkout",
+                        onClick = onCheckoutPr,
+                        icon = Ic.GIT_BRANCH,
+                        loading = checkingOut,
+                        compact = true,
                     )
                 }
+            }
 
-                Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.height(6.dp))
 
-                // Nút "Mở trên GitHub" (theo SPEC_V4)
-                if (pr.url.isNotEmpty()) {
-                    Row(
-                        modifier = Modifier
-                            .height(32.dp)
-                            .clip(RoundedCornerShape(8.dp))
-                            .background(ClaudeAmber)
-                            .clickable { onOpenUrl(pr.url) }
-                            .padding(horizontal = 11.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LineIcon(Ic.EXTERNAL_LINK, Color(0xFF0B0C0E), size = 13.dp, stroke = 2.1.dp)
-                        Spacer(Modifier.width(5.dp))
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Badge(stateLabel, color = stateColor)
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "#${pr.number}",
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    maxLines = 1,
+                    softWrap = false,
+                )
+                if (pr.headRefName.isNotEmpty()) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        text = if (pr.baseRefName.isNotEmpty()) "${pr.headRefName} → ${pr.baseRefName}" else pr.headRefName,
+                        color = TextSecondary,
+                        fontSize = TextSize.caption,
+                        fontFamily = MonoFont,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f, fill = false),
+                    )
+                }
+            }
+
+            val byline = listOf(pr.author, formatRelativeAge(pr.updatedAt))
+                .filter { it.isNotEmpty() }
+                .joinToString(" · ")
+            if (byline.isNotEmpty() || check.icon != null) {
+                Spacer(Modifier.height(4.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    if (byline.isNotEmpty()) {
                         Text(
-                            text = "Mở trên GitHub",
-                            color = Color(0xFF0B0C0E),
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
+                            text = byline,
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
                         )
                     }
-                    Spacer(Modifier.width(6.dp))
-                }
-
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .surfaceCard(radius = 8.dp, bg = PanelBg)
-                        .clickable(onClick = onRefresh),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    if (loading) {
-                        SpinningRing(color = ClaudeAmber, size = 13.dp)
-                    } else {
-                        LineIcon(Ic.REFRESH, TextSecondary, size = 14.dp)
+                    if (check.icon != null) {
+                        if (byline.isNotEmpty()) Spacer(Modifier.width(12.dp))
+                        LineIcon(check.icon, check.color, size = 14.dp, stroke = 2.dp)
+                        Spacer(Modifier.width(5.dp))
+                        Text(
+                            text = check.label,
+                            color = TextSecondary,
+                            fontSize = TextSize.caption,
+                            maxLines = 1,
+                            softWrap = false,
+                        )
                     }
                 }
             }
 
             Spacer(Modifier.height(8.dp))
 
-            Text(
-                text = pr.title,
-                color = TextPrimary,
-                fontSize = 16.sp,
-                fontWeight = FontWeight.Bold,
-            )
-
-            Spacer(Modifier.height(4.dp))
-
-            Text(
-                text = buildString {
-                    if (pr.headRefName.isNotEmpty()) append("Nhánh: ${pr.headRefName}")
-                    if (pr.baseRefName.isNotEmpty()) append(" → ${pr.baseRefName}")
-                    if (pr.author.isNotEmpty()) append(" · Tác giả: @${pr.author}")
-                    if (pr.updatedAt.isNotEmpty()) append(" · Cập nhật: ${formatRelativeAge(pr.updatedAt)}")
-                },
-                color = TextMuted,
-                fontSize = 11.5.sp,
-                fontFamily = FontFamily.Monospace,
-            )
-
-            Spacer(Modifier.height(10.dp))
-
             // Các tab con trong PR Detail
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
+            Row(modifier = Modifier.horizontalScroll(rememberScrollState())) {
                 val reviewAndCommentCount = reviews.size + comments.size
                 val tabs = listOf(
-                    "overview" to "Tổng quan & Mô tả",
-                    "checks" to "Kiểm tra CI (${checks.size})",
-                    "reviews" to "Đánh giá & Bình luận ($reviewAndCommentCount)",
-                    "files" to "Tệp thay đổi (${files.size})",
+                    "overview" to "Tổng quan",
+                    "checks" to prTabLabel("Kiểm tra CI", checks.size),
+                    "reviews" to prTabLabel("Thảo luận", reviewAndCommentCount),
+                    "files" to prTabLabel("Tệp thay đổi", files.size),
                 )
                 tabs.forEach { (id, label) ->
-                    val active = detailTab == id
-                    Box(
-                        modifier = Modifier
-                            .height(30.dp)
-                            .surfaceCard(
-                                radius = 8.dp,
-                                bg = if (active) ClaudeAmber.copy(alpha = 0.16f) else PanelBg,
-                                borderColor = if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                            )
-                            .clickable { detailTab = id }
-                            .padding(horizontal = 10.dp),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = label,
-                            color = if (active) ClaudeAmber else TextSecondary,
-                            fontSize = 12.sp,
-                            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                        )
-                    }
+                    ChoiceChip(
+                        label = label,
+                        selected = detailTab == id,
+                        onClick = { detailTab = id },
+                    )
                 }
             }
         }
@@ -863,151 +791,114 @@ private fun PullRequestDetailRightPane(
                 .weight(1f)
                 .fillMaxWidth()
                 .verticalScroll(rememberScrollState())
-                .padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
-            if (detailTab == "overview" || detailTab == " description") {
-                // 1. Mô tả PR (Markdown)
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .surfaceCard(radius = 13.dp, bg = CardSurface)
-                        .padding(16.dp),
-                ) {
-                    Text(
-                        text = "MÔ TẢ PULL REQUEST",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    if (bodyText.isBlank()) {
-                        Text(
-                            text = "(Pull Request này không có nội dung mô tả)",
-                            color = TextMuted,
-                            fontSize = 13.sp,
-                        )
-                    } else {
-                        MarkdownText(
-                            markdown = bodyText,
-                            fontSize = 14.sp,
-                            lineHeight = 21.sp,
-                        )
+            Column(
+                modifier = Modifier
+                    .widthIn(max = 760.dp)
+                    .fillMaxWidth(),
+                verticalArrangement = Arrangement.spacedBy(24.dp),
+            ) {
+                when (detailTab) {
+                    "checks" -> PrChecksSection(checks = checks, onOpenUrl = onOpenUrl)
+                    "reviews" -> PrReviewsAndCommentsSection(reviews = reviews, comments = comments)
+                    "files" -> PrChangedFilesSection(files = files)
+                    else -> {
+                        // Mô tả PR (Markdown), kèm tóm tắt Checks và Reviews ngay trong Tổng quan
+                        Column(Modifier.fillMaxWidth()) {
+                            SectionHeader("Mô tả")
+                            if (bodyText.isBlank()) {
+                                Text(
+                                    text = "PR này chưa có mô tả.",
+                                    color = TextMuted,
+                                    fontSize = TextSize.body,
+                                )
+                            } else {
+                                MarkdownText(markdown = bodyText)
+                            }
+                        }
+                        if (checks.isNotEmpty()) {
+                            PrChecksSection(checks = checks, onOpenUrl = onOpenUrl)
+                        }
+                        if (reviews.isNotEmpty() || comments.isNotEmpty()) {
+                            PrReviewsAndCommentsSection(reviews = reviews, comments = comments)
+                        }
                     }
                 }
-
-                // Hiển thị tóm tắt nhanh Checks và Reviews ngay trong Tổng quan
-                if (checks.isNotEmpty()) {
-                    PrChecksSectionCard(checks = checks, onOpenUrl = onOpenUrl)
-                }
-                if (reviews.isNotEmpty() || comments.isNotEmpty()) {
-                    PrReviewsAndCommentsSectionCard(reviews = reviews, comments = comments)
-                }
-            } else if (detailTab == "checks") {
-                PrChecksSectionCard(checks = checks, onOpenUrl = onOpenUrl)
-            } else if (detailTab == "reviews") {
-                PrReviewsAndCommentsSectionCard(reviews = reviews, comments = comments)
-            } else if (detailTab == "files") {
-                PrChangedFilesSectionCard(files = files)
             }
         }
     }
 }
 
+private fun prTabLabel(name: String, count: Int): String = if (count > 0) "$name ($count)" else name
+
 @Composable
-private fun PrChecksSectionCard(
+private fun PrChecksSection(
     checks: List<GitHubPrCheckItem>,
     onOpenUrl: (String) -> Unit,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = 13.dp, bg = CardSurface)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp),
-    ) {
-        Text(
-            text = "KIỂM TRA CI / STATUS CHECKS (${checks.size})",
-            color = TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.5.sp,
-        )
+    Column(Modifier.fillMaxWidth()) {
+        SectionHeader(prTabLabel("Kiểm tra CI", checks.size))
 
         if (checks.isEmpty()) {
             Text(
-                text = "Chưa có status check hoặc workflow CI nào trên PR này.",
+                text = "Chưa có kiểm tra nào chạy trên PR này.",
                 color = TextMuted,
-                fontSize = 13.sp,
+                fontSize = TextSize.body,
             )
         } else {
             checks.forEach { ch ->
-                val (dotColor, badgeText) = when (ch.stateKind) {
-                    "success" -> StatusGreen to "ĐẠT"
-                    "failure" -> DangerRed to "THẤT BẠI"
-                    "pending" -> StatusAmber to "ĐANG CHẠY"
-                    else -> TextMuted to (ch.conclusion.ifEmpty { "BỎ QUA" })
+                val (icon, tint, stateLabel) = when (ch.stateKind) {
+                    "success" -> Triple(Ic.CHECK, StatusGreen, "Đạt")
+                    "failure" -> Triple(Ic.CLOSE, DangerRed, "Thất bại")
+                    "pending" -> Triple(Ic.CLOCK, StatusAmber, "Đang chạy")
+                    else -> Triple(Ic.MINUS, TextMuted, ch.conclusion.lowercase().ifEmpty { "bỏ qua" })
                 }
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .padding(horizontal = 12.dp, vertical = 9.dp),
+                        .heightIn(min = 40.dp)
+                        .padding(vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    StatusDot(dotColor, size = 8.dp)
+                    LineIcon(icon, tint, size = 16.dp, stroke = 2.dp)
                     Spacer(Modifier.width(10.dp))
                     Column(Modifier.weight(1f)) {
                         Text(
                             text = if (ch.workflow.isNotEmpty()) "${ch.workflow} / ${ch.name}" else ch.name,
                             color = TextPrimary,
-                            fontSize = 13.sp,
-                            fontFamily = FontFamily.Monospace,
-                            fontWeight = FontWeight.SemiBold,
+                            fontSize = TextSize.body,
+                            lineHeight = 20.sp,
                         )
                         if (ch.description.isNotEmpty()) {
                             Text(
                                 text = ch.description,
                                 color = TextMuted,
-                                fontSize = 11.5.sp,
+                                fontSize = TextSize.caption,
+                                lineHeight = 16.sp,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis,
                             )
                         }
                     }
                     Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(dotColor.copy(alpha = 0.16f))
-                            .padding(horizontal = 7.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = badgeText,
-                            color = dotColor,
-                            fontSize = 10.5.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
+                    Text(
+                        text = stateLabel,
+                        color = TextMuted,
+                        fontSize = TextSize.caption,
+                        maxLines = 1,
+                        softWrap = false,
+                    )
                     if (ch.url.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        Box(
-                            modifier = Modifier
-                                .height(26.dp)
-                                .surfaceCard(radius = 6.dp, bg = CardSurface)
-                                .clickable { onOpenUrl(ch.url) }
-                                .padding(horizontal = 8.dp),
-                            contentAlignment = Alignment.Center,
-                        ) {
-                            Text(
-                                text = "Chi tiết ↗",
-                                color = ClaudeAmber,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        AppIconButton(
+                            icon = Ic.EXTERNAL_LINK,
+                            onClick = { onOpenUrl(ch.url) },
+                            iconSize = 16.dp,
+                            contentDescription = "Mở kết quả kiểm tra ${ch.name}",
+                        )
+                    } else {
+                        Spacer(Modifier.width(44.dp))
                     }
                 }
             }
@@ -1016,204 +907,155 @@ private fun PrChecksSectionCard(
 }
 
 @Composable
-private fun PrReviewsAndCommentsSectionCard(
+private fun PrReviewsAndCommentsSection(
     reviews: List<GitHubPrReviewItem>,
     comments: List<GitHubPrCommentItem>,
 ) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = 13.dp, bg = CardSurface)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        Text(
-            text = "ĐÁNH GIÁ & BÌNH LUẬN (${reviews.size + comments.size})",
-            color = TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.5.sp,
-        )
+    Column(Modifier.fillMaxWidth()) {
+        SectionHeader(prTabLabel("Thảo luận", reviews.size + comments.size))
 
         if (reviews.isEmpty() && comments.isEmpty()) {
             Text(
-                text = "Chưa có đánh giá (review) hoặc bình luận nào trên PR này.",
+                text = "Chưa có đánh giá hay bình luận nào.",
                 color = TextMuted,
-                fontSize = 13.sp,
+                fontSize = TextSize.body,
             )
         }
 
-        reviews.forEach { rev ->
-            val (revColor, revLabel) = when (rev.state.uppercase()) {
-                "APPROVED" -> StatusGreen to "ĐÃ DUYỆT"
-                "CHANGES_REQUESTED" -> DangerRed to "YÊU CẦU SỬA"
-                "PENDING" -> StatusAmber to "ĐANG SOẠN"
-                else -> ClaudeAmber to "ĐÁNH GIÁ"
-            }
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(
-                        radius = 10.dp,
-                        bg = CodeSurface,
-                        borderColor = revColor.copy(alpha = 0.4f),
-                    )
-                    .padding(12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LineIcon(Ic.USER, revColor, size = 14.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "@${rev.author}",
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Box(
-                        modifier = Modifier
-                            .clip(RoundedCornerShape(5.dp))
-                            .background(revColor.copy(alpha = 0.16f))
-                            .padding(horizontal = 6.dp, vertical = 2.dp),
-                    ) {
-                        Text(
-                            text = revLabel,
-                            color = revColor,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                    }
-                    Spacer(Modifier.weight(1f))
-                    Text(
-                        text = formatRelativeAge(rev.submittedAt).ifEmpty { rev.submittedAt.take(10) },
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-                if (rev.body.isNotBlank()) {
-                    Spacer(Modifier.height(7.dp))
-                    MarkdownText(
-                        markdown = rev.body,
-                        fontSize = 13.5.sp,
-                        lineHeight = 20.sp,
-                    )
-                }
-            }
+        reviews.forEachIndexed { index, rev ->
+            if (index > 0) HDivider(Modifier.padding(vertical = 12.dp))
+            PrDiscussionBlock(
+                author = rev.author,
+                time = formatRelativeAge(rev.submittedAt).ifEmpty { rev.submittedAt.take(10) },
+                body = rev.body,
+                badge = when (rev.state.lowercase()) {
+                    "approved" -> "Đã duyệt" to StatusGreen
+                    "changes_requested" -> "Yêu cầu sửa" to DangerRed
+                    "pending" -> "Đang soạn" to StatusAmber
+                    else -> null
+                },
+            )
         }
 
-        comments.forEach { c ->
-            Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                    .padding(12.dp),
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LineIcon(Ic.CHAT, GeminiBlue, size = 14.dp)
-                    Spacer(Modifier.width(6.dp))
-                    Text(
-                        text = "@${c.author}",
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    if (c.path.isNotEmpty()) {
-                        Spacer(Modifier.width(8.dp))
-                        val loc = if (c.line != null) "${c.path}:${c.line}" else c.path
-                        Text(
-                            text = loc,
-                            color = ClaudeAmber,
-                            fontSize = 11.sp,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.weight(1f),
-                        )
-                    } else {
-                        Spacer(Modifier.weight(1f))
-                    }
-                    Text(
-                        text = formatRelativeAge(c.createdAt).ifEmpty { c.createdAt.take(10) },
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-                Spacer(Modifier.height(7.dp))
-                MarkdownText(
-                    markdown = c.body,
-                    fontSize = 13.5.sp,
-                    lineHeight = 20.sp,
-                )
+        comments.forEachIndexed { index, c ->
+            if (index > 0 || reviews.isNotEmpty()) HDivider(Modifier.padding(vertical = 12.dp))
+            PrDiscussionBlock(
+                author = c.author,
+                time = formatRelativeAge(c.createdAt).ifEmpty { c.createdAt.take(10) },
+                body = c.body,
+                location = when {
+                    c.path.isEmpty() -> ""
+                    c.line != null -> "${c.path}:${c.line}"
+                    else -> c.path
+                },
+            )
+        }
+    }
+}
+
+// Một đánh giá hoặc bình luận: tác giả + giờ ở trên, nội dung Markdown bên dưới, không khung
+@Composable
+private fun PrDiscussionBlock(
+    author: String,
+    time: String,
+    body: String,
+    badge: Pair<String, Color>? = null,
+    location: String = "",
+) {
+    Column(Modifier.fillMaxWidth()) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Text(
+                text = author,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false),
+            )
+            if (badge != null) {
+                Spacer(Modifier.width(8.dp))
+                Badge(badge.first, color = badge.second)
             }
+            Spacer(Modifier.weight(1f))
+            Text(
+                text = time,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                maxLines = 1,
+                softWrap = false,
+            )
+        }
+        if (location.isNotEmpty()) {
+            Text(
+                text = location,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                lineHeight = 16.sp,
+                fontFamily = MonoFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (body.isNotBlank()) {
+            Spacer(Modifier.height(6.dp))
+            MarkdownText(markdown = body)
         }
     }
 }
 
 @Composable
-private fun PrChangedFilesSectionCard(files: List<GitHubPrFileItem>) {
-    Column(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = 13.dp, bg = CardSurface)
-            .padding(16.dp),
-        verticalArrangement = Arrangement.spacedBy(6.dp),
-    ) {
-        Text(
-            text = "TỆP THAY ĐỔI TRONG PR (${files.size})",
-            color = TextMuted,
-            fontSize = 11.sp,
-            fontWeight = FontWeight.Bold,
-            letterSpacing = 0.5.sp,
-        )
+private fun PrChangedFilesSection(files: List<GitHubPrFileItem>) {
+    Column(Modifier.fillMaxWidth()) {
+        SectionHeader(prTabLabel("Tệp thay đổi", files.size))
 
         if (files.isEmpty()) {
             Text(
-                text = "Không có danh sách tệp thay đổi.",
+                text = "Không có tệp thay đổi.",
                 color = TextMuted,
-                fontSize = 13.sp,
+                fontSize = TextSize.body,
             )
         } else {
             files.forEach { f ->
-                val (ic, tint) = fileIconAndTintFor(f.path.substringAfterLast('/'), "file")
+                val icon = fileIconAndTintFor(f.path.substringAfterLast('/'), "file").first
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .surfaceCard(radius = 9.dp, bg = CodeSurface)
-                        .padding(horizontal = 11.dp, vertical = 8.dp),
+                        .heightIn(min = 36.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    LineIcon(ic, tint, size = 14.dp)
-                    Spacer(Modifier.width(8.dp))
+                    LineIcon(icon, TextSecondary, size = 16.dp)
+                    Spacer(Modifier.width(10.dp))
                     Text(
                         text = f.path,
                         color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
+                        fontSize = TextSize.body,
+                        fontFamily = MonoFont,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f),
                     )
-                    Spacer(Modifier.width(8.dp))
+                    Spacer(Modifier.width(12.dp))
                     Text(
                         text = "+${f.additions}",
                         color = StatusGreen,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        fontSize = TextSize.caption,
+                        fontFamily = MonoFont,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.widthIn(min = 40.dp),
                     )
-                    Spacer(Modifier.width(6.dp))
+                    Spacer(Modifier.width(8.dp))
                     Text(
-                        text = "-${f.deletions}",
+                        text = "−${f.deletions}",
                         color = DangerRed,
-                        fontSize = 11.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                        fontWeight = FontWeight.Bold,
-                        style = TextStyle(fontFeatureSettings = "tnum"),
+                        fontSize = TextSize.caption,
+                        fontFamily = MonoFont,
+                        textAlign = TextAlign.End,
+                        maxLines = 1,
+                        softWrap = false,
+                        modifier = Modifier.widthIn(min = 40.dp),
                     )
                 }
             }
@@ -1230,379 +1072,268 @@ private fun CreatePullRequestPane(
     recentCommits: List<GitCommitEntry>,
     branches: List<GitBranchItem>,
     submitting: Boolean,
+    // Nháp do panel giữ (rememberSaveable theo kho). null = người dùng chưa sửa, hiện giá trị gợi ý.
+    titleInput: String?,
+    onTitleInputChange: (String?) -> Unit,
+    bodyInput: String?,
+    onBodyInputChange: (String?) -> Unit,
+    baseInput: String?,
+    onBaseInputChange: (String?) -> Unit,
+    isDraft: Boolean,
+    onIsDraftChange: (Boolean) -> Unit,
     onSubmit: (title: String, body: String, base: String, draft: Boolean) -> Unit,
     onCancel: () -> Unit,
 ) {
-    var title by rememberSaveable(currentBranch, prefillTitle) {
-        mutableStateOf(prefillTitle.ifEmpty { "feat: cập nhật trên nhánh $currentBranch" })
+    // Giá trị gợi ý tính lại theo dữ liệu mới tải; ô chưa sửa thì đi theo gợi ý,
+    // ô đã sửa thì không bao giờ bị ghi đè (trước đây đổi prefill là mất tiêu đề đang gõ).
+    val suggestedTitle = prefillTitle.ifEmpty { "feat: cập nhật trên nhánh $currentBranch" }
+    val suggestedBody = remember(recentCommits) {
+        if (recentCommits.size > 1) {
+            recentCommits.take(5).joinToString("\n") { "- ${it.subject} (${it.shortHash})" }
+        } else {
+            ""
+        }
     }
-    var baseBranch by rememberSaveable { mutableStateOf("main") }
-    var body by rememberSaveable(currentBranch) {
-        mutableStateOf(
-            if (recentCommits.size > 1) {
-                recentCommits.take(5).joinToString("\n") { "- ${it.subject} (${it.shortHash})" }
-            } else {
-                ""
-            },
-        )
-    }
-    var isDraft by rememberSaveable { mutableStateOf(false) }
+    val title = titleInput ?: suggestedTitle
+    val body = bodyInput ?: suggestedBody
 
-    val candidateBaseBranches = remember(branches, currentBranch) {
-        val names = branches
-            .map { it.name.removePrefix("origin/").removePrefix("remotes/origin/") }
-            .filter { it.isNotBlank() && it != currentBranch && !it.contains("HEAD") }
-            .distinct()
-        (listOf("main", "master", "develop") + names).distinct().take(6)
-    }
+    // Nhánh đích chỉ lấy từ các nhánh có thật (PR-2); mặc định là nhánh remote mặc định
+    // (origin/HEAD) hoặc main/master nếu có.
+    val baseOptions = remember(branches, currentBranch) { prBaseBranchOptions(branches, currentBranch) }
+    val baseBranch = baseInput ?: baseOptions.defaultBase
+    val baseUnknown = baseOptions.known.isNotEmpty() &&
+        baseBranch.trim().isNotEmpty() &&
+        baseBranch.trim() !in baseOptions.known
+
+    // Huỷ chỉ hỏi lại khi người dùng đã sửa tiêu đề hoặc mô tả so với gợi ý (PR-3)
+    val hasEdits = (titleInput != null && titleInput != suggestedTitle) ||
+        (bodyInput != null && bodyInput != suggestedBody)
+    var showDiscardConfirm by rememberSaveable { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
             .background(ObsidianBg)
             .verticalScroll(rememberScrollState())
-            .padding(20.dp),
+            .padding(horizontal = 24.dp, vertical = 20.dp),
     ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 640.dp)
-                .surfaceCard(radius = 16.dp, bg = CardSurface)
-                .padding(20.dp),
-            verticalArrangement = Arrangement.spacedBy(14.dp),
+                .widthIn(max = 760.dp)
+                .fillMaxWidth(),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.GIT_PR, ClaudeAmber, boxSize = 40.dp, radius = 11.dp, iconSize = 20.dp)
-                Spacer(Modifier.width(12.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Tạo Pull Request mới",
-                        color = TextPrimary,
-                        fontSize = 17.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Nhánh hiện tại (head): $currentBranch → Nhánh đích (base): $baseBranch",
-                        color = ClaudeAmber,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            }
+            Text(
+                text = "Tạo PR",
+                color = TextPrimary,
+                fontSize = TextSize.title,
+                lineHeight = 23.sp,
+                fontWeight = FontWeight.SemiBold,
+            )
+            Spacer(Modifier.height(2.dp))
+            Text(
+                text = "$currentBranch → ${baseBranch.ifBlank { "?" }}",
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                fontFamily = MonoFont,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
 
-            HDivider()
+            Spacer(Modifier.height(16.dp))
 
             // 1. Nhánh đích (Base branch)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text(
-                    text = "NHÁNH ĐÍCH (BASE BRANCH)",
-                    color = TextMuted,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                    letterSpacing = 0.5.sp,
+            Row(
+                verticalAlignment = Alignment.Top,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                AppTextField(
+                    value = baseBranch,
+                    onValueChange = { onBaseInputChange(it) },
+                    modifier = Modifier.width(220.dp),
+                    mono = true,
+                    label = "Nhánh đích",
+                    placeholder = "main",
+                    error = if (baseUnknown) "Không thấy nhánh này trong kho" else null,
                 )
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .width(180.dp)
-                            .height(40.dp)
-                            .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                            .padding(horizontal = 12.dp),
-                        contentAlignment = Alignment.CenterStart,
-                    ) {
-                        BasicTextField(
-                            value = baseBranch,
-                            onValueChange = { baseBranch = it },
-                            singleLine = true,
-                            textStyle = TextStyle(
-                                color = TextPrimary,
-                                fontSize = 13.5.sp,
-                                fontFamily = FontFamily.Monospace,
-                            ),
-                            cursorBrush = SolidColor(ClaudeAmber),
-                            modifier = Modifier.fillMaxWidth(),
-                        )
-                    }
 
+                if (baseOptions.chips.isNotEmpty()) {
                     Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        modifier = Modifier
+                            .padding(top = 25.dp) // ngang hàng ô nhập, dưới nhãn (19sp + 6dp)
+                            .heightIn(min = 44.dp)
+                            .horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        candidateBaseBranches.forEach { brName ->
-                            val selected = baseBranch == brName
-                            Box(
-                                modifier = Modifier
-                                    .height(30.dp)
-                                    .surfaceCard(
-                                        radius = 8.dp,
-                                        bg = if (selected) ClaudeAmber.copy(alpha = 0.16f) else PanelBg,
-                                        borderColor = if (selected) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                                    )
-                                    .clickable { baseBranch = brName }
-                                    .padding(horizontal = 9.dp),
-                                contentAlignment = Alignment.Center,
-                            ) {
-                                Text(
-                                    text = brName,
-                                    color = if (selected) ClaudeAmber else TextSecondary,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = FontFamily.Monospace,
-                                    fontWeight = FontWeight.SemiBold,
-                                )
-                            }
+                        baseOptions.chips.forEach { brName ->
+                            ChoiceChip(
+                                label = brName,
+                                selected = baseBranch.trim() == brName,
+                                onClick = { onBaseInputChange(brName) },
+                                mono = true,
+                            )
                         }
                     }
                 }
             }
 
-            // 2. Tiêu đề PR (điền sẵn từ commit cuối theo SPEC_V4)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "TIÊU ĐỀ PULL REQUEST (ĐIỀN SẴN TỪ COMMIT CUỐI)",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (prefillTitle.isNotEmpty() && title != prefillTitle) {
-                        Text(
-                            text = "Lấy lại tiêu đề commit cuối",
-                            color = ClaudeAmber,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable { title = prefillTitle },
-                        )
-                    }
-                }
+            Spacer(Modifier.height(16.dp))
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(44.dp)
-                        .surfaceCard(
-                            radius = 10.dp,
-                            bg = CodeSurface,
-                            borderColor = if (title.isNotBlank()) ClaudeAmber.copy(alpha = 0.45f) else Hairline,
-                        )
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.CenterStart,
-                ) {
-                    if (title.isEmpty()) {
-                        Text(
-                            text = "Nhập tiêu đề Pull Request…",
-                            color = TextMuted,
-                            fontSize = 13.5.sp,
-                        )
-                    }
-                    BasicTextField(
-                        value = title,
-                        onValueChange = { title = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 14.sp,
-                            fontWeight = FontWeight.SemiBold,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        modifier = Modifier.fillMaxWidth(),
+            // 2. Tiêu đề PR (điền sẵn từ commit cuối theo SPEC_V4)
+            AppTextField(
+                value = title,
+                onValueChange = { onTitleInputChange(it) },
+                modifier = Modifier.fillMaxWidth(),
+                label = "Tiêu đề",
+                placeholder = "Tiêu đề PR",
+            )
+            if (prefillTitle.isNotEmpty() && title != prefillTitle) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    AppButton(
+                        label = "Dùng tiêu đề commit cuối",
+                        onClick = { onTitleInputChange(prefillTitle) },
+                        kind = ButtonKind.Ghost,
+                        compact = true,
                     )
                 }
             }
+
+            Spacer(Modifier.height(16.dp))
 
             // 3. Mô tả PR (Body)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "MÔ TẢ CHI TIẾT (MARKDOWN)",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontWeight = FontWeight.Bold,
-                        letterSpacing = 0.5.sp,
-                        modifier = Modifier.weight(1f),
-                    )
-                    if (recentCommits.isNotEmpty()) {
-                        Text(
-                            text = "+ Chèn danh sách commit",
-                            color = ClaudeAmber,
-                            fontSize = 11.5.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            modifier = Modifier.clickable {
-                                val summaryLines = recentCommits.take(6).joinToString("\n") { "- ${it.subject} (${it.shortHash})" }
-                                body = if (body.isBlank()) summaryLines else "$body\n\n$summaryLines"
-                            },
-                        )
-                    }
-                }
-
-                Box(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .heightIn(min = 120.dp, max = 240.dp)
-                        .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                        .padding(12.dp),
-                ) {
-                    if (body.isEmpty()) {
-                        Text(
-                            text = "Tóm tắt các thay đổi chính trong Pull Request này…",
-                            color = TextMuted,
-                            fontSize = 13.sp,
-                        )
-                    }
-                    BasicTextField(
-                        value = body,
-                        onValueChange = { body = it },
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 13.5.sp,
-                            lineHeight = 19.sp,
-                            fontFamily = FontFamily.Monospace,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-            }
-
-            // 4. Tuỳ chọn Draft PR
-            Row(
+            AppTextField(
+                value = body,
+                onValueChange = { onBodyInputChange(it) },
                 modifier = Modifier
                     .fillMaxWidth()
-                    .surfaceCard(radius = 10.dp, bg = PanelBg)
-                    .padding(horizontal = 14.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Bản nháp (Draft Pull Request)",
-                        color = TextPrimary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                    Text(
-                        text = "Đánh dấu PR chưa sẵn sàng để gộp ngay",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
+                    .heightIn(max = 270.dp),
+                label = "Mô tả",
+                placeholder = "Tóm tắt các thay đổi chính",
+                singleLine = false,
+                minHeight = 120.dp,
+            )
+            if (recentCommits.isNotEmpty()) {
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    AppButton(
+                        label = "Chèn danh sách commit",
+                        onClick = {
+                            val summaryLines = recentCommits.take(6).joinToString("\n") { "- ${it.subject} (${it.shortHash})" }
+                            onBodyInputChange(if (body.isBlank()) summaryLines else "$body\n\n$summaryLines")
+                        },
+                        kind = ButtonKind.Ghost,
+                        icon = Ic.PLUS,
+                        compact = true,
                     )
                 }
-                AppSwitch(
-                    checked = isDraft,
-                    onCheckedChange = { isDraft = it },
-                )
             }
+
+            Spacer(Modifier.height(8.dp))
+
+            // 4. Tuỳ chọn Draft PR: biểu mẫu áp dụng khi bấm Tạo nên dùng ô đánh dấu, không dùng công tắc
+            AppCheckbox(
+                checked = isDraft,
+                onCheckedChange = onIsDraftChange,
+                label = "Tạo dưới dạng bản nháp",
+                hint = "PR chưa sẵn sàng để gộp.",
+            )
+
+            Spacer(Modifier.height(16.dp))
 
             // 5. Nút Huỷ & Tạo Pull Request
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .height(42.dp)
-                        .surfaceCard(radius = 11.dp, bg = PanelBg)
-                        .clickable(onClick = onCancel)
-                        .padding(horizontal = 18.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Huỷ",
-                        color = TextSecondary,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                val canCreate = title.trim().isNotEmpty() && baseBranch.trim().isNotEmpty() && !submitting
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(if (canCreate) ClaudeAmber else PanelBg)
-                        .clickable(enabled = canCreate) {
-                            onSubmit(title.trim(), body, baseBranch.trim(), isDraft)
-                        },
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.Center,
-                ) {
-                    if (submitting) {
-                        SpinningRing(color = Color(0xFF0B0C0E), size = 15.dp, stroke = 2.dp)
-                        Spacer(Modifier.width(8.dp))
-                    } else {
-                        LineIcon(
-                            d = Ic.GIT_PR,
-                            color = if (canCreate) Color(0xFF0B0C0E) else TextMuted,
-                            size = 16.dp,
-                        )
-                        Spacer(Modifier.width(7.dp))
-                    }
-                    Text(
-                        text = if (submitting) "Đang tạo PR…" else "Tạo Pull Request",
-                        color = if (canCreate) Color(0xFF0B0C0E) else TextMuted,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmptyPullRequestSelectionCard(
-    currentBranch: String,
-    onOpenCreatePr: () -> Unit,
-) {
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .padding(24.dp),
-        contentAlignment = Alignment.Center,
-    ) {
-        Column(
-            modifier = Modifier
-                .widthIn(max = 440.dp)
-                .surfaceCard(bg = CardSurface)
-                .padding(22.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            IconTile(Ic.GIT_PR, ClaudeAmber, boxSize = 44.dp, radius = 12.dp, iconSize = 22.dp)
-            Spacer(Modifier.height(12.dp))
-            Text(
-                text = "Chọn một Pull Request hoặc tạo mới",
-                color = TextPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.height(6.dp))
-            Text(
-                text = "Xem mô tả Markdown, trạng thái CI check, đánh giá review, checkout nhánh PR hoặc tạo Pull Request trực tiếp từ nhánh $currentBranch.",
-                color = TextSecondary,
-                fontSize = 12.5.sp,
-                lineHeight = 18.sp,
-            )
-            Spacer(Modifier.height(14.dp))
-            Row(
-                modifier = Modifier
-                    .height(38.dp)
-                    .clip(RoundedCornerShape(10.dp))
-                    .background(ClaudeAmber)
-                    .clickable(onClick = onOpenCreatePr)
-                    .padding(horizontal = 14.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 14.dp, stroke = 2.2.dp)
-                Spacer(Modifier.width(6.dp))
-                Text(
-                    text = "Tạo Pull Request từ nhánh $currentBranch",
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 13.sp,
-                    fontWeight = FontWeight.Bold,
+                AppButton(
+                    label = "Huỷ",
+                    onClick = { if (hasEdits) showDiscardConfirm = true else onCancel() },
+                    kind = ButtonKind.Ghost,
+                    enabled = !submitting,
+                )
+                AppButton(
+                    label = if (submitting) "Đang tạo PR…" else "Tạo PR",
+                    onClick = { onSubmit(title.trim(), body, baseBranch.trim(), isDraft) },
+                    kind = ButtonKind.Primary,
+                    icon = Ic.GIT_PR,
+                    enabled = title.trim().isNotEmpty() && baseBranch.trim().isNotEmpty(),
+                    loading = submitting,
                 )
             }
         }
     }
+
+    if (showDiscardConfirm) {
+        ConfirmActionDialog(
+            title = "Bỏ PR đang soạn?",
+            message = "Tiêu đề và mô tả bạn vừa sửa sẽ mất.",
+            confirmLabel = "Bỏ nháp",
+            isDanger = true,
+            onConfirm = {
+                showDiscardConfirm = false
+                onCancel()
+            },
+            onDismiss = { showDiscardConfirm = false },
+        )
+    }
 }
+
+private data class PrBaseBranchOptions(
+    /** Tên nhánh có thật (đã bỏ tiền tố origin/), để kiểm tra ô nhập. */
+    val known: Set<String>,
+    /** Tối đa 6 chip, nhánh mặc định đứng đầu. */
+    val chips: List<String>,
+    val defaultBase: String,
+)
+
+private fun prBaseBranchOptions(branches: List<GitBranchItem>, currentBranch: String): PrBaseBranchOptions {
+    fun clean(name: String): String = name.trim()
+        .removePrefix("* ")
+        .removePrefix("remotes/")
+        .removePrefix("origin/")
+
+    // `git branch -a` có dòng "origin/HEAD -> origin/main": đó là nhánh mặc định của remote
+    val remoteDefault = branches
+        .map { it.name }
+        .firstOrNull { it.contains("HEAD") && it.contains("->") }
+        ?.substringAfter("->")
+        ?.let { clean(it) }
+        ?.takeIf { it.isNotBlank() }
+
+    val names = branches
+        .map { clean(it.name) }
+        .filter { it.isNotBlank() && !it.contains("HEAD") && !it.contains(" ") }
+        .distinct()
+    val known = (names + listOfNotNull(remoteDefault)).toSet()
+    val candidates = names.filter { it != currentBranch }
+
+    val defaultBase = remoteDefault?.takeIf { it != currentBranch }
+        ?: listOf("main", "master", "develop").firstOrNull { it in candidates }
+        ?: candidates.firstOrNull()
+        // Chưa có danh sách nhánh (đang tải): đoán "main" như trước, ô nhập vẫn sửa được
+        ?: if (known.isEmpty()) "main" else ""
+
+    val preferred = listOfNotNull(defaultBase.takeIf { it.isNotEmpty() && it in candidates }) +
+        listOf("main", "master", "develop").filter { it in candidates }
+    val chips = (preferred + candidates).distinct().take(6)
+    return PrBaseBranchOptions(known = known, chips = chips, defaultBase = defaultBase)
+}
+
+@Composable
+private fun EmptyPullRequestSelection(onOpenCreatePr: () -> Unit) {
+    EmptyState(
+        title = "Chọn một PR để xem",
+        icon = Ic.GIT_PR,
+        modifier = Modifier.fillMaxSize(),
+        action = {
+            AppButton("Tạo PR", onClick = onOpenCreatePr, icon = Ic.PLUS)
+        },
+    )
+}
+
+/** Giới hạn ký tự mỗi ô nháp PR khi ghi vào Bundle (rememberSaveable); bản trong bộ nhớ không bị cắt. */
+private const val PR_DRAFT_SAVE_LIMIT = 8_000
+
+private val CappedDraftSaver: Saver<String?, String> = Saver(
+    save = { it?.take(PR_DRAFT_SAVE_LIMIT) },
+    restore = { it },
+)

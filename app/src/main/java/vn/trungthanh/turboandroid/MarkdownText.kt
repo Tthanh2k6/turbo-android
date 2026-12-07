@@ -5,10 +5,10 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.widget.Toast
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.horizontalScroll
@@ -28,7 +28,6 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
@@ -37,31 +36,31 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.LinkAnnotation
 import androidx.compose.ui.text.SpanStyle
-import androidx.compose.ui.text.TextLayoutResult
-import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.buildAnnotatedString
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.TextUnit
+import androidx.compose.ui.unit.isSpecified
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 import kotlinx.coroutines.delay
+import kotlin.math.roundToInt
 
 // ───────────────────────────── Mô hình khối Markdown (Streaming-safe) ─────────────────────────────
 
@@ -311,12 +310,64 @@ private fun splitPipeTableCells(trimmed: String): List<String> {
 
 internal const val URL_ANNOTATION_TAG = "URL"
 
+/** Tiền tố đánh dấu chú thích là tham chiếu tệp (từ `inline code`), không phải URL. */
+private const val FILE_REF_PREFIX = "file-ref:"
+
+private val FileLikeExtensions = setOf(
+    "md", "markdown", "txt", "log", "json", "jsonl", "yaml", "yml", "toml", "ini", "conf", "env",
+    "kt", "kts", "java", "gradle", "xml", "js", "mjs", "cjs", "ts", "tsx", "jsx", "py", "sh", "bash", "zsh",
+    "rs", "go", "c", "h", "cpp", "hpp", "cs", "rb", "php", "swift", "lua", "sql", "html", "htm", "css", "scss",
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "svg", "ico", "heic",
+    "pdf", "docx", "doc", "xlsx", "xls", "csv", "tsv", "pptx", "ppt", "zip", "apk", "mp4", "mp3", "wav",
+)
+
+private val UrlLikeHosts = Regex("""^(www\.)?[a-z0-9-]+(\.[a-z0-9-]+)*\.(com|net|org|io|dev|vn|ai|app|co|me|info|edu|gov|so|sh|gg|tv|xyz)(/|$)""", RegexOption.IGNORE_CASE)
+
+/** Bỏ hậu tố vị trí dòng: `a.kt:12`, `a.kt:12:5`, `a.md#L12`. */
+private fun stripLineSuffix(raw: String): String =
+    raw.replace(Regex("""#L\d+(-L?\d+)?$"""), "").replace(Regex(""":\d+(:\d+)?$"""), "")
+
+/**
+ * Chuỗi có giống đường dẫn tệp cục bộ không. Đủ chặt để không biến tên hàm hay lệnh trong
+ * `inline code` thành liên kết: phải không có khoảng trắng và hoặc bắt đầu như một đường dẫn,
+ * hoặc kết thúc bằng một đuôi tệp quen thuộc.
+ */
+internal fun looksLikeFilePath(raw: String): Boolean {
+    val s = raw.trim()
+    if (s.isEmpty() || s.length > 400 || s.any { it.isWhitespace() }) return false
+    if (s.contains("://") || s.startsWith("mailto:", ignoreCase = true)) {
+        return s.startsWith("file://", ignoreCase = true) && s.length > "file://".length + 1
+    }
+    if (UrlLikeHosts.containsMatchIn(s)) return false
+    val path = stripLineSuffix(s)
+    if (path.startsWith("/") || path.startsWith("~/") || path.startsWith("./") || path.startsWith("../")) {
+        return path.length > 1 && !path.contains("*")
+    }
+    val ext = path.substringAfterLast('/').substringAfterLast('.', "").lowercase()
+    return ext in FileLikeExtensions && !path.contains("*") && !path.contains("(")
+}
+
+/** Đường dẫn tệp sạch (bỏ `file://`, bỏ số dòng) từ một liên kết hoặc tham chiếu tệp. */
+internal fun cleanFileRef(raw: String): String {
+    var s = raw.trim().removePrefix(FILE_REF_PREFIX)
+    if (s.startsWith("file://", ignoreCase = true)) s = s.substring(7)
+    return stripLineSuffix(Uri.decode(s))
+}
+
+/**
+ * Chuyển markdown nội dòng thành [AnnotatedString]. Liên kết và tham chiếu tệp được đánh dấu bằng
+ * string annotation [URL_ANNOTATION_TAG]; `MarkdownInlineText` đổi chúng thành `LinkAnnotation`
+ * để chạm mở được mà không chặn nhấn giữ chọn chữ.
+ *
+ * [fileRefsAsLinks] = false khi không có nơi mở tệp: đường dẫn hiện như mã thường, không giả làm liên kết.
+ */
 fun parseInlineMarkdownToAnnotated(
     text: String,
     isDark: Boolean = AppThemeState.palette.isDark,
-    linkColor: Color = GeminiBlue,
-    codeBg: Color = if (isDark) Color(0xFF1D2128) else Color(0xFFE3E7EF),
-    codeFg: Color = if (isDark) Color(0xFF93C5FD) else Color(0xFF1D4ED8),
+    linkColor: Color = ClaudeAmber,
+    codeBg: Color = ElevatedSurface,
+    codeFg: Color = TextPrimary,
+    fileRefsAsLinks: Boolean = true,
 ): AnnotatedString {
     if (text.isEmpty()) return AnnotatedString("")
     return buildAnnotatedString {
@@ -329,16 +380,24 @@ fun parseInlineMarkdownToAnnotated(
             if (ch == '`') {
                 val close = text.indexOf('`', i + 1)
                 if (close > i) {
+                    val code = text.substring(i + 1, close)
+                    val isPath = fileRefsAsLinks && looksLikeFilePath(code)
+                    if (isPath) {
+                        pushStringAnnotation(tag = URL_ANNOTATION_TAG, annotation = FILE_REF_PREFIX + code)
+                    }
                     pushStyle(
                         SpanStyle(
-                            color = codeFg,
+                            color = if (isPath) linkColor else codeFg,
                             background = codeBg,
-                            fontFamily = FontFamily.Monospace,
+                            fontFamily = MonoFont,
                             fontWeight = FontWeight.Medium,
+                            // Tham chiếu tệp mở được: gạch chân như liên kết.
+                            textDecoration = if (isPath) TextDecoration.Underline else null,
                         ),
                     )
-                    append(text.substring(i + 1, close))
+                    append(code)
                     pop()
+                    if (isPath) pop()
                     i = close + 1
                     continue
                 }
@@ -352,13 +411,19 @@ fun parseInlineMarkdownToAnnotated(
                     if (closeParen > closeBracket + 1) {
                         val label = text.substring(i + 1, closeBracket)
                         val url = text.substring(closeBracket + 2, closeParen).trim()
+                        if (url.isNotEmpty() && !fileRefsAsLinks && looksLikeFilePath(url)) {
+                            // Liên kết tới tệp nhưng không có nơi mở: chỉ giữ nhãn.
+                            append(parseInlineMarkdownToAnnotated(label.ifEmpty { url }, isDark, linkColor, codeBg, codeFg, false))
+                            i = closeParen + 1
+                            continue
+                        }
                         if (url.isNotEmpty()) {
                             pushStringAnnotation(tag = URL_ANNOTATION_TAG, annotation = url)
                             pushStyle(
                                 SpanStyle(
                                     color = linkColor,
                                     textDecoration = TextDecoration.Underline,
-                                    fontWeight = FontWeight.SemiBold,
+                                    fontWeight = FontWeight.Medium,
                                 ),
                             )
                             append(label.ifEmpty { url })
@@ -403,8 +468,8 @@ fun parseInlineMarkdownToAnnotated(
             if (i + 2 < n && ch == '*' && text[i + 1] == '*' && text[i + 2] == '*') {
                 val close = text.indexOf("***", i + 3)
                 if (close > i + 2) {
-                    pushStyle(SpanStyle(fontWeight = FontWeight.Bold, fontStyle = FontStyle.Italic))
-                    append(parseInlineMarkdownToAnnotated(text.substring(i + 3, close), isDark, linkColor, codeBg, codeFg))
+                    pushStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontStyle = FontStyle.Italic))
+                    append(parseInlineMarkdownToAnnotated(text.substring(i + 3, close), isDark, linkColor, codeBg, codeFg, fileRefsAsLinks))
                     pop()
                     i = close + 3
                     continue
@@ -416,8 +481,8 @@ fun parseInlineMarkdownToAnnotated(
                 val delim = if (ch == '*') "**" else "__"
                 val close = text.indexOf(delim, i + 2)
                 if (close > i + 1) {
-                    pushStyle(SpanStyle(fontWeight = FontWeight.Bold))
-                    append(parseInlineMarkdownToAnnotated(text.substring(i + 2, close), isDark, linkColor, codeBg, codeFg))
+                    pushStyle(SpanStyle(fontWeight = FontWeight.SemiBold))
+                    append(parseInlineMarkdownToAnnotated(text.substring(i + 2, close), isDark, linkColor, codeBg, codeFg, fileRefsAsLinks))
                     pop()
                     i = close + 2
                     continue
@@ -442,7 +507,7 @@ fun parseInlineMarkdownToAnnotated(
                 val close = findSingleDelimiterClose(text, ch, i + 1)
                 if (close > i + 1) {
                     pushStyle(SpanStyle(fontStyle = FontStyle.Italic))
-                    append(parseInlineMarkdownToAnnotated(text.substring(i + 1, close), isDark, linkColor, codeBg, codeFg))
+                    append(parseInlineMarkdownToAnnotated(text.substring(i + 1, close), isDark, linkColor, codeBg, codeFg, fileRefsAsLinks))
                     pop()
                     i = close + 1
                     continue
@@ -475,22 +540,58 @@ private fun findSingleDelimiterClose(text: String, delim: Char, startFrom: Int):
 
 // ───────────────────────────── Composable Hiển thị Markdown ─────────────────────────────
 
+/**
+ * Hiển thị markdown để đọc. Liên kết và đường dẫn tệp dùng `LinkAnnotation` nên chạm để mở
+ * (URL ra trình duyệt, đường dẫn sang tab Tệp qua [onOpenFile]) mà nhấn giữ vẫn chọn chữ được
+ * khi đặt trong `SelectionContainer`.
+ *
+ * [lineHeight] dưới 1,5 lần [fontSize] được nâng lên 1,5 lần (16sp → 24sp) để đoạn dài dễ đọc.
+ * [onLongPress] chỉ nên truyền khi không cần chọn chữ: nó chiếm cử chỉ nhấn giữ.
+ *
+ * [proseMaxWidth]: khi đặt (vd 720dp), chữ thường (đoạn, tiêu đề, danh sách, trích dẫn) giữ trong cột
+ * rộng tối đa chừng đó, căn giữa; khối mã có dòng dài và bảng rộng hơn cột được tràn hết bề rộng
+ * [modifier] cho (người gọi giới hạn, vd 960dp). Mặc định: mọi khối theo bề rộng của [modifier].
+ */
 @Composable
 fun MarkdownText(
     markdown: String,
     modifier: Modifier = Modifier,
     textColor: Color = TextPrimary,
-    fontSize: TextUnit = 15.sp,
-    lineHeight: TextUnit = 22.sp,
+    fontSize: TextUnit = TextSize.reading,
+    lineHeight: TextUnit = 24.sp,
     onLongPress: (() -> Unit)? = null,
+    onOpenFile: ((path: String) -> Unit)? = null,
+    proseMaxWidth: Dp = Dp.Unspecified,
 ) {
     val context = LocalContext.current
     val isDark = AppThemeState.palette.isDark
     val blocks = remember(markdown) { parseMarkdownBlocks(markdown) }
+    val canOpenFiles = onOpenFile != null
+    val columnLimited = proseMaxWidth.isSpecified
+    val proseMod = if (columnLimited) Modifier.widthIn(max = proseMaxWidth).fillMaxWidth() else Modifier
+
+    // Thang chữ đọc: thân 16/24, tiêu đề không bao giờ nhỏ hơn thân.
+    val bodyLine = if (lineHeight.isSp && fontSize.isSp && lineHeight.value < fontSize.value * 1.5f) {
+        (fontSize.value * 1.5f).roundToInt().sp
+    } else {
+        lineHeight
+    }
+    val h1Size = if (fontSize.isSp && fontSize.value < TextSize.title.value) TextSize.title else fontSize
+    val h1Line = if (h1Size.isSp) (h1Size.value * 1.45f).roundToInt().sp else bodyLine
 
     fun openUrlInBrowser(rawUrl: String) {
         val clean = rawUrl.trim()
         if (clean.isEmpty()) return
+        // Tham chiếu tệp (liên kết tới đường dẫn cục bộ hoặc `đường/dẫn` trong inline code):
+        // mở trong tab Tệp thay vì trình duyệt.
+        if (clean.startsWith(FILE_REF_PREFIX) || looksLikeFilePath(clean)) {
+            if (onOpenFile != null) {
+                onOpenFile(cleanFileRef(clean))
+            } else {
+                Toast.makeText(context, "Không mở được tệp ở đây", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
         val normalized = if (clean.startsWith("http://", ignoreCase = true) ||
             clean.startsWith("https://", ignoreCase = true) ||
             clean.startsWith("mailto:", ignoreCase = true)
@@ -505,38 +606,31 @@ fun MarkdownText(
             }
             context.startActivity(intent)
         } catch (_: Exception) {
+            Toast.makeText(context, "Không mở được liên kết", Toast.LENGTH_SHORT).show()
         }
     }
 
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(8.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        horizontalAlignment = if (columnLimited) Alignment.CenterHorizontally else Alignment.Start,
     ) {
-        blocks.forEach { block ->
+        blocks.forEachIndexed { blockIdx, block ->
             when (block) {
                 is MdBlock.Heading -> {
-                    val (hSize, hLine, hColor) = when (block.level) {
-                        1 -> Triple(20.sp, 26.sp, TextPrimary)
-                        2 -> Triple(17.5.sp, 24.sp, TextPrimary)
-                        3 -> Triple(15.5.sp, 22.sp, ClaudeAmber)
-                        else -> Triple(14.5.sp, 20.sp, TextSecondary)
-                    }
-                    Column {
-                        MarkdownInlineText(
-                            rawText = block.text,
-                            isDark = isDark,
-                            color = hColor,
-                            fontSize = hSize,
-                            lineHeight = hLine,
-                            fontWeight = FontWeight.Bold,
-                            onOpenUrl = ::openUrlInBrowser,
-                            onLongPress = onLongPress,
-                        )
-                        if (block.level == 1) {
-                            Spacer(Modifier.height(4.dp))
-                            HDivider()
-                        }
-                    }
+                    val (hSize, hLine) = if (block.level == 1) h1Size to h1Line else fontSize to bodyLine
+                    MarkdownInlineText(
+                        rawText = block.text,
+                        isDark = isDark,
+                        color = TextPrimary,
+                        fontSize = hSize,
+                        lineHeight = hLine,
+                        fontWeight = if (block.level <= 2) FontWeight.SemiBold else FontWeight.Medium,
+                        onOpenUrl = ::openUrlInBrowser,
+                        canOpenFiles = canOpenFiles,
+                        onLongPress = onLongPress,
+                        modifier = if (blockIdx > 0) proseMod.padding(top = 8.dp) else proseMod,
+                    )
                 }
 
                 is MdBlock.Paragraph -> {
@@ -545,48 +639,49 @@ fun MarkdownText(
                         isDark = isDark,
                         color = textColor,
                         fontSize = fontSize,
-                        lineHeight = lineHeight,
+                        lineHeight = bodyLine,
                         fontWeight = FontWeight.Normal,
                         onOpenUrl = ::openUrlInBrowser,
+                        canOpenFiles = canOpenFiles,
                         onLongPress = onLongPress,
+                        modifier = proseMod,
                     )
                 }
 
                 is MdBlock.CodeBlock -> {
+                    // Chỉ khối có dòng dài mới tràn khỏi cột chữ.
+                    val wide = columnLimited && remember(block.code) { codeHasLongLines(block.code) }
                     MarkdownCodeBlockCard(
                         language = block.language,
                         code = block.code,
                         isClosed = block.isClosed,
                         isDark = isDark,
                         onLongPress = onLongPress,
+                        modifier = if (wide) Modifier else proseMod,
                     )
                 }
 
                 is MdBlock.BlockQuote -> {
                     Row(
-                        modifier = Modifier
+                        modifier = proseMod
                             .fillMaxWidth()
-                            .height(IntrinsicSize.Min)
-                            .clip(RoundedCornerShape(9.dp))
-                            .background(ElevatedSurface.copy(alpha = 0.65f))
-                            .padding(horizontal = 11.dp, vertical = 9.dp),
+                            .height(IntrinsicSize.Min),
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(3.dp)
+                                .width(2.dp)
                                 .fillMaxHeight()
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(ClaudeAmber),
+                                .background(Hairline),
                         )
-                        Spacer(Modifier.width(10.dp))
+                        Spacer(Modifier.width(12.dp))
                         MarkdownInlineText(
                             rawText = block.text,
                             isDark = isDark,
                             color = TextSecondary,
-                            fontSize = 14.sp,
-                            lineHeight = 20.sp,
-                            fontStyle = FontStyle.Italic,
+                            fontSize = fontSize,
+                            lineHeight = bodyLine,
                             onOpenUrl = ::openUrlInBrowser,
+                            canOpenFiles = canOpenFiles,
                             onLongPress = onLongPress,
                             modifier = Modifier.weight(1f),
                         )
@@ -594,27 +689,23 @@ fun MarkdownText(
                 }
 
                 is MdBlock.ListGroup -> {
-                    Column(verticalArrangement = Arrangement.spacedBy(5.dp)) {
+                    Column(proseMod, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         block.items.forEach { item ->
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
-                                    .padding(start = (item.indentLevel * 14).dp),
+                                    .padding(start = (item.indentLevel * 16).dp),
                                 verticalAlignment = Alignment.Top,
                             ) {
                                 if (item.taskChecked != null) {
                                     val checked = item.taskChecked
                                     Box(
                                         modifier = Modifier
-                                            .padding(top = 3.dp)
+                                            .padding(top = ((bodyLine.value - 16f) / 2f).coerceAtLeast(0f).dp)
                                             .size(16.dp)
-                                            .clip(RoundedCornerShape(4.dp))
-                                            .background(if (checked) StatusGreen.copy(alpha = 0.18f) else CodeSurface)
-                                            .border(
-                                                1.dp,
-                                                if (checked) StatusGreen else Hairline,
-                                                RoundedCornerShape(4.dp),
-                                            ),
+                                            .clip(RoundedCornerShape(Radius.xs))
+                                            .background(CodeSurface)
+                                            .border(1.dp, Hairline, RoundedCornerShape(Radius.xs)),
                                         contentAlignment = Alignment.Center,
                                     ) {
                                         if (checked) {
@@ -625,12 +716,10 @@ fun MarkdownText(
                                 } else {
                                     Text(
                                         text = item.markerLabel,
-                                        color = ClaudeAmber,
+                                        color = TextMuted,
                                         fontSize = fontSize,
-                                        lineHeight = lineHeight,
-                                        fontFamily = if (item.ordered) FontFamily.Monospace else FontFamily.Default,
-                                        fontWeight = FontWeight.Bold,
-                                        style = TextStyle(fontFeatureSettings = "tnum"),
+                                        lineHeight = bodyLine,
+                                        style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                                         modifier = Modifier.widthIn(min = if (item.ordered) 22.dp else 14.dp),
                                     )
                                     Spacer(Modifier.width(6.dp))
@@ -640,8 +729,9 @@ fun MarkdownText(
                                     isDark = isDark,
                                     color = textColor,
                                     fontSize = fontSize,
-                                    lineHeight = lineHeight,
+                                    lineHeight = bodyLine,
                                     onOpenUrl = ::openUrlInBrowser,
+                                    canOpenFiles = canOpenFiles,
                                     onLongPress = onLongPress,
                                     modifier = Modifier.weight(1f),
                                 )
@@ -651,15 +741,18 @@ fun MarkdownText(
                 }
 
                 is MdBlock.Table -> {
-                    MarkdownTableCard(
+                    MarkdownTable(
                         table = block,
                         isDark = isDark,
+                        textColor = textColor,
                         onOpenUrl = ::openUrlInBrowser,
+                        canOpenFiles = canOpenFiles,
+                        proseMaxWidth = proseMaxWidth,
                     )
                 }
 
                 MdBlock.HorizontalRule -> {
-                    HDivider(Modifier.padding(vertical = 4.dp))
+                    HDivider(proseMod.padding(vertical = 4.dp))
                 }
             }
         }
@@ -675,35 +768,34 @@ private fun MarkdownInlineText(
     lineHeight: TextUnit,
     fontWeight: FontWeight = FontWeight.Normal,
     fontStyle: FontStyle = FontStyle.Normal,
+    textAlign: TextAlign? = null,
     onOpenUrl: (String) -> Unit,
+    canOpenFiles: Boolean = true,
     onLongPress: (() -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
-    val annotated = remember(rawText, isDark) {
-        parseInlineMarkdownToAnnotated(text = rawText, isDark = isDark)
+    val linkColor = ClaudeAmber
+    val codeBg = ElevatedSurface
+    val codeFg = TextPrimary
+    // Chuỗi được nhớ theo nội dung; handler có thể đổi giữa các lần recompose nên đọc qua state.
+    val currentOnOpenUrl by rememberUpdatedState(onOpenUrl)
+    val annotated = remember(rawText, isDark, linkColor, codeBg, codeFg, canOpenFiles) {
+        val parsed = parseInlineMarkdownToAnnotated(
+            text = rawText,
+            isDark = isDark,
+            linkColor = linkColor,
+            codeBg = codeBg,
+            codeFg = codeFg,
+            fileRefsAsLinks = canOpenFiles,
+        )
+        withClickableLinks(parsed) { target -> currentOnOpenUrl(target) }
     }
-    val hasLinks = remember(annotated) {
-        annotated.getStringAnnotations(URL_ANNOTATION_TAG, 0, annotated.length).isNotEmpty()
-    }
-    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
 
-    val gestureModifier = if (hasLinks || onLongPress != null) {
-        Modifier.pointerInput(annotated, onLongPress) {
-            detectTapGestures(
-                onLongPress = {
-                    onLongPress?.invoke()
-                },
-                onTap = { pos ->
-                    val layout = layoutResult ?: return@detectTapGestures
-                    val offset = layout.getOffsetForPosition(pos)
-                    val hit = annotated
-                        .getStringAnnotations(URL_ANNOTATION_TAG, offset, offset)
-                        .firstOrNull()
-                    if (hit != null) {
-                        onOpenUrl(hit.item)
-                    }
-                },
-            )
+    // Không gắn pointerInput nào khi không có onLongPress: liên kết do LinkAnnotation xử lý
+    // nên nhấn giữ đi thẳng tới SelectionContainer để chọn chữ.
+    val gestureModifier = if (onLongPress != null) {
+        Modifier.pointerInput(onLongPress) {
+            detectTapGestures(onLongPress = { onLongPress() })
         }
     } else {
         Modifier
@@ -716,9 +808,24 @@ private fun MarkdownInlineText(
         lineHeight = lineHeight,
         fontWeight = fontWeight,
         fontStyle = fontStyle,
-        onTextLayout = { layoutResult = it },
+        textAlign = textAlign,
         modifier = modifier.then(gestureModifier),
     )
+}
+
+/** Gắn `LinkAnnotation.Clickable` lên mỗi vùng có chú thích [URL_ANNOTATION_TAG]. */
+private fun withClickableLinks(text: AnnotatedString, onOpen: (String) -> Unit): AnnotatedString {
+    val targets = text.getStringAnnotations(URL_ANNOTATION_TAG, 0, text.length)
+    if (targets.isEmpty()) return text
+    return AnnotatedString.Builder(text).apply {
+        targets.forEach { range ->
+            addLink(
+                LinkAnnotation.Clickable(tag = range.item) { onOpen(range.item) },
+                range.start,
+                range.end,
+            )
+        }
+    }.toAnnotatedString()
 }
 
 @OptIn(ExperimentalFoundationApi::class)
@@ -729,6 +836,7 @@ fun MarkdownCodeBlockCard(
     isClosed: Boolean = true,
     isDark: Boolean = AppThemeState.palette.isDark,
     onLongPress: (() -> Unit)? = null,
+    modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
     var copied by remember { mutableStateOf(false) }
@@ -740,22 +848,21 @@ fun MarkdownCodeBlockCard(
         }
     }
 
-    val highlighted = remember(code, language, isDark) {
+    // Khoá theo bộ màu cú pháp: đổi palette cùng độ sáng cũng tô lại.
+    val syntax = syntaxColors()
+    val highlighted = remember(code, language, isDark, syntax) {
         highlightCodeSyntax(raw = code, extOrLanguage = language, isDark = isDark)
     }
 
-    val langBadge = remember(language) {
-        language.trim().uppercase().ifEmpty { "MÃ NGUỒN" }
-    }
+    val langLabel = remember(language) { language.trim() }
+    // Dòng mã dài: cho phép xuống dòng thay vì cuộn ngang (cuộn ngang tranh cử chỉ với tay cầm chọn chữ).
+    val hasLongLines = remember(code) { codeHasLongLines(code) }
+    var wrapLines by rememberSaveable { mutableStateOf(false) }
 
     Column(
-        modifier = Modifier
+        modifier = modifier
             .fillMaxWidth()
-            .surfaceCard(
-                radius = 11.dp,
-                bg = CodeSurface,
-                borderColor = Hairline,
-            )
+            .surfaceCard(radius = Radius.md, bg = CodeSurface)
             .let { mod ->
                 if (onLongPress != null) {
                     mod.combinedClickable(
@@ -767,69 +874,53 @@ fun MarkdownCodeBlockCard(
                 }
             },
     ) {
-        // Thanh tiêu đề khối mã: Nhãn ngôn ngữ + nút Sao chép
+        // Thanh tiêu đề khối mã: tên ngôn ngữ + nút chép, chung nền với phần mã
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(PanelBg)
-                .padding(horizontal = 12.dp, vertical = 6.dp),
+                .padding(start = 12.dp, end = 4.dp, top = 2.dp, bottom = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            StatusDot(
-                color = if (isClosed) ClaudeAmber else StatusAmber,
-                size = 6.dp,
-            )
-            Spacer(Modifier.width(7.dp))
-            Text(
-                text = langBadge,
-                color = ClaudeAmber,
-                fontSize = 11.sp,
-                fontFamily = FontFamily.Monospace,
-                fontWeight = FontWeight.Bold,
-                letterSpacing = 0.4.sp,
-            )
-            if (!isClosed) {
-                Spacer(Modifier.width(6.dp))
+            if (langLabel.isNotEmpty()) {
                 Text(
-                    text = "· đang stream…",
+                    text = langLabel,
                     color = TextMuted,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontSize = TextSize.caption,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f, fill = false),
+                )
+            }
+            if (!isClosed) {
+                if (langLabel.isNotEmpty()) Spacer(Modifier.width(8.dp))
+                Text(
+                    text = "Đang viết…",
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    maxLines = 1,
                 )
             }
             Spacer(Modifier.weight(1f))
-
-            Row(
-                modifier = Modifier
-                    .height(26.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .background(if (copied) StatusGreen.copy(alpha = 0.16f) else CardSurface)
-                    .border(
-                        1.dp,
-                        if (copied) StatusGreen.copy(alpha = 0.45f) else Hairline,
-                        RoundedCornerShape(6.dp),
-                    )
-                    .clickable {
-                        copyTextToClipboard(context, code, label = "code")
-                        copied = true
-                    }
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(
-                    d = if (copied) Ic.CHECK else Ic.COPY,
-                    color = if (copied) StatusGreen else TextSecondary,
-                    size = 12.dp,
-                    stroke = 2.dp,
+            if (hasLongLines) {
+                AppButton(
+                    label = "Xuống dòng",
+                    onClick = { wrapLines = !wrapLines },
+                    kind = if (wrapLines) ButtonKind.Tonal else ButtonKind.Ghost,
+                    compact = true,
                 )
-                Spacer(Modifier.width(5.dp))
-                Text(
-                    text = if (copied) "Đã chép" else "Sao chép",
-                    color = if (copied) StatusGreen else TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
+                Spacer(Modifier.width(4.dp))
             }
+            AppButton(
+                label = if (copied) "Đã chép" else "Chép",
+                onClick = {
+                    copyTextToClipboard(context, code, label = "code")
+                    copied = true
+                },
+                kind = ButtonKind.Ghost,
+                icon = if (copied) Ic.CHECK else Ic.COPY,
+                compact = true,
+            )
         }
 
         HDivider()
@@ -837,26 +928,32 @@ fun MarkdownCodeBlockCard(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .horizontalScroll(rememberScrollState())
+                .let { if (wrapLines) it else it.horizontalScroll(rememberScrollState()) }
                 .padding(horizontal = 12.dp, vertical = 10.dp),
         ) {
             Text(
                 text = highlighted,
                 color = TextPrimary,
-                fontSize = 13.sp,
-                lineHeight = 19.sp,
-                fontFamily = FontFamily.Monospace,
-                style = TextStyle(fontFeatureSettings = "tnum"),
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                fontFamily = MonoFont,
+                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
             )
         }
     }
 }
 
+/** Khối mã có dòng dài hơn ~72 ký tự: hiện nút "Xuống dòng" và được tràn khỏi cột chữ. */
+private fun codeHasLongLines(code: String): Boolean = code.lineSequence().any { it.length > 72 }
+
 @Composable
-private fun MarkdownTableCard(
+private fun MarkdownTable(
     table: MdBlock.Table,
     isDark: Boolean,
+    textColor: Color,
     onOpenUrl: (String) -> Unit,
+    canOpenFiles: Boolean,
+    proseMaxWidth: Dp = Dp.Unspecified,
 ) {
     val colCount = table.headers.size.coerceAtLeast(1)
     val colWidths = remember(table) {
@@ -869,19 +966,20 @@ private fun MarkdownTableCard(
             (maxChars.coerceIn(8, 38) * 8.5f + 24f).dp
         }
     }
+    // Bề rộng cố định để đường kẻ ngang chạy hết bảng khi cuộn ngang
+    val tableWidth = remember(colWidths) { colWidths.fold(0.dp) { acc, w -> acc + w } }
+    // Bảng vừa cột chữ thì ở trong cột; rộng hơn thì tràn ra hết bề rộng cha cho phép.
+    val fitsColumn = !proseMaxWidth.isSpecified || tableWidth <= proseMaxWidth
 
     Box(
-        modifier = Modifier
+        modifier = (if (fitsColumn) Modifier.widthIn(max = proseMaxWidth) else Modifier)
             .fillMaxWidth()
-            .surfaceCard(radius = 10.dp, bg = CodeSurface, borderColor = Hairline)
             .horizontalScroll(rememberScrollState()),
     ) {
-        Column {
-            // Header row
+        Column(Modifier.width(tableWidth)) {
+            // Hàng tiêu đề
             Row(
-                modifier = Modifier
-                    .background(ElevatedSurface)
-                    .padding(vertical = 7.dp),
+                modifier = Modifier.padding(vertical = 6.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 table.headers.forEachIndexed { idx, header ->
@@ -889,13 +987,17 @@ private fun MarkdownTableCard(
                     Box(
                         modifier = Modifier
                             .width(colWidths[idx])
-                            .padding(horizontal = 10.dp),
+                            .padding(end = 16.dp),
                     ) {
+                        val headerText = remember(header, isDark, ClaudeAmber, ElevatedSurface, TextPrimary) {
+                            parseInlineMarkdownToAnnotated(header, isDark, fileRefsAsLinks = false)
+                        }
                         Text(
-                            text = parseInlineMarkdownToAnnotated(header, isDark),
-                            color = TextPrimary,
-                            fontSize = 12.5.sp,
-                            fontWeight = FontWeight.Bold,
+                            text = headerText,
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
+                            lineHeight = 16.sp,
+                            fontWeight = FontWeight.Medium,
                             textAlign = align,
                             modifier = Modifier.fillMaxWidth(),
                         )
@@ -904,15 +1006,13 @@ private fun MarkdownTableCard(
             }
             HDivider()
 
-            // Body rows
+            // Các hàng dữ liệu
             table.rows.forEachIndexed { rowIdx, row ->
                 if (rowIdx > 0) {
                     HDivider()
                 }
                 Row(
-                    modifier = Modifier
-                        .background(if (rowIdx % 2 == 0) CodeSurface else CardSurface.copy(alpha = 0.5f))
-                        .padding(vertical = 6.dp),
+                    modifier = Modifier.padding(vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     for (colIdx in 0 until colCount) {
@@ -921,15 +1021,17 @@ private fun MarkdownTableCard(
                         Box(
                             modifier = Modifier
                                 .width(colWidths[colIdx])
-                                .padding(horizontal = 10.dp),
+                                .padding(end = 16.dp),
                         ) {
                             MarkdownInlineText(
                                 rawText = cellText,
                                 isDark = isDark,
-                                color = TextSecondary,
-                                fontSize = 12.5.sp,
-                                lineHeight = 18.sp,
+                                color = textColor,
+                                fontSize = TextSize.body,
+                                lineHeight = 20.sp,
+                                textAlign = align,
                                 onOpenUrl = onOpenUrl,
+                                canOpenFiles = canOpenFiles,
                                 modifier = Modifier.fillMaxWidth(),
                             )
                         }
@@ -940,249 +1042,13 @@ private fun MarkdownTableCard(
     }
 }
 
-// ───────────────────────────── Hộp thoại thao tác trên tin nhắn (Long-press) ─────────────────────────────
+// ───────────────────────────── Hộp thoại thao tác trên tin nhắn ─────────────────────────────
 
 fun copyTextToClipboard(context: Context, text: String, label: String = "message") {
     try {
         val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         cm?.setPrimaryClip(ClipData.newPlainText(label, text))
     } catch (_: Exception) {
-    }
-}
-
-@Composable
-fun MessageActionsDialog(
-    roleLabel: String,
-    messagePreview: String,
-    isLastUserMessage: Boolean,
-    onCopy: () -> Unit,
-    onSelectText: () -> Unit,
-    onEditAndResend: (() -> Unit)? = null,
-    onResend: (() -> Unit)? = null,
-    onDismiss: () -> Unit,
-) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.CHAT, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Thao tác tin nhắn · $roleLabel",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = messagePreview.replace("\n", " ").take(72),
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            MessageActionMenuRow(
-                icon = Ic.COPY,
-                label = "Sao chép",
-                subtitle = "Chép toàn bộ nội dung vào bộ nhớ tạm",
-                tint = TextPrimary,
-                onClick = {
-                    onDismiss()
-                    onCopy()
-                },
-            )
-
-            MessageActionMenuRow(
-                icon = Ic.TYPE,
-                label = "Chọn văn bản",
-                subtitle = "Mở khung bôi đen để chọn và chép từng đoạn",
-                tint = GeminiBlue,
-                onClick = {
-                    onDismiss()
-                    onSelectText()
-                },
-            )
-
-            if (isLastUserMessage) {
-                if (onEditAndResend != null) {
-                    MessageActionMenuRow(
-                        icon = Ic.EDIT,
-                        label = "Sửa & gửi lại",
-                        subtitle = "Chỉnh sửa nội dung tin nhắn cuối rồi gửi lại",
-                        tint = ClaudeAmber,
-                        onClick = {
-                            onDismiss()
-                            onEditAndResend()
-                        },
-                    )
-                }
-                if (onResend != null) {
-                    MessageActionMenuRow(
-                        icon = Ic.REFRESH,
-                        label = "Gửi lại",
-                        subtitle = "Gửi lại ngay tin nhắn này cho Agent",
-                        tint = StatusGreen,
-                        onClick = {
-                            onDismiss()
-                            onResend()
-                        },
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun MessageActionMenuRow(
-    icon: String,
-    label: String,
-    subtitle: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = 11.dp, bg = CardSurface)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 13.dp, vertical = 10.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        IconTile(icon, tint, boxSize = 32.dp, radius = 8.dp, iconSize = 16.dp)
-        Spacer(Modifier.width(11.dp))
-        Column(Modifier.weight(1f)) {
-            Text(
-                text = label,
-                color = tint,
-                fontSize = 14.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Text(
-                text = subtitle,
-                color = TextMuted,
-                fontSize = 11.5.sp,
-            )
-        }
-    }
-}
-
-@Composable
-fun SelectMessageTextDialog(
-    title: String,
-    text: String,
-    onDismiss: () -> Unit,
-) {
-    val context = LocalContext.current
-    var copiedAll by remember { mutableStateOf(false) }
-
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(18.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.TYPE, GeminiBlue, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Chọn văn bản · $title",
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Nhấn giữ trên chữ để kéo thanh chọn từng phần",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(32.dp)
-                        .surfaceCard(radius = 8.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextSecondary, size = 15.dp)
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 140.dp, max = 380.dp)
-                    .surfaceCard(radius = 12.dp, bg = CodeSurface)
-                    .verticalScroll(rememberScrollState())
-                    .padding(14.dp),
-            ) {
-                SelectionContainer {
-                    Text(
-                        text = text,
-                        color = TextPrimary,
-                        fontSize = 14.sp,
-                        lineHeight = 21.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .clickable {
-                            copyTextToClipboard(context, text)
-                            copiedAll = true
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = if (copiedAll) "Đã chép toàn bộ ✓" else "Sao chép toàn bộ",
-                        color = if (copiedAll) StatusGreen else TextPrimary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(ClaudeAmber)
-                        .clickable(onClick = onDismiss)
-                        .padding(horizontal = 18.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Đóng",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-        }
     }
 }
 
@@ -1196,118 +1062,44 @@ fun EditAndResendMessageDialog(
     var editedText by rememberSaveable(initialText) { mutableStateOf(initialText) }
     val canSend = editedText.trim().isNotEmpty()
 
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
+    AppDialog(
+        title = "Sửa & gửi lại",
+        onDismiss = onDismiss,
+        maxWidth = 560.dp,
+        // Chạm ra ngoài không được làm mất bản đang sửa; đóng bằng "Huỷ" hoặc nút Back.
+        dismissOnOutside = false,
+        actions = {
+            AppButton(label = "Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(
+                label = "Đưa xuống ô nhập",
+                onClick = {
+                    onDismiss()
+                    onMoveToComposer(editedText.trim())
+                },
+                kind = ButtonKind.Ghost,
+                enabled = canSend,
+            )
+            AppButton(
+                label = "Gửi lại",
+                onClick = {
+                    onDismiss()
+                    onSendEdited(editedText.trim())
+                },
+                kind = ButtonKind.Primary,
+                enabled = canSend,
+            )
+        },
+    ) {
+        AppTextField(
+            value = editedText,
+            onValueChange = { editedText = it },
+            singleLine = false,
+            minHeight = 110.dp,
+            label = "Nội dung tin nhắn",
+            textSize = TextSize.reading,
             modifier = Modifier
                 .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .padding(18.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.EDIT, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Sửa & gửi lại tin nhắn",
-                        color = TextPrimary,
-                        fontSize = 15.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Chỉnh sửa nội dung bên dưới rồi bấm Gửi lại",
-                        color = TextMuted,
-                        fontSize = 11.5.sp,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(12.dp))
-
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .heightIn(min = 110.dp, max = 260.dp)
-                    .surfaceCard(
-                        radius = 12.dp,
-                        bg = CodeSurface,
-                        borderColor = ClaudeAmber.copy(alpha = 0.5f),
-                    )
-                    .padding(12.dp),
-            ) {
-                BasicTextField(
-                    value = editedText,
-                    onValueChange = { editedText = it },
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 14.sp,
-                        lineHeight = 20.sp,
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Spacer(Modifier.height(14.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .height(40.dp)
-                        .surfaceCard(radius = 10.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss)
-                        .padding(horizontal = 14.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Huỷ",
-                        color = TextSecondary,
-                        fontSize = 13.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .height(40.dp)
-                        .surfaceCard(radius = 10.dp, bg = ElevatedSurface)
-                        .clickable(enabled = canSend) {
-                            onDismiss()
-                            onMoveToComposer(editedText.trim())
-                        }
-                        .padding(horizontal = 12.dp),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Đưa xuống ô nhập",
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(40.dp)
-                        .clip(RoundedCornerShape(10.dp))
-                        .background(if (canSend) ClaudeAmber else CardSurface)
-                        .clickable(enabled = canSend) {
-                            onDismiss()
-                            onSendEdited(editedText.trim())
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Gửi lại",
-                        color = if (canSend) Color(0xFF0B0C0E) else TextMuted,
-                        fontSize = 13.5.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
-            }
-        }
+                .heightIn(max = 300.dp),
+        )
     }
 }

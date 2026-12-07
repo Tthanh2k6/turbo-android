@@ -3,52 +3,47 @@ package vn.trungthanh.turboandroid
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.SolidColor
-import androidx.compose.ui.text.TextStyle
-import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
@@ -65,7 +60,8 @@ fun ProjectsSidebar(
     searchingContent: Boolean,
     onSelectSession: (SessionSummary) -> Unit,
     onSelectProjectPath: (String) -> Unit,
-    onCreateSession: (cwd: String, agentId: String, model: String) -> Unit,
+    /** `onResult(null)` khi đã tạo xong, `onResult(lỗi)` khi không tạo được: hộp Phiên mới giữ mở và báo lỗi. */
+    onCreateSession: (cwd: String, agentId: String, model: String, onResult: (error: String?) -> Unit) -> Unit,
     onAddProject: (path: String) -> Unit,
     onTogglePinProject: (ProjectItem) -> Unit,
     onRemoveProject: (ProjectItem) -> Unit,
@@ -77,18 +73,26 @@ fun ProjectsSidebar(
     onClearSearchContent: () -> Unit,
     onOpenTerminalAtProject: (path: String) -> Unit = {},
     modifier: Modifier = Modifier,
+    /** Lỗi của lần tìm nội dung gần nhất (null = không lỗi). Có lỗi thì hiện dòng lỗi + "Thử lại". */
+    searchContentError: String? = null,
+    /** Mở trang Cài đặt › Agent (nút "Đăng nhập" trong hộp Phiên mới). null = không hiện nút. */
+    onOpenAgentsPage: (() -> Unit)? = null,
 ) {
     var showSearchBox by rememberSaveable { mutableStateOf(false) }
     var searchQuery by rememberSaveable { mutableStateOf("") }
     var sortBy by rememberSaveable { mutableStateOf("recent") } // "recent" | "name"
+    var showSortMenu by remember { mutableStateOf(false) }
+    // Truy vấn đã gửi đi tìm nội dung, để ghi câu "không có kết quả" và để Thử lại
+    var lastContentQuery by rememberSaveable { mutableStateOf("") }
 
     var showAddProjectPicker by rememberSaveable { mutableStateOf(false) }
     var newSessionDialogProjectPath by rememberSaveable { mutableStateOf<String?>(null) }
 
-    var menuProject by remember { mutableStateOf<ProjectItem?>(null) }
+    // Menu ⋮ đang mở: khoá theo dự án / theo chỗ hiện của phiên (một phiên có thể hiện ở nhiều mục)
+    var menuProjectPath by remember { mutableStateOf<String?>(null) }
     var confirmRemoveProject by remember { mutableStateOf<ProjectItem?>(null) }
 
-    var menuSession by remember { mutableStateOf<SessionSummary?>(null) }
+    var menuSessionKey by remember { mutableStateOf<String?>(null) }
     var renameTargetSession by remember { mutableStateOf<SessionSummary?>(null) }
     var confirmDeleteSession by remember { mutableStateOf<SessionSummary?>(null) }
 
@@ -122,9 +126,9 @@ fun ProjectsSidebar(
             } else if (sortBy == "name") {
                 a.name.compareTo(b.name, ignoreCase = true)
             } else {
-                val aLatest = a.sessions.maxOfOrNull { it.updatedAt.ifEmpty { it.createdAt } }.orEmpty()
-                val bLatest = b.sessions.maxOfOrNull { it.updatedAt.ifEmpty { it.createdAt } }.orEmpty()
-                bLatest.compareTo(aLatest)
+                // Giữ nguyên thứ tự dự án (người dùng không muốn dự án nhảy chỗ theo hoạt động);
+                // chỉ phiên trong mỗi dự án được xếp theo lần dùng gần nhất.
+                0
             }
         }
     }
@@ -140,207 +144,152 @@ fun ProjectsSidebar(
             .distinctBy { it.id }
     }
 
+    // Các mục menu ⋮ của một phiên (dùng chung cho mọi chỗ hiện hàng phiên)
+    val sessionMenu: @Composable ColumnScope.(SessionSummary) -> Unit = { sess ->
+        SessionMenuItems(
+            session = sess,
+            onCompactNow = {
+                menuSessionKey = null
+                onCompactSession(sess)
+            },
+            onRename = {
+                menuSessionKey = null
+                renameTargetSession = sess
+            },
+            onTogglePin = {
+                menuSessionKey = null
+                onTogglePinSession(sess)
+            },
+            onDelete = {
+                menuSessionKey = null
+                confirmDeleteSession = sess
+            },
+        )
+    }
+
     Column(
         modifier = modifier
             .background(PanelBg)
-            .padding(horizontal = 12.dp, vertical = 12.dp),
+            .padding(12.dp),
     ) {
-        // Header "Dự án" theo phong cách Antigravity: Search, Sort, + Dự án
+        // Đầu bảng: tên bảng + Tìm, Sắp xếp, Thêm dự án
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 4.dp, vertical = 2.dp),
+                .padding(start = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "Dự án",
                 color = TextPrimary,
-                fontSize = 15.sp,
-                fontWeight = FontWeight.Bold,
+                fontSize = TextSize.body,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
                 modifier = Modifier.weight(1f),
             )
 
-            // Nút Tìm kiếm
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(if (showSearchBox) ClaudeAmber.copy(alpha = 0.16f) else Color.Transparent)
-                    .clickable {
-                        showSearchBox = !showSearchBox
-                        if (!showSearchBox) {
-                            searchQuery = ""
-                            onClearSearchContent()
-                        }
-                    },
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(
-                    d = Ic.SEARCH,
-                    color = if (showSearchBox) ClaudeAmber else TextSecondary,
-                    size = 16.dp,
+            // Sắp xếp: chữ ghi rõ thứ tự đang dùng, chạm để chọn
+            Box {
+                PickerButton(
+                    label = if (sortBy == "name") "Tên" else "Gần đây",
+                    onClick = { showSortMenu = true },
                 )
+                AppMenu(expanded = showSortMenu, onDismiss = { showSortMenu = false }) {
+                    MenuRow(
+                        label = "Gần đây nhất",
+                        onClick = { sortBy = "recent"; showSortMenu = false },
+                        icon = Ic.CLOCK,
+                        hint = if (sortBy == "recent") "Đang dùng" else "",
+                    )
+                    MenuRow(
+                        label = "Theo tên",
+                        onClick = { sortBy = "name"; showSortMenu = false },
+                        icon = Ic.SORT,
+                        hint = if (sortBy == "name") "Đang dùng" else "",
+                    )
+                }
             }
 
-            Spacer(Modifier.width(4.dp))
-
-            // Nút Sắp xếp (Gần đây / Tên)
-            Row(
-                modifier = Modifier
-                    .height(30.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(CardSurface)
-                    .border(1.dp, Hairline, RoundedCornerShape(8.dp))
-                    .clickable {
-                        sortBy = if (sortBy == "recent") "name" else "recent"
+            // Tìm kiếm
+            AppIconButton(
+                icon = Ic.SEARCH,
+                onClick = {
+                    showSearchBox = !showSearchBox
+                    if (!showSearchBox) {
+                        searchQuery = ""
+                        lastContentQuery = ""
+                        onClearSearchContent()
                     }
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.SORT, TextSecondary, size = 14.dp)
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = if (sortBy == "recent") "Mới" else "A-Z",
-                    color = TextSecondary,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.SemiBold,
-                )
-            }
+                },
+                selected = showSearchBox,
+                contentDescription = if (showSearchBox) "Đóng tìm kiếm" else "Tìm phiên",
+            )
 
-            Spacer(Modifier.width(4.dp))
-
-            // Nút "+ Dự án" mở Folder Picker
-            Row(
-                modifier = Modifier
-                    .height(30.dp)
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(ClaudeAmber.copy(alpha = 0.16f))
-                    .border(1.dp, ClaudeAmber.copy(alpha = 0.45f), RoundedCornerShape(8.dp))
-                    .clickable { showAddProjectPicker = true }
-                    .padding(horizontal = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.FOLDER_PLUS, ClaudeAmber, size = 14.dp)
-                Spacer(Modifier.width(4.dp))
-                Text(
-                    text = "+ Dự án",
-                    color = ClaudeAmber,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
+            // Thêm dự án: mở Folder Picker
+            AppIconButton(
+                icon = Ic.FOLDER_PLUS,
+                onClick = { showAddProjectPicker = true },
+                contentDescription = "Thêm dự án",
+            )
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
         // Nút "Phiên mới" mở hộp thoại chọn thư mục dự án + agent + model
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .height(38.dp)
-                .clip(RoundedCornerShape(11.dp))
-                .background(ClaudeAmber)
-                .clickable {
-                    newSessionDialogProjectPath = selectedProjectPath.ifEmpty {
-                        projects.firstOrNull()?.path ?: "/home/thanh"
-                    }
+        AppButton(
+            label = "Phiên mới · ${agentVisualFor(selectedAgentId).shortBadge}",
+            onClick = {
+                newSessionDialogProjectPath = selectedProjectPath.ifEmpty {
+                    projects.firstOrNull()?.path ?: DEFAULT_HOME_DIR
                 }
-                .padding(horizontal = 12.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.Center,
-        ) {
-            LineIcon(Ic.PLUS, Color(0xFF0B0C0E), size = 15.dp, stroke = 2.2.dp)
-            Spacer(Modifier.width(6.dp))
-            Text(
-                text = "Phiên mới",
-                color = Color(0xFF0B0C0E),
-                fontSize = 13.sp,
-                fontWeight = FontWeight.Bold,
-            )
-            Spacer(Modifier.width(6.dp))
-            Box(
-                modifier = Modifier
-                    .clip(RoundedCornerShape(5.dp))
-                    .background(Color(0xFF0B0C0E).copy(alpha = 0.16f))
-                    .padding(horizontal = 6.dp, vertical = 2.dp),
-            ) {
-                Text(
-                    text = agentVisualFor(selectedAgentId).shortBadge,
-                    color = Color(0xFF0B0C0E),
-                    fontSize = 10.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
-        }
+            },
+            modifier = Modifier.fillMaxWidth(),
+            kind = ButtonKind.Primary,
+            icon = Ic.PLUS,
+        )
 
         // Ô Tìm kiếm (lọc tiêu đề trực tiếp + Enter để tìm toàn văn GET /api/sessions?query=)
         if (showSearchBox) {
-            Spacer(Modifier.height(10.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(38.dp)
-                    .surfaceCard(
-                        radius = 10.dp,
-                        bg = CodeSurface,
-                        borderColor = if (cleanQuery.isNotEmpty()) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                    )
-                    .padding(horizontal = 10.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.SEARCH, TextMuted, size = 14.dp)
-                Spacer(Modifier.width(7.dp))
-                Box(Modifier.weight(1f)) {
-                    if (searchQuery.isEmpty()) {
-                        Text(
-                            text = "Tìm phiên (Enter: tìm cả nội dung)",
-                            color = TextMuted,
-                            fontSize = 12.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = {
-                            searchQuery = it
-                            if (it.isBlank()) onClearSearchContent()
-                        },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = TextPrimary,
-                            fontSize = 12.sp,
-                        ),
-                        cursorBrush = SolidColor(ClaudeAmber),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(
-                            onSearch = {
-                                if (cleanQuery.isNotEmpty()) {
-                                    onSearchContent(cleanQuery)
-                                }
-                            },
-                        ),
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                }
-                if (searchQuery.isNotEmpty()) {
-                    Box(
-                        modifier = Modifier
-                            .size(20.dp)
-                            .clip(CircleShape)
-                            .clickable {
+            Spacer(Modifier.height(8.dp))
+            AppTextField(
+                value = searchQuery,
+                onValueChange = {
+                    searchQuery = it
+                    if (it.isBlank()) onClearSearchContent()
+                },
+                modifier = Modifier.fillMaxWidth(),
+                placeholder = "Tìm phiên, Enter để tìm nội dung",
+                icon = Ic.SEARCH,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(
+                    onSearch = {
+                        if (cleanQuery.isNotEmpty()) {
+                            lastContentQuery = cleanQuery
+                            onSearchContent(cleanQuery)
+                        }
+                    },
+                ),
+                trailing = if (searchQuery.isNotEmpty()) {
+                    {
+                        AppIconButton(
+                            icon = Ic.CLOSE,
+                            onClick = {
                                 searchQuery = ""
+                                lastContentQuery = ""
                                 onClearSearchContent()
                             },
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        LineIcon(Ic.CLOSE, TextMuted, size = 12.dp)
+                            size = 40.dp,
+                            iconSize = 14.dp,
+                            contentDescription = "Xoá tìm kiếm",
+                        )
                     }
-                }
-            }
+                } else {
+                    null
+                },
+            )
         }
 
-        Spacer(Modifier.height(10.dp))
+        Spacer(Modifier.height(8.dp))
 
         // Danh sách cuộn chính: Kết quả tìm nội dung (nếu có), Mục "Đã ghim", và Danh sách Dự án
         LazyColumn(
@@ -348,7 +297,7 @@ fun ProjectsSidebar(
                 .weight(1f)
                 .fillMaxWidth(),
             contentPadding = PaddingValues(bottom = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp),
         ) {
             // Kết quả tìm kiếm nội dung từ GET /api/sessions?query=
             if (searchingContent) {
@@ -356,125 +305,185 @@ fun ProjectsSidebar(
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(horizontal = 8.dp, vertical = 6.dp),
+                            .heightIn(min = 40.dp)
+                            .padding(horizontal = 10.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        SpinningRing(color = ClaudeAmber, size = 13.dp)
-                        Spacer(Modifier.width(8.dp))
+                        SpinningRing(color = TextMuted, size = 13.dp, stroke = 1.8.dp)
+                        Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "Đang tìm trong nội dung hội thoại…",
-                            color = TextSecondary,
-                            fontSize = 12.sp,
+                            text = "Đang tìm trong nội dung…",
+                            color = TextMuted,
+                            fontSize = TextSize.caption,
                         )
                     }
                 }
+            } else if (searchContentError != null && lastContentQuery.isNotEmpty()) {
+                // Lỗi tìm kiếm tách khỏi "không có kết quả"
+                item(key = "search-error") {
+                    InlineNotice(
+                        text = "Không tìm được trong nội dung: $searchContentError",
+                        kind = NoticeKind.Error,
+                        onDismiss = {
+                            lastContentQuery = ""
+                            onClearSearchContent()
+                        },
+                        action = {
+                            AppButton(
+                                label = "Thử lại",
+                                onClick = { onSearchContent(lastContentQuery) },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                            )
+                        },
+                    )
+                    Spacer(Modifier.height(8.dp))
+                }
             } else if (searchResults != null) {
                 item(key = "search-results-header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 4.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
+                    SectionHeader(
+                        text = "Kết quả trong nội dung · ${searchResults.size}",
+                        modifier = Modifier.padding(start = 10.dp),
+                        trailing = {
+                            AppButton(
+                                label = "Đóng",
+                                onClick = { onClearSearchContent() },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
+                            )
+                        },
+                    )
+                }
+                if (searchResults.isEmpty()) {
+                    item(key = "search-no-results") {
                         Text(
-                            text = "KẾT QUẢ TÌM NỘI DUNG (${searchResults.size})",
-                            color = ClaudeAmber,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.5.sp,
-                            modifier = Modifier.weight(1f),
-                        )
-                        Text(
-                            text = "Đóng",
+                            text = lastContentQuery.ifEmpty { cleanQuery }.let { q ->
+                                if (q.isNotEmpty()) "Không có phiên nào chứa “$q”" else "Không có phiên nào khớp"
+                            },
                             color = TextMuted,
-                            fontSize = 11.sp,
-                            modifier = Modifier.clickable { onClearSearchContent() },
+                            fontSize = TextSize.caption,
+                            lineHeight = 18.sp,
+                            modifier = Modifier.padding(start = 10.dp, end = 10.dp, bottom = 4.dp),
                         )
                     }
                 }
                 searchResults.forEach { session ->
                     item(key = "search-hit-${session.id}") {
-                        AntigravitySessionRow(
+                        val menuKey = "search-hit-${session.id}"
+                        SessionRow(
                             session = session,
                             isSelected = session.id == activeSessionId,
                             effectiveState = if (session.id == activeSessionId) activeSessionState else session.state,
                             showFolderSubtitle = true,
                             onClick = { onSelectSession(session) },
-                            onOpenMenu = { menuSession = session },
+                            menuOpen = menuSessionKey == menuKey,
+                            onOpenMenu = { menuSessionKey = menuKey },
+                            onDismissMenu = { if (menuSessionKey == menuKey) menuSessionKey = null },
+                            menuContent = { sessionMenu(session) },
                         )
                     }
                 }
                 item(key = "search-divider") {
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(8.dp))
                     HDivider()
-                    Spacer(Modifier.height(6.dp))
+                    Spacer(Modifier.height(8.dp))
                 }
             }
 
-            // Mục "ĐÃ GHIM" đầu tiên
+            // Mục "Đã ghim" đầu tiên
             val pinnedProjects = sortedProjects.filter { it.pinned }
-            if (pinnedProjects.isNotEmpty() || pinnedSessions.isNotEmpty()) {
+            val hasPinnedSection = pinnedProjects.isNotEmpty() || pinnedSessions.isNotEmpty()
+            // Phiên đã ghim chỉ hiện một lần (ở mục "Đã ghim"), không lặp lại trong dự án
+            val pinnedSessionIds = pinnedSessions.mapTo(HashSet()) { it.id }
+            if (hasPinnedSection) {
                 item(key = "pinned-section-header") {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 6.dp, vertical = 3.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        LineIcon(Ic.PIN, ClaudeAmber, size = 12.dp)
-                        Spacer(Modifier.width(5.dp))
-                        Text(
-                            text = "ĐÃ GHIM",
-                            color = ClaudeAmber,
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.Bold,
-                            letterSpacing = 0.6.sp,
-                        )
-                    }
+                    SectionHeader(text = "Đã ghim", modifier = Modifier.padding(start = 10.dp))
                 }
 
                 // Các phiên đã ghim lẻ (truy cập nhanh 1 chạm)
                 pinnedSessions.forEach { session ->
                     item(key = "pinned-session-${session.id}") {
-                        AntigravitySessionRow(
+                        val menuKey = "pinned-session-${session.id}"
+                        SessionRow(
                             session = session,
                             isSelected = session.id == activeSessionId,
                             effectiveState = if (session.id == activeSessionId) activeSessionState else session.state,
                             showFolderSubtitle = false,
                             onClick = { onSelectSession(session) },
-                            onOpenMenu = { menuSession = session },
+                            menuOpen = menuSessionKey == menuKey,
+                            onOpenMenu = { menuSessionKey = menuKey },
+                            onDismissMenu = { if (menuSessionKey == menuKey) menuSessionKey = null },
+                            menuContent = { sessionMenu(session) },
                         )
                     }
                 }
             }
 
             // Danh sách từng dự án (ghim xếp trước, sau đó là các dự án khác)
+            val firstUnpinnedPath = sortedProjects.firstOrNull { !it.pinned }?.path
             sortedProjects.forEach { project ->
                 val isCollapsed = collapsedProjects[project.path] == true
                 val isSeeAll = seeAllProjects[project.path] == true
                 val isSelectedProj = project.path == selectedProjectPath
+
+                if (hasPinnedSection && project.path == firstUnpinnedPath) {
+                    item(key = "unpinned-section-header") {
+                        SectionHeader(
+                            text = if (pinnedProjects.isNotEmpty()) "Dự án khác" else "Tất cả dự án",
+                            modifier = Modifier.padding(start = 10.dp, top = 8.dp),
+                        )
+                    }
+                }
 
                 item(key = "proj-header-${project.path}") {
                     ProjectFolderHeaderRow(
                         project = project,
                         isCollapsed = isCollapsed,
                         isSelectedProject = isSelectedProj,
+                        // Mũi tên chỉ gập/mở; chạm tên chỉ chọn dự án (dự án đang gập thì mở ra)
                         onToggleCollapse = {
-                            onSelectProjectPath(project.path)
                             collapsedProjects[project.path] = !isCollapsed
+                        },
+                        onSelect = {
+                            onSelectProjectPath(project.path)
+                            if (isCollapsed) collapsedProjects[project.path] = false
                         },
                         onQuickNewSession = {
                             onSelectProjectPath(project.path)
                             newSessionDialogProjectPath = project.path
                         },
-                        onOpenMenu = {
-                            menuProject = project
+                        menuOpen = menuProjectPath == project.path,
+                        onOpenMenu = { menuProjectPath = project.path },
+                        onDismissMenu = { if (menuProjectPath == project.path) menuProjectPath = null },
+                        menuContent = {
+                            ProjectMenuItems(
+                                project = project,
+                                onNewSessionHere = {
+                                    menuProjectPath = null
+                                    newSessionDialogProjectPath = project.path
+                                },
+                                onOpenTerminalHere = {
+                                    menuProjectPath = null
+                                    onSelectProjectPath(project.path)
+                                    onOpenTerminalAtProject(project.path)
+                                },
+                                onTogglePin = {
+                                    menuProjectPath = null
+                                    onTogglePinProject(project)
+                                },
+                                onRemoveFromList = {
+                                    menuProjectPath = null
+                                    confirmRemoveProject = project
+                                },
+                            )
                         },
                     )
                 }
 
                 if (!isCollapsed) {
-                    val orderedSessions = project.sessions.sortedWith { a, b ->
+                    val orderedSessions = project.sessions
+                        .filterNot { it.id in pinnedSessionIds }
+                        .sortedWith { a, b ->
                         if (a.pinned != b.pinned) {
                             if (a.pinned) -1 else 1
                         } else {
@@ -493,16 +502,17 @@ fun ProjectsSidebar(
                     if (visibleSessions.isEmpty()) {
                         item(key = "proj-empty-${project.path}") {
                             Text(
-                                text = "Chưa có phiên · Chạm + để mở phiên mới",
+                                text = if (project.sessions.isEmpty()) "Chưa có phiên" else "Các phiên đã ghim ở trên",
                                 color = TextMuted,
-                                fontSize = 11.sp,
-                                modifier = Modifier.padding(start = 26.dp, top = 2.dp, bottom = 6.dp),
+                                fontSize = TextSize.caption,
+                                modifier = Modifier.padding(start = SessionIndent + 32.dp, top = 2.dp, bottom = 8.dp),
                             )
                         }
                     } else {
                         visibleSessions.forEach { session ->
                             item(key = "proj-${project.path}-sess-${session.id}") {
-                                AntigravitySessionRow(
+                                val menuKey = "proj-${project.path}-sess-${session.id}"
+                                SessionRow(
                                     session = session,
                                     isSelected = session.id == activeSessionId,
                                     effectiveState = if (session.id == activeSessionId) activeSessionState else session.state,
@@ -511,32 +521,24 @@ fun ProjectsSidebar(
                                         onSelectProjectPath(project.path)
                                         onSelectSession(session)
                                     },
-                                    onOpenMenu = { menuSession = session },
-                                    modifier = Modifier.padding(start = 10.dp),
+                                    menuOpen = menuSessionKey == menuKey,
+                                    onOpenMenu = { menuSessionKey = menuKey },
+                                    onDismissMenu = { if (menuSessionKey == menuKey) menuSessionKey = null },
+                                    menuContent = { sessionMenu(session) },
+                                    modifier = Modifier.padding(start = SessionIndent),
                                 )
                             }
                         }
 
                         if (totalCount > 6) {
                             item(key = "proj-seeall-${project.path}") {
-                                Row(
-                                    modifier = Modifier
-                                        .fillMaxWidth()
-                                        .padding(start = 22.dp, top = 2.dp, bottom = 4.dp)
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .clickable {
-                                            seeAllProjects[project.path] = !isSeeAll
-                                        }
-                                        .padding(horizontal = 8.dp, vertical = 5.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                ) {
-                                    Text(
-                                        text = if (isSeeAll) "Thu gọn danh sách" else "Xem tất cả ($totalCount)",
-                                        color = ClaudeAmber,
-                                        fontSize = 11.sp,
-                                        fontWeight = FontWeight.SemiBold,
-                                    )
-                                }
+                                AppButton(
+                                    label = if (isSeeAll) "Thu gọn" else "Xem tất cả ($totalCount)",
+                                    onClick = { seeAllProjects[project.path] = !isSeeAll },
+                                    modifier = Modifier.padding(start = SessionIndent),
+                                    kind = ButtonKind.Ghost,
+                                    compact = true,
+                                )
                             }
                         }
                     }
@@ -551,7 +553,7 @@ fun ProjectsSidebar(
         FolderPickerDialog(
             daemonUrl = daemonUrl,
             daemonToken = daemonToken,
-            initialPath = selectedProjectPath.ifEmpty { "/home/thanh" },
+            initialPath = selectedProjectPath.ifEmpty { DEFAULT_HOME_DIR },
             title = "Thêm thư mục dự án",
             confirmLabel = "Thêm dự án",
             onSelectPath = { chosenPath ->
@@ -570,36 +572,19 @@ fun ProjectsSidebar(
             projects = projects,
             initialAgentId = selectedAgentId,
             agentDetails = agentDetails,
-            onConfirm = { cwd, agentId, model ->
-                newSessionDialogProjectPath = null
-                onCreateSession(cwd, agentId, model)
+            onConfirm = { cwd, agentId, model, onResult ->
+                onCreateSession(cwd, agentId, model) { err ->
+                    if (err == null) newSessionDialogProjectPath = null
+                    onResult(err)
+                }
             },
             onDismiss = { newSessionDialogProjectPath = null },
-        )
-    }
-
-    if (menuProject != null) {
-        val proj = menuProject!!
-        ProjectActionDialog(
-            project = proj,
-            onNewSessionHere = {
-                menuProject = null
-                newSessionDialogProjectPath = proj.path
+            onLoginAgent = onOpenAgentsPage?.let { open ->
+                { _: String ->
+                    newSessionDialogProjectPath = null
+                    open()
+                }
             },
-            onOpenTerminalHere = {
-                menuProject = null
-                onSelectProjectPath(proj.path)
-                onOpenTerminalAtProject(proj.path)
-            },
-            onTogglePin = {
-                menuProject = null
-                onTogglePinProject(proj)
-            },
-            onRemoveFromList = {
-                menuProject = null
-                confirmRemoveProject = proj
-            },
-            onDismiss = { menuProject = null },
         )
     }
 
@@ -607,7 +592,7 @@ fun ProjectsSidebar(
         val proj = confirmRemoveProject!!
         ConfirmActionDialog(
             title = "Bỏ dự án khỏi danh sách?",
-            message = "Thư mục \"${proj.path}\" sẽ được ẩn khỏi thanh bên. Toàn bộ tệp tin trên máy vẫn được giữ nguyên.",
+            message = "\"${proj.path}\" sẽ được ẩn khỏi bảng bên. Tệp trên máy vẫn giữ nguyên.",
             confirmLabel = "Bỏ khỏi danh sách",
             isDanger = true,
             onConfirm = {
@@ -618,38 +603,14 @@ fun ProjectsSidebar(
         )
     }
 
-    if (menuSession != null) {
-        val sess = menuSession!!
-        SessionActionDialog(
-            session = sess,
-            onCompactNow = {
-                menuSession = null
-                onCompactSession(sess)
-            },
-            onRename = {
-                menuSession = null
-                renameTargetSession = sess
-            },
-            onTogglePin = {
-                menuSession = null
-                onTogglePinSession(sess)
-            },
-            onDelete = {
-                menuSession = null
-                confirmDeleteSession = sess
-            },
-            onDismiss = { menuSession = null },
-        )
-    }
-
     if (renameTargetSession != null) {
         val sess = renameTargetSession!!
         TextPromptDialog(
-            title = "Đổi tên phiên trò chuyện",
+            title = "Đổi tên phiên",
             subtitle = "${sess.cwd} · #${sess.id.take(6)}",
             initialValue = sess.title,
-            placeholder = "Nhập tiêu đề phiên…",
-            confirmLabel = "Lưu tên",
+            placeholder = "Tên phiên",
+            confirmLabel = "Lưu",
             onConfirm = { newTitle ->
                 renameTargetSession = null
                 onRenameSession(sess, newTitle)
@@ -661,8 +622,8 @@ fun ProjectsSidebar(
     if (confirmDeleteSession != null) {
         val sess = confirmDeleteSession!!
         ConfirmActionDialog(
-            title = "Xoá lịch sử phiên này?",
-            message = "Phiên \"${sess.title}\" (#${sess.id.take(6)}) sẽ bị dừng nếu đang chạy và xoá tệp lịch sử phiên trong Turbo Android.",
+            title = "Xoá phiên này?",
+            message = "Phiên \"${sess.title}\" sẽ bị dừng nếu đang chạy, và lịch sử của phiên bị xoá khỏi Turbo Android.",
             confirmLabel = "Xoá phiên",
             isDanger = true,
             onConfirm = {
@@ -674,6 +635,15 @@ fun ProjectsSidebar(
     }
 }
 
+/** Thư mục gốc mặc định khi chưa chọn dự án (cùng gốc daemon cho phép ghi). */
+internal const val DEFAULT_HOME_DIR = "/home/thanh"
+
+/** Hai mũi tên chụm vào (thu gọn ngữ cảnh). */
+private const val CompactContextIcon = "M4 14h6v6M20 10h-6V4M14 10l7-7M3 21l7-7"
+
+/** Thụt lề của hàng phiên so với hàng dự án, để chấm agent nằm thẳng dưới icon thư mục. */
+private val SessionIndent = 28.dp
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ProjectFolderHeaderRow(
@@ -681,331 +651,236 @@ private fun ProjectFolderHeaderRow(
     isCollapsed: Boolean,
     isSelectedProject: Boolean,
     onToggleCollapse: () -> Unit,
+    onSelect: () -> Unit,
     onQuickNewSession: () -> Unit,
+    menuOpen: Boolean,
     onOpenMenu: () -> Unit,
+    onDismissMenu: () -> Unit,
+    menuContent: @Composable ColumnScope.() -> Unit,
 ) {
+    CloseMenuWhenScrolledAway(menuOpen, onDismissMenu)
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .heightIn(min = 42.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(if (isSelectedProject) CardSurface.copy(alpha = 0.65f) else Color.Transparent)
+            .heightIn(min = 44.dp)
+            .clip(RoundedCornerShape(Radius.md))
             .combinedClickable(
-                onClick = onToggleCollapse,
+                onClick = onSelect,
                 onLongClick = onOpenMenu,
-            )
-            .padding(horizontal = 6.dp, vertical = 5.dp),
+            ),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        LineIcon(
-            d = if (isCollapsed) Ic.CHEVRON_RIGHT else Ic.CHEVRON_DOWN,
-            color = TextSecondary,
-            size = 13.dp,
+        // Mũi tên gập/mở có vùng chạm riêng 36dp, tách khỏi chọn dự án
+        AppIconButton(
+            icon = if (isCollapsed) Ic.CHEVRON_RIGHT else Ic.CHEVRON_DOWN,
+            onClick = onToggleCollapse,
+            tint = TextMuted,
+            size = 36.dp,
+            iconSize = 14.dp,
+            contentDescription = if (isCollapsed) "Mở dự án" else "Gập dự án",
         )
-        Spacer(Modifier.width(5.dp))
         LineIcon(
             d = Ic.FOLDER,
-            color = if (project.pinned) ClaudeAmber else TextSecondary,
-            size = 15.dp,
+            color = if (isSelectedProject) TextPrimary else TextSecondary,
+            size = 16.dp,
         )
-        Spacer(Modifier.width(7.dp))
+        Spacer(Modifier.width(8.dp))
         Text(
             text = project.name.ifEmpty { project.path },
             color = TextPrimary,
-            fontSize = 13.sp,
-            fontWeight = FontWeight.Bold,
+            fontSize = TextSize.body,
+            fontWeight = if (isSelectedProject) FontWeight.SemiBold else FontWeight.Medium,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
         )
         if (project.pinned) {
-            Spacer(Modifier.width(4.dp))
-            LineIcon(Ic.PIN, ClaudeAmber, size = 11.dp)
+            Spacer(Modifier.width(6.dp))
+            LineIcon(Ic.PIN, TextMuted, size = 12.dp)
         }
         Spacer(Modifier.width(4.dp))
-        Box(
-            modifier = Modifier
-                .size(30.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .clickable(onClick = onQuickNewSession),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.PLUS, TextSecondary, size = 14.dp)
-        }
-        Box(
-            modifier = Modifier
-                .size(30.dp)
-                .clip(RoundedCornerShape(7.dp))
-                .clickable(onClick = onOpenMenu),
-            contentAlignment = Alignment.Center,
-        ) {
-            LineIcon(Ic.MORE_VERT, TextSecondary, size = 14.dp, stroke = 2.4.dp)
+        AppIconButton(
+            Ic.PLUS,
+            onClick = onQuickNewSession,
+            size = 36.dp,
+            iconSize = 16.dp,
+            contentDescription = "Phiên mới trong dự án",
+        )
+        Box {
+            AppIconButton(
+                Ic.MORE_VERT,
+                onClick = onOpenMenu,
+                size = 36.dp,
+                iconSize = 16.dp,
+                contentDescription = "Tuỳ chọn dự án",
+            )
+            AppMenu(expanded = menuOpen, onDismiss = onDismissMenu, content = menuContent)
         }
     }
 }
 
+/** Hàng có menu ⋮ cuộn khỏi màn khi menu đang mở: đóng menu, để khi cuộn lại không tự bật lên. */
+@Composable
+private fun CloseMenuWhenScrolledAway(menuOpen: Boolean, onDismissMenu: () -> Unit) {
+    if (menuOpen) {
+        val dismiss by rememberUpdatedState(onDismissMenu)
+        DisposableEffect(Unit) { onDispose { dismiss() } }
+    }
+}
+
+/**
+ * Hàng phiên. Chấm đầu hàng mang màu agent; khi phiên đang chạy, chấm đổi thành vòng xoay cùng màu.
+ * Dùng hàng riêng thay cho ListRow vì cần nhấn giữ để mở menu.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun AntigravitySessionRow(
+private fun SessionRow(
     session: SessionSummary,
     isSelected: Boolean,
     effectiveState: String,
     showFolderSubtitle: Boolean,
     onClick: () -> Unit,
+    menuOpen: Boolean,
     onOpenMenu: () -> Unit,
+    onDismissMenu: () -> Unit,
+    menuContent: @Composable ColumnScope.() -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    CloseMenuWhenScrolledAway(menuOpen, onDismissMenu)
     val vis = agentVisualFor(session.agent)
     val isRunning = effectiveState == "running" || effectiveState == "stopping"
+    val isFailed = effectiveState == "error"
     val ageLabel = remember(session.updatedAt, session.createdAt) {
         formatRelativeAge(session.updatedAt.ifEmpty { session.createdAt })
     }
-    val rowBg = if (isSelected) ElevatedSurface else Color.Transparent
-    val rowBorder = if (isSelected) vis.tint.copy(alpha = 0.45f) else Color.Transparent
 
-    Column(
+    Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 40.dp)
-            .clip(RoundedCornerShape(9.dp))
-            .background(rowBg)
-            .border(1.dp, rowBorder, RoundedCornerShape(9.dp))
+            .heightIn(min = if (showFolderSubtitle) 52.dp else 44.dp)
+            .clip(RoundedCornerShape(Radius.md))
+            .background(if (isSelected) ElevatedSurface else Color.Transparent)
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onOpenMenu,
             )
-            .padding(start = 10.dp, end = 4.dp, top = 5.dp, bottom = 5.dp),
-        verticalArrangement = Arrangement.Center,
+            .padding(start = 10.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            // Running dot / spinner + Agent colour dot
+        Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) {
             if (isRunning) {
-                SpinningRing(color = StatusGreen, size = 10.dp, stroke = 1.6.dp)
-                Spacer(Modifier.width(5.dp))
+                SpinningRing(color = vis.tint, size = 12.dp, stroke = 1.6.dp)
+            } else if (isFailed) {
+                // Lượt chạy cuối lỗi: chấm đỏ thay cho màu agent
+                StatusDot(color = DangerRed, size = 7.dp)
+            } else {
+                StatusDot(color = vis.tint, size = 7.dp)
             }
-            StatusDot(color = vis.tint, size = 7.dp)
-            Spacer(Modifier.width(7.dp))
+        }
+        Spacer(Modifier.width(10.dp))
 
-            if (session.pinned) {
-                LineIcon(Ic.PIN, ClaudeAmber, size = 11.dp)
-                Spacer(Modifier.width(4.dp))
-            }
-
+        Column(Modifier.weight(1f)) {
             Text(
                 text = session.title.ifEmpty { "Phiên ${session.id.take(6)}" },
-                color = if (isSelected) TextPrimary else TextSecondary,
-                fontSize = 12.5.sp,
-                fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Normal,
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                lineHeight = 20.sp,
+                fontWeight = if (isSelected) FontWeight.Medium else FontWeight.Normal,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.weight(1f),
             )
-
-            if (ageLabel.isNotEmpty()) {
-                Spacer(Modifier.width(6.dp))
+            if (showFolderSubtitle) {
                 Text(
-                    text = ageLabel,
-                    color = if (isRunning) StatusGreen else TextSecondary,
-                    fontSize = 11.sp,
-                    fontFamily = FontFamily.Monospace,
-                    style = TextStyle(fontFeatureSettings = "tnum"),
+                    text = session.cwd,
+                    color = TextMuted,
+                    fontSize = TextSize.caption,
+                    lineHeight = 16.sp,
+                    fontFamily = MonoFont,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
                 )
-            }
-
-            Spacer(Modifier.width(2.dp))
-            Box(
-                modifier = Modifier
-                    .size(30.dp)
-                    .clip(RoundedCornerShape(6.dp))
-                    .clickable(onClick = onOpenMenu),
-                contentAlignment = Alignment.Center,
-            ) {
-                LineIcon(Ic.MORE_VERT, TextSecondary, size = 13.dp, stroke = 2.3.dp)
             }
         }
 
-        if (showFolderSubtitle) {
-            Spacer(Modifier.height(2.dp))
+        if (session.pinned) {
+            Spacer(Modifier.width(6.dp))
+            LineIcon(Ic.PIN, TextMuted, size = 12.dp)
+        }
+        if (ageLabel.isNotEmpty()) {
+            Spacer(Modifier.width(6.dp))
             Text(
-                text = session.cwd,
+                text = ageLabel,
                 color = TextMuted,
-                fontSize = 10.sp,
-                fontFamily = FontFamily.Monospace,
+                fontSize = TextSize.caption,
+                style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-                modifier = Modifier.padding(start = 14.dp),
+                softWrap = false,
             )
+        }
+        Box {
+            AppIconButton(
+                Ic.MORE_VERT,
+                onClick = onOpenMenu,
+                size = 36.dp,
+                iconSize = 16.dp,
+                contentDescription = "Tuỳ chọn phiên",
+            )
+            AppMenu(expanded = menuOpen, onDismiss = onDismissMenu, content = menuContent)
         }
     }
 }
 
+/** Các mục menu ⋮ của dự án, đặt trong `AppMenu` neo vào nút ⋮ của hàng dự án. */
 @Composable
-private fun ProjectActionDialog(
+private fun ColumnScope.ProjectMenuItems(
     project: ProjectItem,
     onNewSessionHere: () -> Unit,
     onOpenTerminalHere: () -> Unit,
     onTogglePin: () -> Unit,
     onRemoveFromList: () -> Unit,
-    onDismiss: () -> Unit,
 ) {
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 16.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.FOLDER, ClaudeAmber, boxSize = 34.dp, radius = 9.dp, iconSize = 17.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = project.name,
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = project.path,
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            MenuActionItem(
-                icon = Ic.PLUS,
-                label = "Phiên mới ở đây",
-                tint = ClaudeAmber,
-                onClick = onNewSessionHere,
-            )
-            MenuActionItem(
-                icon = Ic.TERMINAL,
-                label = "Mở Terminal ở đây",
-                tint = CodexGreen,
-                onClick = onOpenTerminalHere,
-            )
-            MenuActionItem(
-                icon = Ic.PIN,
-                label = if (project.pinned) "Bỏ ghim dự án" else "Ghim dự án lên đầu",
-                tint = TextPrimary,
-                onClick = onTogglePin,
-            )
-            MenuActionItem(
-                icon = Ic.TRASH,
-                label = "Bỏ khỏi danh sách dự án",
-                tint = DangerRed,
-                onClick = onRemoveFromList,
-            )
-        }
-    }
+    MenuRow(label = "Phiên mới ở đây", onClick = onNewSessionHere, icon = Ic.PLUS)
+    MenuRow(label = "Mở terminal ở đây", onClick = onOpenTerminalHere, icon = Ic.TERMINAL)
+    MenuRow(
+        label = if (project.pinned) "Bỏ ghim dự án" else "Ghim dự án",
+        onClick = onTogglePin,
+        icon = Ic.PIN,
+    )
+    MenuRow(
+        label = "Bỏ khỏi danh sách",
+        onClick = onRemoveFromList,
+        icon = Ic.TRASH,
+        tint = DangerRed,
+    )
 }
 
+/**
+ * Các mục menu ⋮ của một phiên, đặt trong `AppMenu` neo vào nút ⋮ mở nó
+ * (hàng phiên ở bảng bên, ⋮ trên thanh trên của Chat).
+ */
 @Composable
-internal fun SessionActionDialog(
+internal fun ColumnScope.SessionMenuItems(
     session: SessionSummary,
     onCompactNow: (() -> Unit)? = null,
     onRename: () -> Unit,
     onTogglePin: () -> Unit,
     onDelete: () -> Unit,
-    onDismiss: () -> Unit,
 ) {
-    val vis = agentVisualFor(session.agent)
-    Dialog(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .surfaceCard(radius = 16.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(18.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                StatusDot(vis.tint, size = 9.dp)
-                Spacer(Modifier.width(9.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = session.title,
-                        color = TextPrimary,
-                        fontSize = 15.sp,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = "${vis.displayName} · ${session.cwd} · #${session.id.take(6)}",
-                        color = TextMuted,
-                        fontSize = 11.sp,
-                        fontFamily = FontFamily.Monospace,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-            }
-
-            Spacer(Modifier.height(4.dp))
-
-            if (onCompactNow != null) {
-                MenuActionItem(
-                    icon = Ic.SPARKLES,
-                    label = "Thu gọn ngay",
-                    tint = ClaudeAmber,
-                    onClick = onCompactNow,
-                )
-            }
-            MenuActionItem(
-                icon = Ic.EDIT,
-                label = "Đổi tên phiên",
-                tint = TextPrimary,
-                onClick = onRename,
-            )
-            MenuActionItem(
-                icon = Ic.PIN,
-                label = if (session.pinned) "Bỏ ghim phiên" else "Ghim phiên lên đầu",
-                tint = ClaudeAmber,
-                onClick = onTogglePin,
-            )
-            MenuActionItem(
-                icon = Ic.TRASH,
-                label = "Xoá phiên trò chuyện",
-                tint = DangerRed,
-                onClick = onDelete,
-            )
-        }
+    if (onCompactNow != null) {
+        MenuRow(label = "Thu gọn ngữ cảnh", onClick = onCompactNow, icon = CompactContextIcon)
     }
-}
-
-@Composable
-private fun MenuActionItem(
-    icon: String,
-    label: String,
-    tint: Color,
-    onClick: () -> Unit,
-) {
-    Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .surfaceCard(radius = 11.dp, bg = CardSurface)
-            .clickable(onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        LineIcon(icon, tint, size = 17.dp)
-        Spacer(Modifier.width(12.dp))
-        Text(
-            text = label,
-            color = tint,
-            fontSize = 14.sp,
-            fontWeight = FontWeight.SemiBold,
-        )
-    }
+    MenuRow(label = "Đổi tên phiên", onClick = onRename, icon = Ic.EDIT)
+    MenuRow(
+        label = if (session.pinned) "Bỏ ghim phiên" else "Ghim phiên",
+        onClick = onTogglePin,
+        icon = Ic.PIN,
+    )
+    MenuRow(
+        label = "Xoá phiên",
+        onClick = onDelete,
+        icon = Ic.TRASH,
+        tint = DangerRed,
+    )
 }
 
 @Composable
@@ -1016,11 +891,17 @@ fun NewSessionDialog(
     projects: List<ProjectItem>,
     initialAgentId: String,
     agentDetails: List<AgentDetail>,
-    onConfirm: (cwd: String, agentId: String, model: String) -> Unit,
+    /**
+     * Tạo phiên. Hộp giữ mở (nút Tạo phiên quay) tới khi gọi `onResult`:
+     * `null` = đã tạo (nơi gọi tự đóng hộp), chuỗi = lỗi, hiện trong hộp.
+     */
+    onConfirm: (cwd: String, agentId: String, model: String, onResult: (error: String?) -> Unit) -> Unit,
     onDismiss: () -> Unit,
+    /** Có thì dòng cảnh báo "chưa đăng nhập" kèm nút "Đăng nhập" (nhận id agent). */
+    onLoginAgent: ((agentId: String) -> Unit)? = null,
 ) {
     var chosenPath by rememberSaveable(initialProjectPath) {
-        mutableStateOf(initialProjectPath.ifEmpty { "/home/thanh" })
+        mutableStateOf(initialProjectPath.ifEmpty { DEFAULT_HOME_DIR })
     }
     var chosenAgent by rememberSaveable(initialAgentId) {
         mutableStateOf(initialAgentId.ifEmpty { "claude" })
@@ -1031,81 +912,63 @@ fun NewSessionDialog(
         mutableStateOf(currentAgentDetail?.defaultModel.orEmpty())
     }
     var showFolderPicker by rememberSaveable { mutableStateOf(false) }
+    var creating by remember { mutableStateOf(false) }
+    var createError by remember { mutableStateOf<String?>(null) }
+    val formScroll = rememberScrollState()
+    // Lỗi nằm cuối biểu mẫu, sát hàng nút: cuộn tới để thấy ngay
+    LaunchedEffect(createError) {
+        if (createError != null) {
+            withFrameNanos { } // chờ một khung để maxValue tính cả dòng lỗi
+            formScroll.animateScrollTo(formScroll.maxValue)
+        }
+    }
 
-    Dialog(onDismissRequest = onDismiss) {
+    // Chỉ cảnh báo khi đã có dữ liệu agent thật từ daemon (danh sách mặc định không biết trạng thái đăng nhập)
+    val loadedChosenAgent = agentDetails.find { it.id.equals(chosenAgent, ignoreCase = true) }
+    val chosenNotInstalled = loadedChosenAgent != null && !loadedChosenAgent.installed
+    val chosenNotLoggedIn = loadedChosenAgent != null && loadedChosenAgent.installed &&
+        !(loadedChosenAgent.loggedIn || loadedChosenAgent.authKind == "free")
+
+    AppDialog(
+        title = "Phiên mới",
+        onDismiss = onDismiss,
+        maxWidth = 520.dp,
+        // Chạm ra ngoài không làm mất thư mục/agent/model đã chọn
+        dismissOnOutside = false,
+        actions = {
+            AppButton("Huỷ", onClick = onDismiss, kind = ButtonKind.Ghost)
+            AppButton(
+                label = if (chosenNotLoggedIn) "Tạo phiên (chưa đăng nhập)" else "Tạo phiên",
+                onClick = {
+                    if (!creating) {
+                        creating = true
+                        createError = null
+                        onConfirm(chosenPath.trim().ifEmpty { DEFAULT_HOME_DIR }, chosenAgent, chosenModel.trim()) { err ->
+                            creating = false
+                            createError = err
+                        }
+                    }
+                },
+                kind = ButtonKind.Primary,
+                enabled = !chosenNotInstalled,
+                loading = creating,
+            )
+        },
+    ) {
         Column(
             modifier = Modifier
-                .widthIn(max = 520.dp)
-                .fillMaxWidth()
-                .surfaceCard(radius = 18.dp, bg = PanelBg)
-                .verticalScroll(rememberScrollState())
-                .padding(20.dp),
+                .weight(1f, fill = false)
+                .verticalScroll(formScroll),
         ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                IconTile(Ic.PLUS, ClaudeAmber, boxSize = 36.dp, radius = 10.dp, iconSize = 18.dp)
-                Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = "Tạo phiên trò chuyện mới",
-                        color = TextPrimary,
-                        fontSize = 16.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                    Text(
-                        text = "Chọn thư mục dự án, tác nhân AI và model thực thi",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .size(30.dp)
-                        .clip(CircleShape)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    LineIcon(Ic.CLOSE, TextMuted, size = 16.dp)
-                }
-            }
-
-            Spacer(Modifier.height(16.dp))
-
-            // 1. Chọn thư mục dự án (cwd)
-            Text(
-                text = "THƯ MỤC DỰ ÁN (CWD)",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp,
+            // Thư mục dự án (cwd)
+            SectionHeader("Thư mục")
+            PickerButton(
+                label = chosenPath,
+                onClick = { showFolderPicker = true },
+                icon = Ic.FOLDER,
+                mono = true,
+                maxWidth = 480.dp,
             )
-            Spacer(Modifier.height(6.dp))
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .surfaceCard(radius = 11.dp, bg = CodeSurface)
-                    .clickable { showFolderPicker = true }
-                    .padding(horizontal = 13.dp, vertical = 11.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                LineIcon(Ic.FOLDER, ClaudeAmber, size = 16.dp)
-                Spacer(Modifier.width(9.dp))
-                Text(
-                    text = chosenPath,
-                    color = TextPrimary,
-                    fontSize = 13.sp,
-                    fontFamily = FontFamily.Monospace,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f),
-                )
-                Spacer(Modifier.width(8.dp))
-                Text(
-                    text = "Đổi…",
-                    color = ClaudeAmber,
-                    fontSize = 12.sp,
-                    fontWeight = FontWeight.Bold,
-                )
-            }
 
             if (projects.size > 1) {
                 Spacer(Modifier.height(8.dp))
@@ -1113,221 +976,128 @@ fun NewSessionDialog(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
                     projects.forEach { proj ->
-                        val active = proj.path == chosenPath
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface)
-                                .border(
-                                    1.dp,
-                                    if (active) ClaudeAmber.copy(alpha = 0.5f) else Hairline,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .clickable { chosenPath = proj.path }
-                                .padding(horizontal = 9.dp, vertical = 5.dp),
-                        ) {
-                            Text(
-                                text = proj.name,
-                                color = if (active) ClaudeAmber else TextSecondary,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.SemiBold,
-                            )
-                        }
+                        ChoiceChip(
+                            label = proj.name,
+                            selected = proj.path == chosenPath,
+                            onClick = { chosenPath = proj.path },
+                        )
                     }
                 }
             }
 
             Spacer(Modifier.height(16.dp))
 
-            // 2. Chọn Agent
-            Text(
-                text = "TÁC NHÂN AI (AGENT)",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp,
-            )
-            Spacer(Modifier.height(6.dp))
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+            // Agent
+            SectionHeader("Agent")
+            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                 val list = agentDetails.ifEmpty { DaemonApi.defaultAgentDetails }
                 list.forEach { agent ->
                     val vis = agentVisualFor(agent.id)
-                    val isSelected = agent.id.equals(chosenAgent, ignoreCase = true)
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .surfaceCard(
-                                radius = 11.dp,
-                                bg = if (isSelected) ElevatedSurface else CardSurface,
-                                borderColor = if (isSelected) vis.tint.copy(alpha = 0.6f) else Hairline,
-                            )
-                            .clickable(enabled = agent.installed) {
+                    val ready = agent.installed && (agent.loggedIn || agent.authKind == "free")
+                    ListRow(
+                        title = agent.name,
+                        onClick = if (agent.installed) {
+                            {
                                 chosenAgent = agent.id
                                 chosenModel = agent.defaultModel
                             }
-                            .padding(horizontal = 12.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        StatusDot(
-                            color = if (agent.installed) vis.tint else TextMuted,
-                            size = 8.dp,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Row(verticalAlignment = Alignment.CenterVertically) {
-                                Text(
-                                    text = agent.name,
-                                    color = if (agent.installed) TextPrimary else TextMuted,
-                                    fontSize = 13.5.sp,
-                                    fontWeight = FontWeight.SemiBold,
+                        } else {
+                            null
+                        },
+                        subtitle = if (ready && agent.authKind == "free") "Model miễn phí" else "",
+                        dot = if (agent.installed) vis.tint else TextMuted,
+                        selected = agent.id.equals(chosenAgent, ignoreCase = true),
+                        trailing = {
+                            when {
+                                !agent.installed -> Badge("Chưa cài đặt")
+                                !ready -> Badge("Chưa đăng nhập", color = StatusAmber)
+                                agent.version.isNotEmpty() -> Text(
+                                    text = "v${agent.version}",
+                                    color = TextMuted,
+                                    fontSize = TextSize.caption,
+                                    fontFamily = MonoFont,
+                                    maxLines = 1,
                                 )
-                                if (agent.version.isNotEmpty()) {
-                                    Spacer(Modifier.width(6.dp))
-                                    Text(
-                                        text = "v${agent.version}",
-                                        color = TextMuted,
-                                        fontSize = 11.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                    )
-                                }
+                                else -> {}
                             }
-                            val statusText = when {
-                                !agent.installed -> "Chưa cài đặt"
-                                agent.authKind == "free" -> "Model miễn phí · Sẵn sàng"
-                                agent.loggedIn -> "Đã đăng nhập · Sẵn sàng"
-                                else -> "Chưa đăng nhập"
-                            }
-                            Text(
-                                text = statusText,
-                                color = if (agent.installed && (agent.loggedIn || agent.authKind == "free")) StatusGreen else StatusAmber,
-                                fontSize = 11.sp,
+                        },
+                    )
+                }
+            }
+
+            if (chosenNotLoggedIn || chosenNotInstalled) {
+                val agentName = loadedChosenAgent?.name?.ifEmpty { null } ?: agentVisualFor(chosenAgent).displayName
+                Spacer(Modifier.height(8.dp))
+                InlineNotice(
+                    text = if (chosenNotInstalled) {
+                        "$agentName chưa được cài đặt. Chọn agent khác để tạo phiên."
+                    } else {
+                        "$agentName chưa đăng nhập, tin nhắn đầu tiên sẽ báo lỗi. Đăng nhập trong Cài đặt › Agent."
+                    },
+                    kind = NoticeKind.Error,
+                    action = if (chosenNotLoggedIn && onLoginAgent != null) {
+                        {
+                            AppButton(
+                                label = "Đăng nhập",
+                                onClick = { onLoginAgent(chosenAgent) },
+                                kind = ButtonKind.Ghost,
+                                compact = true,
                             )
                         }
-                        if (isSelected) {
-                            LineIcon(Ic.CHECK, vis.tint, size = 16.dp, stroke = 2.2.dp)
-                        }
-                    }
-                }
+                    } else {
+                        null
+                    },
+                )
             }
 
             Spacer(Modifier.height(16.dp))
 
-            // 3. Chọn Model
-            Text(
-                text = "MODEL THỰC THI",
-                color = TextMuted,
-                fontSize = 11.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.5.sp,
-            )
-            Spacer(Modifier.height(6.dp))
-            val availableModels = currentAgentDetail?.models.orEmpty()
-            if (availableModels.isNotEmpty()) {
+            // Model
+            SectionHeader("Model")
+            // Tên gọn qua modelDisplay; bí danh và ID đầy đủ cùng tên chỉ hiện một chip
+            val modelEntries = remember(currentAgentDetail) {
+                val detail = currentAgentDetail
+                val opts = detail?.modelOptions.orEmpty().ifEmpty {
+                    detail?.models.orEmpty().map { AgentModelOption(id = it, label = it) }
+                }
+                if (detail == null) emptyList() else buildModelPickerGroups(detail.id, opts).flatMap { it.entries }
+            }
+            if (modelEntries.isNotEmpty()) {
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    availableModels.forEach { m ->
-                        val active = m == chosenModel
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(if (active) ClaudeAmber.copy(alpha = 0.16f) else CardSurface)
-                                .border(
-                                    1.dp,
-                                    if (active) ClaudeAmber.copy(alpha = 0.55f) else Hairline,
-                                    RoundedCornerShape(8.dp),
-                                )
-                                .clickable { chosenModel = m }
-                                .padding(horizontal = 10.dp, vertical = 6.dp),
-                        ) {
-                            Text(
-                                text = m,
-                                color = if (active) ClaudeAmber else TextSecondary,
-                                fontSize = 12.sp,
-                                fontFamily = FontFamily.Monospace,
-                                fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                            )
-                        }
+                    modelEntries.forEach { entry ->
+                        ChoiceChip(
+                            label = entry.display.name,
+                            selected = entry.matches(chosenModel),
+                            onClick = { if (!entry.matches(chosenModel)) chosenModel = entry.option.id },
+                        )
                     }
                 }
                 Spacer(Modifier.height(8.dp))
             }
 
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(40.dp)
-                    .surfaceCard(radius = 10.dp, bg = CodeSurface)
-                    .padding(horizontal = 12.dp),
-                contentAlignment = Alignment.CenterStart,
-            ) {
-                if (chosenModel.isEmpty()) {
-                    Text(
-                        text = "Mặc định của CLI (hoặc nhập tên model)…",
-                        color = TextMuted,
-                        fontSize = 12.sp,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                }
-                BasicTextField(
-                    value = chosenModel,
-                    onValueChange = { chosenModel = it },
-                    singleLine = true,
-                    textStyle = TextStyle(
-                        color = TextPrimary,
-                        fontSize = 12.5.sp,
-                        fontFamily = FontFamily.Monospace,
-                    ),
-                    cursorBrush = SolidColor(ClaudeAmber),
-                    modifier = Modifier.fillMaxWidth(),
-                )
-            }
-
-            Spacer(Modifier.height(18.dp))
-
-            Row(
+            AppTextField(
+                value = chosenModel,
+                onValueChange = { chosenModel = it },
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .surfaceCard(radius = 11.dp, bg = CardSurface)
-                        .clickable(onClick = onDismiss),
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Huỷ",
-                        color = TextSecondary,
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold,
-                    )
-                }
-                Box(
-                    modifier = Modifier
-                        .weight(1f)
-                        .height(42.dp)
-                        .clip(RoundedCornerShape(11.dp))
-                        .background(ClaudeAmber)
-                        .clickable {
-                            onConfirm(chosenPath.trim().ifEmpty { "/home/thanh" }, chosenAgent, chosenModel.trim())
-                        },
-                    contentAlignment = Alignment.Center,
-                ) {
-                    Text(
-                        text = "Bắt đầu phiên",
-                        color = Color(0xFF0B0C0E),
-                        fontSize = 14.sp,
-                        fontWeight = FontWeight.Bold,
-                    )
-                }
+                placeholder = "Mặc định của CLI, hoặc nhập tên model",
+                mono = chosenModel.isNotEmpty(),
+            )
+
+            if (createError != null) {
+                Spacer(Modifier.height(12.dp))
+                InlineNotice(
+                    text = "Không tạo được phiên mới: ${createError}",
+                    kind = NoticeKind.Error,
+                    onDismiss = { createError = null },
+                )
             }
         }
     }
