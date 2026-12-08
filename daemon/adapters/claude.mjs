@@ -1,6 +1,7 @@
 import readline from 'node:readline';
 import {
   spawnAsThanh,
+  sessionMcpToken,
   stopProcess,
   findBinaryInPath,
   SYSTEM_PROMPT_APPEND,
@@ -584,28 +585,55 @@ export function buildUserStreamInput(text) {
 
 
 export function createClaudeAdapter(ctx) {
-  const {mcpConfigPath,mcpToken,spawnImpl,emitEvent,saveSessionMeta,appendJsonlLine,auditLog,cancelSessionApprovals,markRecentlyApproved,requestUserApproval}=ctx;
+  const {mcpConfigPath,spawnImpl,emitEvent,saveSessionMeta,appendJsonlLine,auditLog,cancelSessionApprovals,markRecentlyApproved,requestUserApproval}=ctx;
   let usePermissionPromptsHostFlag=false;
 
   function effectiveMode(session) {
     return ctx.effectivePermissionMode?.(session) || session?.permissionMode || ctx.settings?.()?.permissionMode || 'auto';
   }
 
-  function writeToClaudeStdin(session, payloadObj) {
-    if (!session.proc || !session.proc.stdin || session.proc.stdin.destroyed) {
+  // proc defaults to the live process; control responses pass the process that asked, so a reply
+  // to a replaced process never lands on its successor with a request_id it does not know.
+  function writeToClaudeStdin(session, payloadObj, proc = session.proc) {
+    if (!proc || !proc.stdin || proc.stdin.destroyed) {
       return false;
     }
     try {
-      session.proc.stdin.write(`${JSON.stringify(payloadObj)}\n`);
+      proc.stdin.write(`${JSON.stringify(payloadObj)}\n`);
       return true;
     } catch (err) {
       process.stderr.write(`[turbo-android-d] stdin write failed: ${err.message}\n`);
       return false;
     }
   }
+  const writeToProc = writeToClaudeStdin;
 
-  async function handleControlRequest(session, ctrl) {
+  function claudeConfigSig(session, extraEnv = buildClaudeAutoCompactEnv(session, ctx)) {
+    return JSON.stringify({
+      permMode: claudePermissionMode(effectiveMode(session)),
+      model: (session.model && session.model !== 'default') ? session.model : '',
+      effort: session.effort || '',
+      env: extraEnv
+    });
+  }
+
+  // After a plan is approved the daemon has switched session.permissionMode. Tell the running
+  // CLI the same mode and record it as the process config, so the next message does not see a
+  // configSig mismatch and kill the process that is carrying out the plan.
+  function syncLivePermissionMode(session, proc) {
+    if (!proc || proc !== session.proc || proc.exitCode !== null || proc.killed) return;
+    writeToClaudeStdin(session, {
+      type: 'control_request',
+      request_id: `turbo_mode_${Date.now().toString(36)}`,
+      request: { subtype: 'set_permission_mode', mode: claudePermissionMode(effectiveMode(session)) }
+    }, proc);
+    session.procConfigSig = claudeConfigSig(session);
+  }
+
+  async function handleControlRequest(session, ctrl, proc = session.proc) {
     const { requestId, subtype, toolName, input } = ctrl;
+    // Every reply below goes to the process that sent this request.
+    const writeToClaudeStdin = (s, payload) => writeToProc(s, payload, proc);
 
     if (subtype !== 'can_use_tool') {
       process.stderr.write(
@@ -656,6 +684,7 @@ export function createClaudeAdapter(ctx) {
           session,
           buildControlResponse(requestId, 'allow', { updatedInput: input })
         );
+        syncLivePermissionMode(session, proc);
       } else {
         const feedback = typeof resolution.feedback === 'string' && resolution.feedback.trim()
           ? resolution.feedback.trim()
@@ -756,12 +785,7 @@ export function createClaudeAdapter(ctx) {
 
   function ensureClaudeProcess(session, initialMessagePayload = null) {
     const extraEnv = buildClaudeAutoCompactEnv(session, ctx);
-    const configSig = JSON.stringify({
-      permMode: claudePermissionMode(effectiveMode(session)),
-      model: (session.model && session.model !== 'default') ? session.model : '',
-      effort: session.effort || '',
-      env: extraEnv
-    });
+    const configSig = claudeConfigSig(session, extraEnv);
 
     if (session.proc && session.proc.exitCode === null && !session.proc.killed) {
       if (!session.procConfigSig || session.procConfigSig === configSig) {
@@ -770,11 +794,14 @@ export function createClaudeAdapter(ctx) {
       const oldProc = session.proc;
       oldProc._replaced = true;
       session.proc = null;
+      // Questions, plans and approvals belong to the old process's request_ids; the new
+      // process cannot answer them, so clear them (and their cards) now.
+      cancelSessionApprovals?.(session.id, 'Claude được khởi động lại với cấu hình mới');
       stopProcess({ proc: oldProc, stopTimer: null });
     }
 
     const args = buildClaudeArgs(session);
-    const child = spawnAsThanh(findBinaryInPath('claude') || 'claude', args, session, mcpToken, spawnImpl, extraEnv);
+    const child = spawnAsThanh(findBinaryInPath('claude') || 'claude', args, session, sessionMcpToken(ctx, session), spawnImpl, extraEnv);
     session.proc = child;
     session.procConfigSig = configSig;
     const spawnedAt = Date.now();
@@ -865,8 +892,13 @@ export function createClaudeAdapter(ctx) {
           }
         }
 
-        if (mapped.controlRequest) {
-          handleControlRequest(session, mapped.controlRequest).catch((err) => {
+        if (mapped.controlRequest && child._replaced) {
+          // A process being replaced must not open new cards; refuse straight back to it.
+          writeToClaudeStdin(session, buildControlResponse(mapped.controlRequest.requestId, 'deny', {
+            message: 'Tiến trình đang được thay thế'
+          }), child);
+        } else if (mapped.controlRequest) {
+          handleControlRequest(session, mapped.controlRequest, child).catch((err) => {
             process.stderr.write(
               `[turbo-android-d] control_request error: ${err?.stack || err}\n`
             );

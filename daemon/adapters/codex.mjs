@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
+import { spawnAsThanh, sessionMcpToken, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Codex chưa đăng nhập, mở terminal chạy `codex login` bằng user thanh rồi thử lại.';
@@ -419,7 +419,7 @@ export function createCodexAdapter(ctx) {
       autoCompact: ac,
       contextWindow
     });
-    const child = spawnAsThanh(findBinaryInPath('codex') || 'codex', [...cfgArgs, ...args], s, ctx.mcpToken, ctx.spawnImpl);
+    const child = spawnAsThanh(findBinaryInPath('codex') || 'codex', [...cfgArgs, ...args], s, sessionMcpToken(ctx, s), ctx.spawnImpl);
     st.child = child; s.proc = child;
     readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (raw) => line(s, st, raw));
     child.stdin.on('error', (e) => fail(s, st, e));

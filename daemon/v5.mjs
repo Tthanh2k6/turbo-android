@@ -1394,7 +1394,8 @@ export function createV5({
     });
   }
 
-  async function handleUpgrade(req, socket, head = Buffer.alloc(0), { appToken, mcpToken } = {}) {
+  // isAppToken/isMcpToken are constant-time verifiers supplied by the daemon. Fail closed when absent.
+  async function handleUpgrade(req, socket, head = Buffer.alloc(0), { isAppToken, isMcpToken } = {}) {
     const writeHttpError = (code, statusText, message) => {
       try {
         const body = JSON.stringify({ error: message });
@@ -1407,12 +1408,13 @@ export function createV5({
 
     try {
       const url = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
-      const authHeader = String(req.headers.authorization || '');
-      if (mcpToken && authHeader === `Bearer ${mcpToken}`) {
+      const presented = (/^Bearer ([^\s]+)$/.exec(String(req.headers.authorization || '')) || [])[1] || '';
+      const isApp = typeof isAppToken === 'function' && isAppToken(presented);
+      if (!isApp && typeof isMcpToken === 'function' && isMcpToken(presented)) {
         writeHttpError(403, 'Forbidden', 'Forbidden: MCP token cannot access preview proxy');
         return;
       }
-      if (appToken && authHeader !== `Bearer ${appToken}`) {
+      if (!isApp) {
         writeHttpError(401, 'Unauthorized', 'Unauthorized');
         return;
       }

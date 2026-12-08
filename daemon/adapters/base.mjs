@@ -32,6 +32,14 @@ export function findBinaryInPath(binName, searchPath = THANH_PATH) {
 }
 
 
+// MCP credentials are bound to one session: the daemon derives them per session id, so an MCP
+// process cannot act for another session by changing X-Turbo-Session. A plain ctx.mcpToken is
+// only a fallback for adapter unit tests that build their own context.
+export function sessionMcpToken(ctx, session) {
+ if (typeof ctx?.mcpTokenFor === 'function' && session?.id) return ctx.mcpTokenFor(session.id);
+ return ctx?.mcpToken || '';
+}
+
 export function spawnAsThanh(bin, args, session, token, spawnImpl = spawn, extraEnv = {}) {
  const opts = { cwd: fsSync.existsSync(session.cwd) ? session.cwd : process.cwd(),
  env: {TMPDIR:'/tmp',TERM:'xterm-256color',HOME:THANH_HOME,USER:'thanh',LOGNAME:'thanh',PATH:THANH_PATH,LANG:'C.UTF-8',...extraEnv,TURBO_ANDROID_TOKEN:token,TURBO_SESSION_ID:session.id}, stdio:['pipe','pipe','pipe'] };

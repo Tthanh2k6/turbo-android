@@ -98,6 +98,21 @@ async function readJsonBody(req, maxBytes = 1024 * 1024) {
   return body;
 }
 
+const MIN_FILE_TOKEN_LENGTH = 32;
+
+// Constant-time string comparison; hashing first makes length differences non-observable.
+export function safeTokenEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const da = crypto.createHash('sha256').update(a, 'utf8').digest();
+  const db = crypto.createHash('sha256').update(b, 'utf8').digest();
+  return crypto.timingSafeEqual(da, db);
+}
+
+function bearerToken(authHeader) {
+  const match = /^Bearer ([^\s]+)$/.exec(String(authHeader || ''));
+  return match ? match[1] : '';
+}
+
 function sendJson(res, statusCode, payload) {
   const body = Buffer.from(JSON.stringify(payload), 'utf8');
   res.writeHead(statusCode, {
@@ -117,11 +132,28 @@ export function createDaemon(options = {}) {
   const browserTools = options.browserTools || createBrowserTools();
   const spawnImpl = options.spawn || spawn;
   const approvalTimeoutMs = options.approvalTimeoutMs ?? APPROVAL_TIMEOUT_MS;
+  const tokenFromFile = !(options.appToken || options.token);
   const appToken = String(options.appToken || options.token || fsSync.readFileSync(
     options.tokenPath || process.env.TURBO_ANDROID_TOKEN_FILE || DEFAULT_TOKEN_PATH, 'utf8'
   )).trim();
   if (!appToken) throw new Error('App token must not be empty');
-  const mcpToken = crypto.randomBytes(32).toString('hex');
+  // install.sh writes 32 hex chars; refuse a truncated or hand-edited weak token file.
+  if (tokenFromFile && appToken.length < MIN_FILE_TOKEN_LENGTH) {
+    throw new Error(`App token file must hold at least ${MIN_FILE_TOKEN_LENGTH} characters`);
+  }
+  // MCP credentials are derived per session (HMAC of the session id with a per-start secret),
+  // so an MCP process holding one session's token cannot act for another session.
+  const mcpSecret = crypto.randomBytes(32);
+  const mcpTokenFor = (sessionId) =>
+    crypto.createHmac('sha256', mcpSecret).update(`mcp-session:${sessionId}`).digest('hex');
+  // Returns the live session a bearer MCP token belongs to, or null.
+  function mcpTokenSession(token) {
+    if (!/^[0-9a-f]{64}$/.test(token)) return null;
+    for (const [id, s] of sessions) {
+      if (!s.deleted && safeTokenEqual(token, mcpTokenFor(id))) return id;
+    }
+    return null;
+  }
   const auditLog = createAuditLog(options.auditPath || DEFAULT_AUDIT_PATH);
 
   let cachedAgents = options.agents || null;
@@ -833,7 +865,7 @@ export function createDaemon(options = {}) {
     startSessionTurn
   });
 
-  const adapterContext = { mcpConfigPath, mcpToken, spawnImpl, isTestSpawn: Boolean(options.spawn), emitEvent, saveSessionMeta, appendJsonlLine,
+  const adapterContext = { mcpConfigPath, mcpTokenFor, spawnImpl, isTestSpawn: Boolean(options.spawn), emitEvent, saveSessionMeta, appendJsonlLine,
     auditLog, cancelSessionApprovals, cancelSessionQuestions, cancelSessionPlans,
     markRecentlyApproved, requestUserApproval, requestUserQuestion, requestPlanDecision,
     effectivePermissionMode, effectiveAutoCompact, settings: () => v2.settings,
@@ -853,7 +885,10 @@ export function createDaemon(options = {}) {
 
   const attachedUpgradeServers = new WeakSet();
   function handleUpgrade(req, socket, head) {
-    return v5.handleUpgrade(req, socket, head, { appToken, mcpToken });
+    return v5.handleUpgrade(req, socket, head, {
+      isAppToken: (token) => safeTokenEqual(token, appToken),
+      isMcpToken: (token) => Boolean(mcpTokenSession(token))
+    });
   }
 
   async function handleRequest(req, res) {
@@ -864,23 +899,28 @@ export function createDaemon(options = {}) {
         srv.on('upgrade', handleUpgrade);
       }
     }
-    const authHeader = String(req.headers.authorization || '');
+    const presented = bearerToken(req.headers.authorization);
+    // Set only when the request carries a valid per-session MCP token; /internal/tool then
+    // requires X-Turbo-Session to name that same session.
+    let mcpSession = null;
     try {
       // Host is untrusted and is not needed to route local API paths.
       const url = new URL(req.url || '/', 'http://127.0.0.1');
       const pathname = url.pathname;
       const method = req.method || 'GET';
-      if (authHeader === `Bearer ${mcpToken}`) {
+      if (!safeTokenEqual(presented, appToken)) {
+        mcpSession = mcpTokenSession(presented);
+        if (!mcpSession) {
+          sendJson(res, 401, { error: 'Unauthorized' });
+          return;
+        }
         if (method !== 'POST' || pathname !== '/internal/tool') {
           auditLog.append({ type: 'mcp_token_forbidden',
-            session: req.headers['x-turbo-session'] || null, decision: 'deny', by: 'policy',
+            session: mcpSession, decision: 'deny', by: 'policy',
             summary: oneLine(`${method} ${pathname}`) });
           sendJson(res, 403, { error: 'Forbidden: MCP token is restricted to POST /internal/tool' });
           return;
         }
-      } else if (authHeader !== `Bearer ${appToken}`) {
-        sendJson(res, 401, { error: 'Unauthorized' });
-        return;
       }
 
       if (await v2.handle(req, res, url)) return;
@@ -1021,18 +1061,33 @@ export function createDaemon(options = {}) {
         const afterParam = url.searchParams.get('after');
         const afterSeq = afterParam !== null ? Number(afterParam) || 0 : 0;
 
+        // Read the replay before sending headers: a missing/unreadable JSONL must become a JSON
+        // error, not a throw after writeHead (ERR_HTTP_HEADERS_SENT would take the daemon down).
+        let replay = session.events;
+        if (afterSeq < (session.events[0]?.seq || 1) - 1) {
+          let raw;
+          try {
+            raw = fsSync.readFileSync(sessionFilePath(session.id), 'utf8');
+          } catch (err) {
+            if (err.code !== 'ENOENT') {
+              sendJson(res, 500, { error: 'Session history is unreadable' });
+              return;
+            }
+            raw = '';
+          }
+          const fromDisk = raw.split(/\r?\n/).flatMap((line) => {
+            try { const ev = JSON.parse(line); return typeof ev?.seq === 'number' ? [ev] : []; } catch { return []; }
+          });
+          // Fall back to the in-memory tail when the file is gone (deleted/rotated).
+          replay = fromDisk.length ? fromDisk : session.events;
+        }
+
         res.writeHead(200, {
           'Content-Type': 'text/event-stream; charset=utf-8',
           'Cache-Control': 'no-cache, no-transform',
           Connection: 'keep-alive',
           'X-Accel-Buffering': 'no'
         });
-
-        const replay = afterSeq < (session.events[0]?.seq || 1) - 1
-          ? fsSync.readFileSync(sessionFilePath(session.id), 'utf8').split(/\r?\n/).flatMap((line) => {
-              try { const ev = JSON.parse(line); return typeof ev.seq === 'number' ? [ev] : []; } catch { return []; }
-            })
-          : session.events;
         if (session.agent === 'claude' && replay !== session.events) normalizeClaudeResultCosts(replay);
         for (const ev of replay) {
           if (ev.seq > afterSeq) {
@@ -1182,8 +1237,14 @@ export function createDaemon(options = {}) {
       if (method === 'POST' && pathname === '/internal/tool') {
         const sessionId = String(req.headers['x-turbo-session'] || '');
         const activeSession = sessions.get(sessionId);
-        if (!activeSession) {
+        if (!activeSession || activeSession.deleted) {
           sendJson(res, sessionId ? 404 : 400, { error: 'X-Turbo-Session must identify an existing session' });
+          return;
+        }
+        if (mcpSession && mcpSession !== sessionId) {
+          auditLog.append({ type: 'mcp_token_forbidden', session: mcpSession, decision: 'deny', by: 'policy',
+            summary: oneLine(`X-Turbo-Session ${sessionId} does not match token session`) });
+          sendJson(res, 403, { error: 'Forbidden: MCP token belongs to a different session' });
           return;
         }
         const body = await readJsonBody(req);
@@ -1270,6 +1331,12 @@ export function createDaemon(options = {}) {
       if (err?.code === 'POLICY_DENY') {
         auditLog.append({ type: 'policy_deny', tool: 'screenshot', decision: 'deny',
           by: 'policy', summary: summarizeToolUse('screenshot') });
+      }
+      if (res.headersSent) {
+        // Streaming already started: a second writeHead would throw ERR_HTTP_HEADERS_SENT.
+        process.stderr.write(`[turbo-android-d] Error after headers sent: ${err?.message || err}\n`);
+        try { res.end(); } catch {}
+        return;
       }
       sendJson(res, err?.code === 'POLICY_DENY' ? 403 : err.status || (err instanceof SyntaxError || err instanceof URIError || err.code === 'ERR_INVALID_URL' ? 400 : 500), { error: err?.message || String(err) });
     }

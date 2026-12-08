@@ -2,7 +2,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnAsThanh, stopProcess, THANH_HOME } from './adapters/base.mjs';
 import { operation } from './v3-worker.mjs';
-import { fail, relativePath } from './v3-files.mjs';
+import { assertKnownRoot, fail, relativePath } from './v3-files.mjs';
 import { createTerminals, terminalSize } from './terminals.mjs';
 import { turboUsage, claudeLimitsFrom, agyLimitsFrom } from './v3-usage.mjs';
 import fs from 'node:fs';
@@ -18,6 +18,7 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
   const home = options.home || THANH_HOME, pending = new Set(), cache = new Map();
   const terminals = createTerminals({ spawn: options.terminalSpawn || options.spawn, home, auditLog, idleMs: options.terminalIdleMs });
   let mutations = Promise.resolve();
+  let agyProbe = null;
   async function call(request) {
     try {
       if (options.v3Operation) return await options.v3Operation(request);
@@ -59,6 +60,7 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
       }
     }
     if (typeof root !== 'string' || !path.isAbsolute(root) || root.split(/[\\/]/).includes('..')) throw fail('root must be an absolute project directory');
+    assertKnownRoot(root, v2.projectRoots);
     if (field && typeof value === 'string' && path.isAbsolute(value)) {
       if (value.split(/[\\/]/).includes('..')) throw fail('Traversal is forbidden');
       value = path.relative(root, value).split(path.sep).join('/');
@@ -139,7 +141,7 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
     // agy has no machine-readable quota command; its own "/usage" screen shows the Ultra quota.
     // Run agy in a pty (as thanh, in a private trusted folder), type /usage, read the screen, quit.
     // Reading the quota does not spend any of it.
-    let agyProbe = null;
+    // agyProbe lives in createV3 (not per request) so concurrent requests share one probe.
     const probeAgy = () => agyProbe || (agyProbe = new Promise(resolve => {
       const dir = path.join(home, '.turbo-android', 'agy-probe');
       try { fs.mkdirSync(dir, { recursive: true }); } catch {}
@@ -162,7 +164,7 @@ export function createV3({ options, v2, sessionsDir, readBody, sendJson, auditLo
         agyProbe = null; resolve(limits);
       };
       child.on('close', done); child.on('error', done);
-    }));
+    }).catch(err => { agyProbe = null; throw err; })); // e.g. spawn threw: do not cache the rejection
     if (route === '/api/usage/agy/refresh' && method === 'POST') {
       const limits = await probeAgy();
       if (!limits.length) throw fail('Antigravity did not show its quota', 502);

@@ -1,7 +1,7 @@
 import http from 'node:http';
 import crypto from 'node:crypto';
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
+import { spawnAsThanh, sessionMcpToken, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse, normalizeToolName as canonicalToolName } from '../agent-policy.mjs';
 
 export const FREE_MODEL = 'deepseek-v4.1-flash-free';
@@ -646,7 +646,7 @@ export function createOpenCodeAdapter(ctx) {
           compaction: { auto: Boolean(ac.enabled) }
         };
         const child = spawnAsThanh(findBinaryInPath('opencode') || 'opencode',
-          ['serve', '--hostname', '127.0.0.1', '--port', String(port)], session, ctx.mcpToken, ctx.spawnImpl,
+          ['serve', '--hostname', '127.0.0.1', '--port', String(port)], session, sessionMcpToken(ctx, session), ctx.spawnImpl,
           { OPENCODE_CONFIG_CONTENT: JSON.stringify(opencodeConfig) });
         serverProc = child; serverHolder = { proc: child, stopTimer: null };
         child.stdin?.end();
@@ -698,7 +698,7 @@ export function createOpenCodeAdapter(ctx) {
     for (const [name, server] of Object.entries(config.servers)) {
       const native = server.url ? { type: 'remote', url: server.url, enabled: true }
         : { type: 'local', command: [server.command, ...(server.args || [])], environment: {
-          ...server.env, ...(name === 'android' ? { TURBO_ANDROID_TOKEN: ctx.mcpToken, TURBO_SESSION_ID: session.id } : {})
+          ...server.env, ...(name === 'android' ? { TURBO_ANDROID_TOKEN: sessionMcpToken(ctx, session), TURBO_SESSION_ID: session.id } : {})
         }, enabled: true };
       // /mcp is a runtime add, not a write to the vendor's config file.
       const result = await httpJson('POST', '/mcp', { name, config: native }, session.cwd);

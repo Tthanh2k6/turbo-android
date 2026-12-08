@@ -9,7 +9,7 @@ import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { createDaemon } from '../daemon/turbo-android-d.mjs';
 import { operation } from '../daemon/v3-worker.mjs';
-import { projectRoot, confined } from '../daemon/v3-files.mjs';
+import { assertKnownRoot, projectRoot, confined } from '../daemon/v3-files.mjs';
 import { codexEvents, claudeEvents, agyEvents, usageCard, parseOpenCodeStats } from '../daemon/v3-usage.mjs';
 import { parseStatus } from '../daemon/v3-git.mjs';
 import { userFileOperation } from '../daemon/user-files.mjs';
@@ -136,6 +136,25 @@ test('project confinement rejects traversal, absolute paths, symlinks and hardli
   const hard = (await f.request(f.query('/api/files/content', { path: 'hard.txt' }))).body;
   assert.equal((await f.request('/api/files/content', 'PUT', { root: f.root, path: 'hard.txt', text: 'oops', expectedMtime: hard.mtime })).status, 403);
   assert.equal(fs.readFileSync(path.join(outside, 'secret.txt'), 'utf8'), 'secret');
+});
+
+test('explicit root must resolve inside a known project root', async t => {
+  const f = await fixture(t), outside = path.join(f.dir, 'outside'); fs.mkdirSync(outside); fs.writeFileSync(path.join(outside, 'secret.txt'), 'secret');
+  const before = f.calls.length;
+  for (const root of [outside, f.dir, path.parse(f.dir).root, path.join(f.home, '..', 'outside')]) {
+    const status = (await f.request(`/api/files/content?${new URLSearchParams({ root, path: 'secret.txt' })}`)).status;
+    assert.ok(status === 403 || status === 400, `${root}: ${status}`);
+    assert.ok((await f.request('/api/files', 'POST', { root, path: 'planted.txt', type: 'file' })).status >= 400, root);
+    assert.ok((await f.request('/api/terminals', 'POST', { root })).status >= 400, root);
+  }
+  assert.equal(f.calls.length, before, 'rejected roots never reach the worker');
+  assert.ok(!fs.existsSync(path.join(outside, 'planted.txt')));
+  // The default cwd and folders inside it stay usable.
+  assert.equal((await f.request(f.query('/api/files/tree'))).status, 200);
+  assert.equal((await f.request(`/api/files/tree?${new URLSearchParams({ root: f.home })}`)).status, 200);
+  assert.throws(() => assertKnownRoot(outside, [f.home]), /known project/);
+  assert.throws(() => assertKnownRoot(`${f.home}-evil`, [f.home]), /known project/);
+  assert.equal(assertKnownRoot(f.root, [f.home]), f.root);
 });
 
 test('git: discovery, status, stage/unstage/discard, diff, commits/log/show and branches', async t => {

@@ -471,6 +471,53 @@ test('A1 Claude ExitPlanMode: approve switches mode & allows edits, reject sends
   assert.equal(pRes3.cancelled, true);
 });
 
+test('A1 Claude plan approval syncs the live mode (no respawn mid-turn); replacement clears pending cards', async (t) => {
+  const { home, daemon, children, request } = await setupFixture(t);
+  const created = await request('/api/sessions', 'POST', { agent: 'claude', cwd: home, permissionMode: 'plan' });
+  const sessionId = created.body.id;
+  await request(`/api/sessions/${sessionId}/messages`, 'POST', { text: 'plan it' });
+  await until(() => children.length === 1);
+  const child = children[0];
+
+  child.receive({ type: 'control_request', request_id: 'req_plan', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'P' } } });
+  await until(() => daemon.pendingPlans.size === 1);
+  const planId = [...daemon.pendingPlans.keys()][0];
+  assert.equal((await request(`/api/sessions/${sessionId}/plans/${planId}`, 'POST', { decision: 'approve', mode: 'acceptEdits' })).status, 200);
+  await until(() => child.sent.some((m) => m.response?.request_id === 'req_plan'));
+  const setMode = child.sent.find((m) => m.type === 'control_request' && m.request?.subtype === 'set_permission_mode');
+  assert.ok(setMode, 'running CLI is told to leave plan mode');
+  assert.equal(setMode.request.mode, 'default');
+
+  // The turn is still running; a follow-up message must reach the same process.
+  assert.equal((await request(`/api/sessions/${sessionId}/messages`, 'POST', { text: 'tiếp tục' })).status, 202);
+  await until(() => child.sent.some((m) => m.type === 'user' && m.message?.content?.[0]?.text === 'tiếp tục'));
+  assert.equal(children.length, 1, 'no respawn after plan approval');
+  assert.equal(child.killed, false);
+
+  // A real config change replaces the process: the old process's pending question and plan are
+  // cancelled, answered on the old process, and never sent to the new one.
+  child.receive({ type: 'control_request', request_id: 'req_q_old', request: { subtype: 'can_use_tool', tool_name: 'AskUserQuestion', input: { questions: [{ question: 'A?', header: 'A' }] } } });
+  child.receive({ type: 'control_request', request_id: 'req_plan_old', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'Q' } } });
+  await until(() => daemon.pendingQuestions.size === 1 && daemon.pendingPlans.size === 1);
+  assert.equal((await request(`/api/sessions/${sessionId}`, 'PATCH', { model: 'opus' })).status, 200);
+  assert.equal((await request(`/api/sessions/${sessionId}/messages`, 'POST', { text: 'model mới' })).status, 202);
+  await until(() => children.length === 2);
+  assert.equal(daemon.pendingQuestions.size, 0);
+  assert.equal(daemon.pendingPlans.size, 0);
+  const session = daemon.sessions.get(sessionId);
+  assert.ok(session.events.some((e) => e.type === 'plan_resolved' && e.cancelled));
+  assert.ok(session.events.some((e) => e.type === 'question_resolved' && e.cancelled));
+  const newChild = children[1];
+  for (const id of ['req_q_old', 'req_plan_old']) {
+    assert.ok(!newChild.sent.some((m) => m.response?.request_id === id), `${id} not sent to the new process`);
+  }
+  // A late request from the dying process is refused on that process, without a new card.
+  child.receive({ type: 'control_request', request_id: 'req_late', request: { subtype: 'can_use_tool', tool_name: 'ExitPlanMode', input: { plan: 'late' } } });
+  await until(() => child.sent.some((m) => m.response?.request_id === 'req_late'));
+  assert.equal(child.sent.find((m) => m.response?.request_id === 'req_late').response.response.behavior, 'deny');
+  assert.equal(daemon.pendingPlans.size, 0);
+});
+
 test('A1 OpenCode sends agent:"plan" in plan mode and Agy sends session/set_mode plan', async (t) => {
   const ocRequests = [];
   let sseRes = null;

@@ -8,13 +8,15 @@ import crypto from 'node:crypto';
 import { promises as fs } from 'node:fs';
 import http from 'node:http';
 import net from 'node:net';
-import { isDenyZoneUrl, policyDenied } from './deny-zones.mjs';
+import { isDenyZoneUrl, isLocalNetworkUrl, policyDenied } from './deny-zones.mjs';
 
 const COMMAND_TIMEOUT_MS = 10000;
 const LOAD_TIMEOUT_MS = 15000;
 const MAX_WS_MESSAGE_BYTES = 32 * 1024 * 1024;
 const DENY_URL_MESSAGE =
   'Từ chối: trang này thuộc vùng cấm (ngân hàng, ví điện tử, thanh toán). Người dùng tự thao tác.';
+const LOCAL_URL_MESSAGE =
+  'Từ chối: không mở địa chỉ nội bộ của máy (localhost, 127.x, ::1, 0.0.0.0, 169.254.x). Các dịch vụ cục bộ không có xác thực.';
 
 export const BROWSER_TOOL_NAMES = [
   'browser_tabs',
@@ -652,8 +654,23 @@ export function createBrowserTools(options = {}) {
     return tabs[0];
   }
 
+  // Applied to navigation targets, to the page a tool is about to act on, and to the page
+  // reached after a click or submit (redirects can land in a deny zone or on a local service).
   function assertAllowedUrl(url) {
     if (isDenyZoneUrl(url)) throw policyDenied(DENY_URL_MESSAGE);
+    if (isLocalNetworkUrl(url)) throw policyDenied(LOCAL_URL_MESSAGE);
+  }
+
+  /** Re-reads the tab's URL after an action that may navigate; throws if it is not allowed. */
+  async function assertLandedAllowed(conn) {
+    let info;
+    try {
+      info = await evaluate(conn, INFO_SCRIPT, 3000);
+    } catch {
+      return null; // Still navigating; the next tool call re-checks in withTab.
+    }
+    assertAllowedUrl(info?.url);
+    return info;
   }
 
   async function pageInfo(conn) {
@@ -795,13 +812,10 @@ export function createBrowserTools(options = {}) {
         if (clicked?.error) return text(`Lỗi: ${clicked.error}`, true);
       }
       await sleep(settleMs);
-      let after = '';
-      try {
-        const info = await evaluate(conn, INFO_SCRIPT, 3000);
-        after = ` Trang hiện tại: ${info?.title || '(không tiêu đề)'} — ${info?.url || ''}`;
-      } catch {
-        after = ' Trang đang chuyển; gọi browser_read để xem.';
-      }
+      const info = await assertLandedAllowed(conn);
+      const after = info
+        ? ` Trang hiện tại: ${info?.title || '(không tiêu đề)'} — ${info?.url || ''}`
+        : ' Trang đang chuyển; gọi browser_read để xem.';
       return text(`Đã bấm ${describe(found)}.${after}`);
     });
   }
@@ -834,6 +848,7 @@ export function createBrowserTools(options = {}) {
           if (!real) await evaluate(conn, pageScript(JS_ENTER_BODY, {}));
         }
         await sleep(settleMs);
+        await assertLandedAllowed(conn);
         submitted = ' rồi gửi';
       }
       return text(`Đã nhập vào ${describe(typed)}${submitted}.`);

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import readline from 'node:readline';
-import { spawnAsThanh, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
+import { spawnAsThanh, sessionMcpToken, stopProcess, findBinaryInPath, SYSTEM_PROMPT_APPEND, emitTodosIfChanged } from './base.mjs';
 import { evaluatePolicy, summarizeToolUse, oneLine, normalizeToolName } from '../agent-policy.mjs';
 
 export const LOGIN_ERROR = 'Antigravity chưa đăng nhập, mở terminal chạy `agy` bằng user thanh để đăng nhập rồi thử lại.';
@@ -215,7 +215,7 @@ export function agyMcpServers(session, ctx = {}) {
       env: {
         TURBO_ANDROID_URL: 'http://127.0.0.1:8765',
         ...(androidCfg.env || {}),
-        ...(ctx.mcpToken ? { TURBO_ANDROID_TOKEN: ctx.mcpToken } : {}),
+        ...(sessionMcpToken(ctx, session) ? { TURBO_ANDROID_TOKEN: sessionMcpToken(ctx, session) } : {}),
         ...(session?.id ? { TURBO_SESSION_ID: session.id } : {})
       }
     }
@@ -596,7 +596,7 @@ export function createAgyAdapter(ctx) {
   }
 
   function launch(s, st) {
-    const child = spawnAsThanh(findBinaryInPath('agy') || 'agy', ['acp'], s, ctx.mcpToken, ctx.spawnImpl);
+    const child = spawnAsThanh(findBinaryInPath('agy') || 'agy', ['acp'], s, sessionMcpToken(ctx, s), ctx.spawnImpl);
     st.child = child;
     s.proc = child;
     readline.createInterface({ input: child.stdout, crlfDelay: Infinity }).on('line', (raw) => handleLine(s, st, raw));

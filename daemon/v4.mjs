@@ -3,7 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnAsThanh, stopProcess, THANH_HOME, THANH_UID } from './adapters/base.mjs';
 import { AGENT_IDS } from './mcp-registry.mjs';
-import { fail, relativePath, projectRoot, confined, readRegular, utf8 } from './v3-files.mjs';
+import { assertKnownRoot, fail, relativePath, projectRoot, confined, readRegular, utf8 } from './v3-files.mjs';
 import { gitRepo } from './v3-git.mjs';
 
 const self = fileURLToPath(import.meta.url);
@@ -369,6 +369,7 @@ export function createV4({ options = {}, v2, sessions, readBody, sendJson, getAd
     if (typeof root !== 'string' || !path.isAbsolute(root) || root.split(/[\\/]/).includes('..')) {
       throw fail('root must be an absolute project directory');
     }
+    assertKnownRoot(root, v2.projectRoots);
     if (field && typeof value === 'string' && path.isAbsolute(value)) {
       if (value.split(/[\\/]/).includes('..')) throw fail('Traversal is forbidden');
       value = path.relative(root, value).split(path.sep).join('/');

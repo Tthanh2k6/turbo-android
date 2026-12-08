@@ -1,6 +1,6 @@
 // Imported only by the unprivileged worker (or explicitly by local tests).
 import fs from 'node:fs/promises';
-import { constants } from 'node:fs';
+import { constants, realpathSync } from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 
@@ -22,6 +22,30 @@ export function relativePath(value = '', allowRoot = true) {
   const parts = value.split('/').filter(p => p && p !== '.');
   if (!allowRoot && !parts.length) throw fail('Project root cannot be modified');
   return parts.join('/');
+}
+function resolvedReal(value) {
+  const resolved = path.resolve(value);
+  try { return realpathSync(resolved); } catch { return resolved; }
+}
+function isWithin(parent, child) {
+  const rel = path.relative(parent, child);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
+}
+/**
+ * Daemon-side gate for an explicit `root`: after path.resolve + realpath it must be one of the
+ * known project roots (default cwd, saved projects, session cwds) or a directory inside one.
+ * Stops `root=/etc` style requests before they reach the worker.
+ */
+export function assertKnownRoot(root, projectRoots = []) {
+  if (typeof root !== 'string' || !path.isAbsolute(root) || /[\0\r\n]/.test(root) || root.split(/[\\/]/).includes('..')) {
+    throw fail('root must be an absolute project directory');
+  }
+  const target = resolvedReal(root);
+  const known = projectRoots.filter(candidate => typeof candidate === 'string' && path.isAbsolute(candidate));
+  if (!known.some(candidate => isWithin(resolvedReal(candidate), target))) {
+    throw fail('root must be a known project directory', 403);
+  }
+  return root;
 }
 export async function projectRoot(root) {
   if (typeof root !== 'string' || !path.isAbsolute(root) || /[\0\r\n]/.test(root) || root.split(/[\\/]/).includes('..')) throw fail('Invalid project root');

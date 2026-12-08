@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { THANH_HOME } from './adapters/base.mjs';
 import { isHardDeniedCommand, isHardDeniedPackage } from './android-tools.mjs';
-import { isDenyZonePackage, isDenyZoneUrl } from './deny-zones.mjs';
+import { isDenyZonePackage, isDenyZoneUrl, isLocalNetworkUrl } from './deny-zones.mjs';
 
 export const PERMISSION_MODES = ['manual', 'accept-edits', 'plan', 'auto', 'bypass'];
 export const DEFAULT_PERMISSION_MODE = 'auto';
@@ -1450,6 +1450,9 @@ export function evaluatePolicy(tool, input = {}, options = {}) {
   const androidName = shortAndroid || rawName;
   if (androidName.startsWith('browser_') && typeof args.url === 'string' && isDenyZoneUrl(args.url)) {
     return { decision: 'deny', by: 'policy', reason: 'Bị chặn mở trang ngân hàng/thanh toán (vùng cấm)', summary };
+  }
+  if (androidName.startsWith('browser_') && typeof args.url === 'string' && isLocalNetworkUrl(args.url)) {
+    return { decision: 'deny', by: 'policy', reason: 'Bị chặn mở địa chỉ nội bộ (localhost/loopback/link-local)', summary };
   }
   if (androidName === 'type_text' && (args.password === true || args.isPassword === true)) {
     return {

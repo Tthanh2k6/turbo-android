@@ -11,7 +11,7 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { createAuditLog, verifyAuditChain } from '../daemon/audit-log.mjs';
 import { createAndroidTools, parseUiTreeXml } from '../daemon/android-tools.mjs';
-import { createDaemon, evaluatePolicy } from '../daemon/turbo-android-d.mjs';
+import { createDaemon, evaluatePolicy, safeTokenEqual } from '../daemon/turbo-android-d.mjs';
 import { callDaemonInternalTool } from '../mcp/android-mcp.mjs';
 
 function tempDir(t, cleanup = true) {
@@ -135,14 +135,18 @@ test('Claude child gets scoped credentials and session; installer stores only UR
 test('MCP session header routes concurrent sessions, rejects missing/unknown IDs, scopes approvals', async (t) => {
   const f = await fixture(t);
   const second = await f.newSession();
+  const secondToken = f.children.at(-1).opts.env.TURBO_ANDROID_TOKEN;
+  assert.equal(f.children.at(-1).opts.env.TURBO_SESSION_ID, second);
+  assert.notEqual(secondToken, f.mcpToken, 'each session gets its own MCP token');
+  const tokens = { [f.sessionId]: f.mcpToken, [second]: secondToken };
   const tool = (session, name = 'tap', args = { x: 1, y: 2 }) => f.request('/internal/tool', {
-    method: 'POST', token: f.mcpToken, session, body: { name, args }
+    method: 'POST', token: tokens[session] || f.mcpToken, session, body: { name, args }
   });
   assert.equal((await tool(undefined)).status, 400);
   assert.equal((await tool('missing')).status, 404);
   assert.equal(f.calls.length, 0);
   assert.equal((await callDaemonInternalTool('tap', { x: 1, y: 2 }, {
-    baseUrl: f.baseUrl, token: f.mcpToken, sessionId: second
+    baseUrl: f.baseUrl, token: secondToken, sessionId: second
   })).isError, false);
   assert.equal(f.audit().at(-1).session, second);
 
@@ -177,6 +181,68 @@ test('MCP session header routes concurrent sessions, rejects missing/unknown IDs
   assert.ok(f.audit().some((row) => row.type === 'approval_resolved' && row.decision === 'allow' && row.by === 'user'));
   assert.ok(f.audit().some((row) => row.type === 'approval_resolved' && row.decision === 'deny' && row.by === 'user'));
   assert.deepEqual(verifyAuditChain(f.auditPath), { valid: true });
+});
+
+test('MCP token cannot impersonate another session via X-Turbo-Session; weak/empty tokens rejected', async (t) => {
+  const f = await fixture(t);
+  const second = await f.newSession();
+  const before = f.calls.length;
+  // Session 1's token claiming session 2 (the old privilege-escalation path) is refused.
+  const spoof = await f.request('/internal/tool', {
+    method: 'POST', token: f.mcpToken, session: second, body: { name: 'tap', args: { x: 1, y: 2 } }
+  });
+  assert.equal(spoof.status, 403);
+  assert.equal(f.calls.length, before);
+  assert.ok(f.audit().some((row) => row.type === 'mcp_token_forbidden' && row.session === f.sessionId));
+  // Near-miss, empty and malformed bearers are 401.
+  const flipped = f.mcpToken.slice(0, -1) + (f.mcpToken.endsWith('0') ? '1' : '0');
+  for (const token of [flipped, '', ' ', f.mcpToken.toUpperCase()]) {
+    assert.equal((await f.request('/internal/tool', {
+      method: 'POST', token, session: f.sessionId, body: { name: 'tap', args: {} }
+    })).status, 401, `token ${JSON.stringify(token)}`);
+  }
+  // A deleted session's token stops working.
+  assert.equal((await f.request(`/api/sessions/${f.sessionId}`, { method: 'DELETE' })).status, 200);
+  assert.equal((await f.request('/internal/tool', {
+    method: 'POST', token: f.mcpToken, session: f.sessionId, body: { name: 'tap', args: {} }
+  })).status, 401);
+});
+
+test('SSE replay reads history before headers: unreadable file is JSON 500, missing file falls back', async (t) => {
+  const f = await fixture(t);
+  const session = f.daemon.sessions.get(f.sessionId);
+  assert.ok(session.events.length >= 2);
+  const lastSeq = session.events.at(-1).seq;
+  session.events = session.events.slice(-1); // keep only the tail in memory, so after=0 replays from disk
+  const file = path.join(f.dir, 'sessions', `${f.sessionId}.jsonl`);
+  fs.rmSync(file, { force: true });
+  fs.mkdirSync(file); // EISDIR on read: used to throw after writeHead(200) and crash the daemon
+  const bad = await f.request(`/api/sessions/${f.sessionId}/events?after=0`);
+  assert.equal(bad.status, 500);
+  assert.match(bad.body.error, /unreadable/);
+  fs.rmSync(file, { recursive: true, force: true });
+  const controller = new AbortController();
+  const res = await fetch(`${f.baseUrl}/api/sessions/${f.sessionId}/events?after=0`, {
+    headers: { Authorization: `Bearer ${f.appToken}` }, signal: controller.signal
+  });
+  assert.equal(res.status, 200);
+  const { value } = await res.body.getReader().read();
+  assert.match(Buffer.from(value).toString('utf8'), new RegExp(`"seq":${lastSeq}\\b`));
+  controller.abort();
+  assert.equal((await f.request('/api/approvals')).status, 200, 'daemon still serving');
+});
+
+test('token file shorter than 32 characters is refused; safeTokenEqual is exact', (t) => {
+  const dir = tempDir(t);
+  const tokenPath = path.join(dir, 'token');
+  fs.writeFileSync(tokenPath, 'short\n');
+  assert.throws(() => createDaemon({ tokenPath, auditPath: path.join(dir, 'audit'), sessionsDir: path.join(dir, 's'), agents: [] }), /at least 32/);
+  fs.writeFileSync(tokenPath, '\n');
+  assert.throws(() => createDaemon({ tokenPath, auditPath: path.join(dir, 'audit'), sessionsDir: path.join(dir, 's'), agents: [] }), /empty/);
+  assert.equal(safeTokenEqual('abc', 'abc'), true);
+  assert.equal(safeTokenEqual('abc', 'abcd'), false);
+  assert.equal(safeTokenEqual('', ''), false);
+  assert.equal(safeTokenEqual(undefined, 'x'), false);
 });
 
 test('Write through a symlink escaping cwd asks, including nonexistent descendants', (t) => {

@@ -24,8 +24,14 @@ contract and `CODEBASE.md` before changing the backend.
 ## Guardrails
 
 - Node 22, ESM, LF, no npm runtime dependencies.
-- All API routes require the app bearer token. The separate MCP token grants
-  access only to `POST /internal/tool`.
+- All API routes require the app bearer token. MCP tokens are per session
+  (`mcpTokenFor(session.id)`, never one shared token) and grant access only to
+  `POST /internal/tool` for their own session. Compare tokens only through
+  `safeTokenEqual`; adapters get the token via `sessionMcpToken(ctx, session)`.
+- Browser tools refuse bank/payment hosts (`deny-zones.mjs`) and local addresses
+  (`isLocalNetworkUrl`), including the page reached after click/submit/load.
+- An explicit file/Git/terminal `root` must pass `assertKnownRoot` (realpath inside a
+  known project root) before any worker call.
 - Run vendor CLIs and user filesystem operations as `thanh`. Only fixed-package
   agent installation jobs run as root. Never interpolate request values into a shell.
 - Session/project deletion never removes project files or vendor-owned history.

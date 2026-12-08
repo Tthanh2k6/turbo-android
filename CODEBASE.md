@@ -11,6 +11,14 @@ change the Android app. The runtime target is dependency-free Node 22 ESM.
 management routes through `createV2(ctx)` and `createV3(ctx)`, and retains the existing chat, SSE,
 approval, screen, and internal-tool handlers. Request bodies must be JSON objects.
 
+Tokens are compared with `safeTokenEqual` (SHA-256 then `crypto.timingSafeEqual`). A token file
+shorter than 32 characters is refused at start. MCP tokens are per session:
+`mcpTokenFor(id) = HMAC-SHA256(per-start secret, id)`, handed to each agent child as
+`TURBO_ANDROID_TOKEN`. On `POST /internal/tool` the token's session must equal
+`X-Turbo-Session` (mismatch: 403 + `mcp_token_forbidden` audit). A deleted session's token
+stops working. SSE replay reads the session JSONL before `writeHead(200)`; the outer handler
+never writes a second header once streaming has started.
+
 ## 3. Modules
 
 | Module | Responsibility |
@@ -127,6 +135,20 @@ Browser control (`daemon/browser-tools.mjs`) is covered by a fake DevTools serve
 tablet (abstract socket `@chrome_devtools_remote`, root peer check) is a device check.
 
 ## 9. Documentation changelog
+
+- 2026-12-08: QC fixes (P0/P1). Per-session HMAC MCP tokens with constant-time checks, and a
+  token from one session can no longer act for another through `X-Turbo-Session`
+  (`turbo-android-d.mjs`, `adapters/base.mjs` `sessionMcpToken`, `v5.mjs` upgrade auth).
+  `deny-zones.mjs`: `DENY_ZONE_DOMAINS` (banks/wallets/gateways without "bank" in the host,
+  matched by domain boundary) and `isLocalNetworkUrl` (loopback, `0.0.0.0/8`, `::1`, `::`,
+  `fe80::/10`, `169.254/16`, IPv4-mapped forms). `browser-tools.mjs` refuses local URLs on
+  open/history/load, and re-checks the landed URL after `browser_click` and `browser_type`
+  submit. Policy denies `browser_*` with a local `url`. SSE replay reads history before
+  headers. `v3-files.mjs` `assertKnownRoot` (resolve + realpath) gates explicit `root` in
+  v3/v4 to known project roots. `agyProbe` is shared across requests and reset on rejection.
+  Claude: control responses go to the process that asked, replacing a process cancels its
+  pending approvals/questions/plans, and plan approval sends `set_permission_mode` and
+  updates `procConfigSig` so a follow-up message does not respawn the CLI mid-turn.
 
 - 2026-12-06: Browser control. `settings.browserEnabled` now gates seven `browser_*` tools
   served by the built-in Android MCP server (`mcp__android__browser_tabs|open|read|click|type|scroll|eval`).

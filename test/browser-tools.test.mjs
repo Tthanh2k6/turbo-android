@@ -3,7 +3,7 @@ import http from 'node:http';
 import net from 'node:net';
 import test from 'node:test';
 import { createBrowserTools, parseDevtoolsSockets, isBrowserTool } from '../daemon/browser-tools.mjs';
-import { isDenyZoneUrl } from '../daemon/deny-zones.mjs';
+import { isDenyZoneUrl, isLocalNetworkUrl } from '../daemon/deny-zones.mjs';
 import { evaluatePolicy } from '../daemon/agent-policy.mjs';
 import { handleMcpJsonRpc } from '../mcp/android-mcp.mjs';
 
@@ -93,6 +93,83 @@ test('isDenyZoneUrl blocks bank and wallet hosts only', () => {
   assert.equal(isDenyZoneUrl('https://www.momondo.com/'), false);
   assert.equal(isDenyZoneUrl('https://vnexpress.net/kinh-doanh/ngan-hang-bank'), false);
   assert.equal(isDenyZoneUrl('not a url'), false);
+});
+
+test('isDenyZoneUrl covers payment domains without bank words, by domain boundary', () => {
+  for (const url of ['https://online.acb.com.vn/', 'https://myvib.vib.com.vn/', 'https://ebank.tpb.vn/',
+    'https://checkout.stripe.com/pay/x', 'https://wise.com/login', 'https://pay.google.com/', 'https://www.binance.com/']) {
+    assert.equal(isDenyZoneUrl(url), true, url);
+  }
+  for (const url of ['https://tacb.com.vn/', 'https://notwise.com/', 'https://stripe.com.example.org/', 'https://google.com/']) {
+    assert.equal(isDenyZoneUrl(url), false, url);
+  }
+});
+
+test('isLocalNetworkUrl blocks loopback, unspecified and link-local in every spelling', () => {
+  for (const url of ['http://127.0.0.1:4096/', 'http://localhost:8765/api', 'http://app.localhost/', 'http://[::1]:4096/',
+    'http://0.0.0.0:4096/', 'http://169.254.169.254/latest/meta-data/', 'http://2130706433/', 'http://0x7f.1/',
+    'http://127.1/', 'http://[::ffff:127.0.0.1]/', 'http://[::ffff:169.254.1.1]/', 'http://[fe80::1]/', 'http://[::]/', 'http://localhost./']) {
+    assert.equal(isLocalNetworkUrl(url), true, url);
+  }
+  for (const url of ['https://example.com/', 'http://10.0.0.5/', 'http://128.0.0.1/', 'http://[2001:db8::1]/', 'not a url']) {
+    assert.equal(isLocalNetworkUrl(url), false, url);
+  }
+  const run = (url) => evaluatePolicy('mcp__android__browser_open', { url }, { mode: 'bypass' }).decision;
+  assert.equal(run('http://127.0.0.1:4096/session'), 'deny');
+  assert.equal(run('http://[::1]/'), 'deny');
+  assert.equal(run('https://example.com/'), 'allow');
+});
+
+test('browser_open refuses local targets and a load that redirects to one', async () => {
+  let landed = 'https://example.org/';
+  const browser = await fakeBrowser([{ id: 'A1', title: 'T', url: 'https://example.com/' }], (tabId, message) => {
+    if (message.method === 'Page.navigate') return { event: 'Page.loadEventFired', result: { frameId: 'f' } };
+    if (message.method === 'Runtime.evaluate') return evalValue({ title: 'X', url: landed, hidden: false });
+    return {};
+  });
+  try {
+    for (const url of ['http://127.0.0.1:4096/', 'http://localhost:8765/', 'http://[::1]/', 'http://169.254.169.254/']) {
+      const out = await browser.tools.executeTool('browser_open', { url });
+      assert.equal(out.decision, 'deny', url);
+      assert.equal(out.isError, true);
+    }
+    assert.ok(!browser.calls.some((call) => call.method === 'Page.navigate'), 'local URL never reaches the browser');
+    const ok = await browser.tools.executeTool('browser_open', { url: 'https://example.org/redirect' });
+    assert.equal(ok.isError, false, ok.content[0].text);
+  } finally { await browser.close(); }
+
+  // The page is allowed before navigation; the load ends on a local service.
+  let navigated = false;
+  const redirecting = await fakeBrowser([{ id: 'A1', title: 'T', url: 'https://example.com/' }], (tabId, message) => {
+    if (message.method === 'Page.navigate') { navigated = true; return { event: 'Page.loadEventFired', result: { frameId: 'f' } }; }
+    if (message.method === 'Runtime.evaluate') {
+      return evalValue({ title: 'opencode', url: navigated ? 'http://127.0.0.1:4096/' : 'https://example.com/', hidden: false });
+    }
+    return {};
+  });
+  try {
+    const out = await redirecting.tools.executeTool('browser_open', { tabId: 'A1', url: 'https://example.org/redirect' });
+    assert.equal(out.decision, 'deny');
+    assert.doesNotMatch(out.content[0].text, /opencode/);
+  } finally { await redirecting.close(); }
+});
+
+test('browser_click refuses a page reached by redirect into a deny zone or local service', async () => {
+  for (const landing of ['https://online.acb.com.vn/login', 'https://www.vietcombank.com.vn/', 'http://127.0.0.1:4096/']) {
+    let clicked = false;
+    const browser = await fakeBrowser([{ id: 'A1', title: 'T', url: 'https://example.com/' }], (tabId, message) => {
+      if (message.method === 'Input.dispatchMouseEvent') { clicked = true; return {}; }
+      if (message.method !== 'Runtime.evaluate') return {};
+      if (message.params.expression.includes('window.__turboTarget = el')) return evalValue({ x: 1, y: 1, kind: 'link', label: 'Pay', hidden: false });
+      return evalValue({ title: 'Đăng nhập', url: clicked ? landing : 'https://example.com/', hidden: false });
+    });
+    try {
+      const out = await browser.tools.executeTool('browser_click', { tabId: 'A1', ref: 1 });
+      assert.ok(clicked, 'the click itself was sent');
+      assert.equal(out.decision, 'deny', landing);
+      assert.doesNotMatch(out.content[0].text, /Đăng nhập/);
+    } finally { await browser.close(); }
+  }
 });
 
 test('policy: read tools allowed, actions follow the mode, eval asks, bank URLs denied', () => {
