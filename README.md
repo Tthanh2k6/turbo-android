@@ -1,13 +1,21 @@
 # turbo-android-mcp
 
-`turbo-android-mcp` is a zero-dependency Node.js MCP server that drives Android phones, tablets, and emulators over standard `adb` (`npx -y turbo-android-mcp`) on Windows, macOS, and Linux without device root. When connected over `adb` (`AdbTransport`), `tools/list` exposes only the 12 non-root screen and app tools and hides the 7 host root tools so the model does not waste context tokens or call unavailable commands.
+Lets your AI coding agent use an Android phone, tablet or emulator over `adb`: read the screen, tap, type (Vietnamese included) and open apps, with banking and password apps blocked. No root needed.
+
+```bash
+claude mcp add turbo-android -- npx -y turbo-android-mcp
+```
+
+Requires Node 20 or newer, `adb` (Android Platform Tools) and USB or Wireless debugging turned on. Works on Windows, macOS and Linux. Other clients: see [Install and configure](#install-and-configure).
+
+It is a zero-dependency Node.js MCP server. Over `adb` (`AdbTransport`), `tools/list` exposes only the 12 non-root screen and app tools and hides the 7 host root tools, so the model does not spend context on commands it cannot call.
 
 Core capabilities over standard `adb`:
 
-- Multi-window UI trees and delta diffs: `ui_tree` dumps the Android accessibility hierarchy via `uiautomator dump --windows` (preserving split-screen panes and dialogs), strips system bars, and formats clickable or text nodes with center coordinates `(cx,cy)` capped at 6,000 characters. Pass `onlyChanged: true` for a `+` / `~` / `-` delta diff against the previous snapshot, and pass `index`, `text`, or `id` directly to `tap`, `type_text`, and `batch_actions`.
-- Mobile Chrome and WebView CDP bridge on port `9333`: Android browsers and WebViews often expose empty trees to `uiautomator`. The built-in CDP bridge (`daemon/cdp-bridge.mjs`) detects `@chrome_devtools_remote`, `@brave_devtools_remote`, and `@webview_devtools_remote_<pid>` sockets, checks the active package against the deny-zone list, and forwards DevTools traffic to `127.0.0.1:9333` for [`turbo-browser-mcp`](https://github.com/Tthanh2k6/turbo-browser-mcp).
-- Banking, wallet, and password deny-zones: Every screen read, tap, swipe, text input, app launch, and CDP attach blocks banking and e-wallet apps (`momo`, `zalopay`, `vnpay`, `shopeepay`, `paypal`, `vcb`, `techcombank`, `mbbank`, `bidv`, `vietinbank`), `VNeID`, password managers (`1password`, `bitwarden`, `keepass`, `lastpass`, `dashlane`, `protonpass`), and root managers (`KernelSU`). Password nodes (`password="true"`) are masked as `"••••"`, and `type_text` rejects calls when a password field is focused or targeted.
-- Vietnamese and Unicode IME input: ASCII text uses `input text`, while accented Vietnamese, CJK, and emoji text is sent as Base64 broadcasts via `TurboImeService` with automatic restoration of the previous keyboard (`/data/local/tmp/turbo_prev_ime`).
+- Multi-window UI trees and delta diffs. `ui_tree` dumps the Android accessibility hierarchy via `uiautomator dump --windows` (preserving split-screen panes and dialogs), strips system bars, and formats clickable or text nodes with center coordinates `(cx,cy)` capped at 6,000 characters. Pass `onlyChanged: true` for a `+` / `~` / `-` delta diff against the previous snapshot, and pass `index`, `text`, or `id` directly to `tap`, `type_text`, and `batch_actions`.
+- Mobile Chrome and WebView CDP bridge on port `9333`. Android browsers and WebViews often expose empty trees to `uiautomator`. The built-in CDP bridge (`daemon/cdp-bridge.mjs`) detects `@chrome_devtools_remote`, `@brave_devtools_remote`, and `@webview_devtools_remote_<pid>` sockets, checks the active package against the deny-zone list, and forwards DevTools traffic to `127.0.0.1:9333` for [`turbo-browser-mcp`](https://github.com/Tthanh2k6/turbo-browser-mcp).
+- Banking, wallet and password deny zones. Every screen read, tap, swipe, text input, app launch, and CDP attach blocks banking and e-wallet apps (`momo`, `zalopay`, `vnpay`, `shopeepay`, `paypal`, `vcb`, `techcombank`, `mbbank`, `bidv`, `vietinbank`), `VNeID`, password managers (`1password`, `bitwarden`, `keepass`, `lastpass`, `dashlane`, `protonpass`), and root managers (`KernelSU`). Password nodes (`password="true"`) are masked as `"••••"`, and `type_text` rejects calls when a password field is focused or targeted.
+- Vietnamese and Unicode IME input. ASCII text uses `input text`, while accented Vietnamese, CJK, and emoji text is sent as Base64 broadcasts via `TurboImeService` with automatic restoration of the previous keyboard (`/data/local/tmp/turbo_prev_ime`).
 
 ## Install and configure
 
