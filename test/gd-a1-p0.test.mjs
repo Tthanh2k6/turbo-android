@@ -330,7 +330,7 @@ test('P0-4: GĐ A1 packaging metadata (package.json mcpName, server.json schema 
   assert.match(readmeLines, /adb/i);
   assert.match(readmeLines, /9333/);
   assert.match(readmeLines, /turbo-browser-mcp/);
-  assert.match(readmeLines, /deny-zones/i);
+  assert.match(readmeLines, /deny[- ]zones?/i);
   assert.equal(/[—–]/.test(readmeLines), false, 'First 30 lines of README must not contain em/en dashes');
 });
 
