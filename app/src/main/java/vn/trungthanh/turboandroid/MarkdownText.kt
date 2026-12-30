@@ -558,7 +558,7 @@ fun MarkdownText(
     modifier: Modifier = Modifier,
     textColor: Color = TextPrimary,
     fontSize: TextUnit = TextSize.reading,
-    lineHeight: TextUnit = 24.sp,
+    lineHeight: TextUnit = 26.sp,
     onLongPress: (() -> Unit)? = null,
     onOpenFile: ((path: String) -> Unit)? = null,
     proseMaxWidth: Dp = Dp.Unspecified,
@@ -612,7 +612,7 @@ fun MarkdownText(
 
     Column(
         modifier = modifier,
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp),
         horizontalAlignment = if (columnLimited) Alignment.CenterHorizontally else Alignment.Start,
     ) {
         blocks.forEachIndexed { blockIdx, block ->

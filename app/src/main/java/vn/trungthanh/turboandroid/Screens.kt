@@ -129,13 +129,13 @@ private val DEMO_PROMPTS = listOf(
 )
 
 /**
- * Cột đọc của chat. Người dùng chọn dùng hết bề ngang (06/12): không giới hạn.
- * Muốn quay lại cột đọc hẹp thì đặt lại 720.dp (≈ 75–80 ký tự ở 16sp).
+ * Cột đọc mặc định kiểu Claude Desktop / Antigravity (~800dp căn giữa, có khoảng thở hai bên).
+ * Người dùng có thể chuyển sang toàn chiều ngang ngay trong menu ⋮ của phiên.
  */
-private val ChatColumnMax = Dp.Infinity
+private val ChatColumnMax = 800.dp
 
 /** Khối rộng (thẻ thay đổi tệp, khối mã dòng dài, bảng rộng trong trả lời agent) được tràn ra tới đây. */
-private val ChatWideMax = Dp.Infinity
+private val ChatWideMax = 940.dp
 
 /** Chữ trả lời agent: cột đọc trừ lề trái 4dp của bong bóng, để mép chữ trùng các hàng 720dp khác. */
 private val AssistantProseMax = ChatColumnMax - 4.dp
@@ -430,6 +430,9 @@ fun ChatWorkspaceScreen(
         }
     }
     var showActiveSessionMenu by rememberSaveable { mutableStateOf(false) }
+    var fullWidthReading by rememberSaveable { mutableStateOf(false) }
+    val effectiveColumnMax = if (fullWidthReading) Dp.Infinity else ChatColumnMax
+    val effectiveWideMax = if (fullWidthReading) Dp.Infinity else ChatWideMax
     var showQuickRename by rememberSaveable { mutableStateOf(false) }
     var showQuickDelete by rememberSaveable { mutableStateOf(false) }
     val knownActiveSummary = remember(projects, activeSessionId) {
@@ -780,6 +783,31 @@ fun ChatWorkspaceScreen(
                     onOpenSessionMenu = { showActiveSessionMenu = true },
                     onDismissSessionMenu = { showActiveSessionMenu = false },
                     sessionMenuContent = {
+                        MenuRow(
+                            label = if (thumbMinimized) "Xem màn hình thiết bị" else "Ẩn màn hình thiết bị",
+                            onClick = {
+                                showActiveSessionMenu = false
+                                thumbMinimized = !thumbMinimized
+                            },
+                            icon = Ic.PHONE,
+                        )
+                        MenuRow(
+                            label = "Lịch chạy",
+                            onClick = {
+                                showActiveSessionMenu = false
+                                onOpenSchedules()
+                            },
+                            icon = Ic.CLOCK,
+                        )
+                        MenuRow(
+                            label = if (fullWidthReading) "Cột đọc vừa (800dp)" else "Cột đọc toàn màn hình",
+                            onClick = {
+                                showActiveSessionMenu = false
+                                fullWidthReading = !fullWidthReading
+                            },
+                            icon = Ic.EYE,
+                        )
+                        HDivider()
                         SessionMenuItems(
                             session = activeSessionSummary,
                             onCompactNow = {
@@ -862,7 +890,7 @@ fun ChatWorkspaceScreen(
                             }
                         }
                         // Cột chữ căn giữa; chỉ chừa chỗ cho thẻ màn hình đang mở khi lề hai bên không đủ.
-                        val sideGutter = (maxWidth - ChatColumnMax) / 2
+                        val sideGutter = if (effectiveColumnMax == Dp.Infinity) 0.dp else (maxWidth - effectiveColumnMax) / 2
                         val reserveForThumb = isWideTablet && !thumbMinimized && sideGutter < 290.dp
                         LazyColumn(
                             state = listState,
@@ -870,12 +898,12 @@ fun ChatWorkspaceScreen(
                             contentPadding = PaddingValues(
                                 start = ChatSidePadding,
                                 end = if (reserveForThumb) 290.dp else ChatSidePadding,
-                                top = 16.dp,
+                                top = 24.dp,
                                 bottom = 96.dp,
                             ),
                             horizontalAlignment = Alignment.CenterHorizontally,
-                            // Sát nhau trong một lượt; lượt mới (tin người dùng) cách thêm 20dp.
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            // Thoáng mắt giữa các mục; lượt mới (tin người dùng) cách thêm 28dp.
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
                         ) {
                             items(displayRows.size, key = { rowKeys[it] }) { rowIndex ->
                                 val row = displayRows[rowIndex]
@@ -886,11 +914,11 @@ fun ChatWorkspaceScreen(
                                     single is TimelineItem.PlanProposal ||
                                     single is TimelineItem.SubagentTask
                                 ) {
-                                    ChatWideMax
+                                    effectiveWideMax
                                 } else {
-                                    ChatColumnMax
+                                    effectiveColumnMax
                                 }
-                                val turnGap = if (single is TimelineItem.UserMessage && row.key != firstRowKey) 20.dp else 0.dp
+                                val turnGap = if (single is TimelineItem.UserMessage && row.key != firstRowKey) 28.dp else 0.dp
                                 Box(
                                     Modifier
                                         .widthIn(max = rowMax)
@@ -1623,18 +1651,9 @@ private fun ChatTopBar(
                 Spacer(Modifier.width(itemGap))
             }
 
-            // Thẻ xem màn hình thiết bị: bật/tắt ở đây, chỉ thẻ đang mở mới nổi trên nội dung.
-            AppIconButton(
-                icon = Ic.PHONE,
-                onClick = onToggleScreenCard,
-                size = actionSize,
-                selected = screenCardOpen,
-                contentDescription = if (screenCardOpen) "Ẩn màn hình thiết bị" else "Xem màn hình thiết bị",
-            )
-            // v5: Biểu tượng đồng hồ mở trang "Lịch chạy" (Schedules)
-            AppIconButton(icon = Ic.CLOCK, onClick = onOpenSchedules, size = actionSize, contentDescription = "Lịch chạy")
+            // Dọn TopBar thoáng: Màn hình thiết bị & Lịch chạy nằm gọn trong menu ⋮; giữ Tìm kiếm + ⋮.
             AppIconButton(icon = Ic.SEARCH, onClick = onOpenCommandPalette, size = actionSize, contentDescription = "Tìm lệnh, tệp, phiên")
-            // Menu phiên (Thu gọn ngữ cảnh, Đổi tên, Ghim, Xoá) neo vào nút ⋮
+            // Menu phiên (Màn hình thiết bị, Lịch chạy, Độ rộng đọc, Thu gọn, Đổi tên, Ghim, Xoá) neo vào nút ⋮
             Box {
                 AppIconButton(icon = Ic.MORE_VERT, onClick = onOpenSessionMenu, size = actionSize, contentDescription = "Tuỳ chọn phiên")
                 AppMenu(expanded = sessionMenuOpen, onDismiss = onDismissSessionMenu, content = sessionMenuContent)
@@ -2198,11 +2217,7 @@ private fun AssistantBubble(
                     CopyMessageButton(text = item.text, iconOnly = true)
                 }
             }
-            Spacer(Modifier.height(2.dp))
-        } else if (item.text.isNotBlank() && !item.partial) {
-            Row(proseColumn, horizontalArrangement = Arrangement.End) {
-                CopyMessageButton(text = item.text, iconOnly = true)
-            }
+            Spacer(Modifier.height(4.dp))
         }
         if (item.partial) {
             // Đang chảy: chữ đổi theo từng token nên tắt chọn chữ (vùng chọn sẽ nhảy); bật lại khi xong.
@@ -2579,7 +2594,7 @@ internal fun ToolStepRow(item: TimelineItem.ToolStep) {
                     color = TextSecondary,
                     fontSize = TextSize.body,
                     lineHeight = 19.sp,
-                    maxLines = if (label.spanStyles.isEmpty()) Int.MAX_VALUE else 6,
+                    maxLines = if (expanded) Int.MAX_VALUE else 1,
                     overflow = TextOverflow.Ellipsis,
                 )
                 if (errorFirstLine.isNotEmpty()) {
@@ -3609,11 +3624,11 @@ private fun ApprovalPendingStrip(
     riskColor: Color,
     onExpand: () -> Unit,
 ) {
-    // Hộp phủ cả màn nhưng không bắt chạm: chỉ dải ở đáy nhận thao tác, phần còn lại vẫn cuộn được.
-    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.BottomCenter) {
+    // Đặt ngay dưới TopBar để không bao giờ đè lên QueueStrip, tệp đính kèm hay Composer nhiều dòng ở đáy.
+    Box(Modifier.fillMaxSize(), contentAlignment = Alignment.TopCenter) {
         Row(
             modifier = Modifier
-                .padding(start = 16.dp, end = 16.dp, bottom = 176.dp)
+                .padding(start = 16.dp, end = 16.dp, top = 66.dp)
                 .widthIn(max = ChatColumnMax)
                 .fillMaxWidth()
                 .surfaceCard(radius = Radius.md, bg = PanelBg, borderColor = riskColor)

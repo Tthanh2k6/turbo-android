@@ -849,24 +849,28 @@ private fun SessionRow(
             LineIcon(Ic.PIN, TextMuted, size = 12.dp)
         }
         if (ageLabel.isNotEmpty()) {
-            Spacer(Modifier.width(6.dp))
+            Spacer(Modifier.width(8.dp))
             Text(
                 text = ageLabel,
-                color = TextMuted,
+                color = TextMuted.copy(alpha = 0.72f),
                 fontSize = TextSize.caption,
                 style = AppTextStyle.copy(fontFeatureSettings = "tnum"),
                 maxLines = 1,
                 softWrap = false,
+                modifier = Modifier.padding(end = if (isSelected) 2.dp else 10.dp),
             )
         }
+        // Chỉ hiện nút ⋮ trên phiên đang chọn để tên các phiên khác có thêm không gian; phiên khác nhấn giữ để mở menu.
         Box {
-            AppIconButton(
-                Ic.MORE_VERT,
-                onClick = onOpenMenu,
-                size = 36.dp,
-                iconSize = 16.dp,
-                contentDescription = "Tuỳ chọn phiên",
-            )
+            if (isSelected) {
+                AppIconButton(
+                    Ic.MORE_VERT,
+                    onClick = onOpenMenu,
+                    size = 36.dp,
+                    iconSize = 16.dp,
+                    contentDescription = "Tuỳ chọn phiên",
+                )
+            }
             AppMenu(expanded = menuOpen, onDismiss = onDismissMenu, content = menuContent)
         }
     }
