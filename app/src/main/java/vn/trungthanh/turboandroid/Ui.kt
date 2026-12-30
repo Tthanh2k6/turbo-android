@@ -31,6 +31,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -381,14 +382,26 @@ fun PickerButton(
     enabled: Boolean = true,
     maxWidth: Dp = 280.dp,
     color: Color? = null,
+    pill: Boolean = false,
 ) {
+    val shape = if (pill) CircleShape else RoundedCornerShape(Radius.sm)
+    val pillBg = if (pill) CardSurface else Color.Transparent
+    val pillBorder = when {
+        !pill -> null
+        color != null -> color.copy(alpha = 0.45f)
+        else -> Hairline
+    }
     Row(
         modifier = modifier
-            .height(40.dp)
+            .height(if (pill) 36.dp else 40.dp)
             .widthIn(max = maxWidth)
-            .clip(RoundedCornerShape(Radius.sm))
+            .clip(shape)
+            .background(pillBg)
+            .then(
+                if (pillBorder != null) Modifier.border(1.dp, pillBorder, shape) else Modifier
+            )
             .clickable(enabled = enabled, role = Role.Button, onClick = onClick)
-            .padding(start = 8.dp, end = 6.dp),
+            .padding(start = if (pill) 12.dp else 8.dp, end = if (pill) 10.dp else 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (dot != null) {

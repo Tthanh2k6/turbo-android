@@ -3,8 +3,11 @@ package vn.trungthanh.turboandroid
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -126,9 +129,9 @@ fun ProjectsSidebar(
             } else if (sortBy == "name") {
                 a.name.compareTo(b.name, ignoreCase = true)
             } else {
-                // Giữ nguyên thứ tự dự án (người dùng không muốn dự án nhảy chỗ theo hoạt động);
-                // chỉ phiên trong mỗi dự án được xếp theo lần dùng gần nhất.
-                0
+                val aLatest = a.sessions.maxOfOrNull { it.updatedAt.ifEmpty { it.createdAt } }.orEmpty()
+                val bLatest = b.sessions.maxOfOrNull { it.updatedAt.ifEmpty { it.createdAt } }.orEmpty()
+                bLatest.compareTo(aLatest)
             }
         }
     }
@@ -235,18 +238,43 @@ fun ProjectsSidebar(
 
         Spacer(Modifier.height(8.dp))
 
-        // Nút "Phiên mới" mở hộp thoại chọn thư mục dự án + agent + model
-        AppButton(
-            label = "Phiên mới · ${agentVisualFor(selectedAgentId).shortBadge}",
-            onClick = {
-                newSessionDialogProjectPath = selectedProjectPath.ifEmpty {
-                    projects.firstOrNull()?.path ?: DEFAULT_HOME_DIR
+        // Nút "Phiên mới" thanh thoát kiểu Claude / Antigravity: bề mặt nổi + viền mảnh + chấm màu agent
+        val defaultAgentVis = agentVisualFor(selectedAgentId)
+        val newSessionShape = RoundedCornerShape(Radius.md)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .heightIn(min = 44.dp)
+                .clip(newSessionShape)
+                .background(CardSurface)
+                .border(1.dp, Hairline, newSessionShape)
+                .clickable {
+                    newSessionDialogProjectPath = selectedProjectPath.ifEmpty {
+                        projects.firstOrNull()?.path ?: DEFAULT_HOME_DIR
+                    }
                 }
-            },
-            modifier = Modifier.fillMaxWidth(),
-            kind = ButtonKind.Primary,
-            icon = Ic.PLUS,
-        )
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            LineIcon(d = Ic.PLUS, color = TextPrimary, size = 16.dp, stroke = 2.dp)
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = "Phiên mới",
+                color = TextPrimary,
+                fontSize = TextSize.body,
+                fontWeight = FontWeight.Medium,
+                maxLines = 1,
+                modifier = Modifier.weight(1f),
+            )
+            StatusDot(defaultAgentVis.tint, size = 6.dp)
+            Spacer(Modifier.width(6.dp))
+            Text(
+                text = defaultAgentVis.shortBadge,
+                color = TextMuted,
+                fontSize = TextSize.caption,
+                maxLines = 1,
+            )
+        }
 
         // Ô Tìm kiếm (lọc tiêu đề trực tiếp + Enter để tìm toàn văn GET /api/sessions?query=)
         if (showSearchBox) {
@@ -754,19 +782,33 @@ private fun SessionRow(
         formatRelativeAge(session.updatedAt.ifEmpty { session.createdAt })
     }
 
+    val rowShape = RoundedCornerShape(Radius.md)
     Row(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = if (showFolderSubtitle) 52.dp else 44.dp)
-            .clip(RoundedCornerShape(Radius.md))
+            .clip(rowShape)
             .background(if (isSelected) ElevatedSurface else Color.Transparent)
+            .then(
+                if (isSelected) Modifier.border(1.dp, Hairline.copy(alpha = 0.6f), rowShape) else Modifier
+            )
             .combinedClickable(
                 onClick = onClick,
                 onLongClick = onOpenMenu,
             )
-            .padding(start = 10.dp, top = 4.dp, bottom = 4.dp),
+            .padding(start = if (isSelected) 4.dp else 10.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (isSelected) {
+            Box(
+                modifier = Modifier
+                    .width(3.dp)
+                    .height(20.dp)
+                    .clip(CircleShape)
+                    .background(ClaudeAmber),
+            )
+            Spacer(Modifier.width(5.dp))
+        }
         Box(Modifier.size(12.dp), contentAlignment = Alignment.Center) {
             if (isRunning) {
                 SpinningRing(color = vis.tint, size = 12.dp, stroke = 1.6.dp)

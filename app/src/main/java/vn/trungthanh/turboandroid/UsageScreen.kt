@@ -752,7 +752,7 @@ private fun AgentUsageCard(
                         label = lim.label,
                         value = "${formatDecimalVi(pct)}% đã dùng",
                         usedPercent = pct,
-                        warnAt = 70.0,
+                        warnAt = 75.0,
                         dangerAt = 90.0,
                         caption = formatResetTimeAndCountdown(lim.resetsAt),
                     )

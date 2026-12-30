@@ -285,6 +285,7 @@ fun ChatPermissionModeChip(
         modifier = modifier,
         icon = spec.icon,
         color = if (spec.isBypass) DangerRed else null,
+        pill = true,
     )
 
     if (showMenu) {

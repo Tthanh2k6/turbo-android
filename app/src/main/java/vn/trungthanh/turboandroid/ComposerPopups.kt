@@ -374,7 +374,7 @@ fun ComposerAtFilePopup(
 // ───────────────────────────── 2. Menu lệnh '/' (GET /api/commands) ─────────────────────────────
 
 private const val InAppCommandSource = "Trong app"
-private val InAppCommandNames = setOf("context", "compact", "effort", "clear", "model", "status")
+private val InAppCommandNames = setOf("context", "compact", "effort", "clear", "model", "status", "diff")
 
 private sealed class SlashDisplayRow {
     class Header(val title: String) : SlashDisplayRow()
@@ -400,6 +400,13 @@ private fun inAppSlashCommands(agentId: String): List<SlashCommandItem> = listOf
     SlashCommandItem(
         name = "effort",
         description = "Chọn model và mức suy nghĩ cho phiên",
+        isBuiltIn = true,
+        agent = agentId,
+        source = InAppCommandSource,
+    ),
+    SlashCommandItem(
+        name = "diff",
+        description = "Xem tổng hợp tất cả tệp đã sửa trong phiên",
         isBuiltIn = true,
         agent = agentId,
         source = InAppCommandSource,

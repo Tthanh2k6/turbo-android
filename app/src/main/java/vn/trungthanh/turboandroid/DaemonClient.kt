@@ -509,6 +509,11 @@ data class SessionQueueState(
     val paused: Boolean = false,
 )
 
+data class TodoItem(
+    val text: String,
+    val status: String = "pending", // "pending" | "in_progress" | "completed" | "cancelled"
+)
+
 data class ScheduleNewSessionSpec(
     val agent: String = "claude",
     val cwd: String = "/home/thanh",
@@ -4739,6 +4744,22 @@ object DaemonApi {
             fetchSessionQueue(baseUrl, token, sessionId).getOrElse {
                 parseQueueStateFromJson(raw)
             }
+        }
+    }
+
+    fun clearSessionQueue(
+        baseUrl: String,
+        token: String,
+        sessionId: String,
+    ): Result<SessionQueueState> {
+        val encSession = URLEncoder.encode(sessionId.trim(), "UTF-8")
+        return requestJson(
+            baseUrl = baseUrl,
+            path = "/api/sessions/$encSession/queue",
+            token = token,
+            method = "DELETE",
+        ).mapCatching { raw ->
+            parseQueueStateFromJson(raw)
         }
     }
 

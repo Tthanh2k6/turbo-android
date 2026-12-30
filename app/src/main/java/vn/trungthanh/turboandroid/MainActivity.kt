@@ -198,6 +198,7 @@ class MainActivity : ComponentActivity() {
     // ───────────────────────────── v5 UI State (Hàng đợi, Thay đổi tệp, Xem trước Web) ─────────────────────────────
     private var sessionQueueState by mutableStateOf(SessionQueueState())
     private var queueBusy by mutableStateOf(false)
+    private var activeSessionTodos by mutableStateOf<List<TodoItem>>(emptyList())
     private var previewPort by mutableIntStateOf(5173)
     private var previewPath by mutableStateOf("/")
     private var pendingPreviewTarget by mutableStateOf<Pair<Int, String>?>(null)
@@ -799,6 +800,7 @@ class MainActivity : ComponentActivity() {
                                             },
                                             queueState = sessionQueueState,
                                             queueBusy = queueBusy,
+                                            sessionTodos = activeSessionTodos,
                                             onEnqueueMessage = { text, attachments ->
                                                 enqueueUserMessage(text, attachments)
                                             },
@@ -813,6 +815,12 @@ class MainActivity : ComponentActivity() {
                                             },
                                             onRemoveQueueItemInSession = { sid, itemId ->
                                                 removeSessionQueueItem(sid, itemId)
+                                            },
+                                            onClearQueue = {
+                                                clearActiveSessionQueue()
+                                            },
+                                            onRunQueueItemNow = { qItem ->
+                                                runQueueItemNow(qItem)
                                             },
                                             onChangeReverted = { changeId ->
                                                 markChangeRevertedInTimeline(chatSessionId, changeId)
@@ -1719,6 +1727,7 @@ class MainActivity : ComponentActivity() {
     private fun resetActiveSessionState(clearActiveId: Boolean = false) {
         sseStream?.stop()
         sseStream = null
+        activeSessionTodos = emptyList()
         replayHandler.removeCallbacks(replayCapFlush)
         replayBuffer = null
         historyLoading = false
@@ -1945,6 +1954,41 @@ class MainActivity : ComponentActivity() {
 
     private fun removeActiveSessionQueueItem(itemId: String) {
         removeSessionQueueItem(activeSessionId ?: return, itemId)
+    }
+
+    private fun clearActiveSessionQueue() {
+        val sid = activeSessionId ?: return
+        val url = daemonUrl
+        val token = daemonToken
+        sessionQueueState = sessionQueueState.copy(items = emptyList())
+        queueBusy = true
+        ioScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                DaemonApi.clearSessionQueue(url, token, sid)
+            }
+            if (sid == activeSessionId) queueBusy = false
+            res.onSuccess { st ->
+                if (sid == activeSessionId) sessionQueueState = st
+            }.onFailure {
+                refreshActiveSessionQueue(sid)
+            }
+        }
+    }
+
+    private fun runQueueItemNow(item: QueuedPromptItem) {
+        val sid = activeSessionId ?: return
+        removeSessionQueueItem(sid, item.id)
+        val restoredAttachments = item.attachments.mapIndexed { idx, path ->
+            PendingAttachment(
+                localId = "runnow-${item.id}-$idx",
+                name = path.substringAfterLast('/').ifEmpty { "Tệp" },
+                mime = "",
+                size = 0L,
+                dataBase64 = "",
+                uploadedPath = path,
+            )
+        }
+        postMessageToSession(sid, item.text, restoredAttachments)
     }
 
     /**
@@ -2625,6 +2669,29 @@ class MainActivity : ComponentActivity() {
 
         var changed = false
         when (type) {
+            "todos" -> {
+                val arr = json.optJSONArray("items") ?: json.optJSONArray("todos")
+                if (arr != null) {
+                    val parsed = ArrayList<TodoItem>(arr.length())
+                    for (i in 0 until arr.length()) {
+                        val obj = arr.optJSONObject(i) ?: continue
+                        val text = obj.optString("text")
+                            .ifEmpty { obj.optString("content") }
+                            .ifEmpty { obj.optString("title") }
+                            .trim()
+                        if (text.isEmpty()) continue
+                        val st = obj.optString("status", "pending").trim().lowercase(Locale.ROOT)
+                        val normStatus = when (st) {
+                            "done", "completed" -> "completed"
+                            "in_progress", "running", "active" -> "in_progress"
+                            "cancelled", "canceled" -> "cancelled"
+                            else -> "pending"
+                        }
+                        parsed.add(TodoItem(text = text, status = normStatus))
+                    }
+                    activeSessionTodos = parsed
+                }
+            }
             "user_text" -> {
                 currentTurnHasFileChanges = false
                 val text = json.optString("text", "")
